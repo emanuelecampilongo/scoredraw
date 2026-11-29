@@ -5,6 +5,8 @@ use windows::Win32::Graphics::GdiPlus::{self as gdi, *};
 use windows::Win32::System::Com::IStream;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
+pub(crate) mod native;
+
 pub struct Startup(usize);
 
 impl Startup {
@@ -34,10 +36,17 @@ impl Drop for Startup {
     }
 }
 
-pub struct Canvas(*mut GpGraphics);
+pub struct Canvas(
+    *mut GpGraphics,
+    Option<std::rc::Rc<native::Context>>,
+    std::cell::Cell<u32>,
+);
 
 impl Canvas {
     pub fn new(dc: HDC) -> Option<Self> {
+        if let Some(context) = native::current(dc) {
+            return Some(Self(null_mut(), Some(context), std::cell::Cell::new(0)));
+        }
         let mut graphics = null_mut();
         unsafe {
             if GdipCreateFromHDC(dc, &mut graphics) != gdi::Ok {
@@ -45,10 +54,15 @@ impl Canvas {
             }
             GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
         }
-        Some(Self(graphics))
+        Some(Self(graphics, None, std::cell::Cell::new(0)))
     }
 
     pub fn clip(&self, rect: RECT) {
+        if let Some(context) = &self.1 {
+            context.push_clip(rect);
+            self.2.set(self.2.get() + 1);
+            return;
+        }
         unsafe {
             GdipSetClipRectI(
                 self.0,
@@ -62,6 +76,7 @@ impl Canvas {
     }
 
     pub fn image(&self, bitmap: &Bitmap, rect: RECT) {
+        if self.0.is_null() { return; }
         unsafe {
             GdipSetInterpolationMode(self.0, InterpolationModeHighQualityBicubic);
             GdipSetPixelOffsetMode(self.0, PixelOffsetModeHalf);
@@ -77,12 +92,20 @@ impl Canvas {
     }
 
     pub fn rectangle(&self, x: f32, y: f32, w: f32, h: f32, color: u32) {
+        if let Some(context) = &self.1 {
+            context.rectangle(x, y, w, h, color);
+            return;
+        }
         self.brush(color, |brush| unsafe {
             GdipFillRectangle(self.0, brush, x, y, w, h);
         });
     }
 
     pub fn ellipse(&self, rect: RECT, fill: u32, outline: u32, width: f32) {
+        if let Some(context) = &self.1 {
+            context.ellipse(rect, fill, outline, width);
+            return;
+        }
         unsafe { GdipSetSmoothingMode(self.0, SmoothingModeAntiAlias8x8) };
         let x = rect.left as f32;
         let y = rect.top as f32;
@@ -110,6 +133,10 @@ impl Canvas {
     }
 
     pub fn rounded_rectangle(&self, rect: RECT, diameter: i32, color: u32) -> bool {
+        if let Some(context) = &self.1 {
+            context.rounded(rect, diameter, color);
+            return true;
+        }
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
         let diameter = diameter.clamp(0, width.min(height)) as f32;
@@ -132,12 +159,20 @@ impl Canvas {
     }
 
     pub fn fill_path(&self, path: &Path, color: u32) {
+        if let Some(context) = &self.1 {
+            context.path(path, color, None);
+            return;
+        }
         self.brush(color, |brush| unsafe {
             GdipFillPath(self.0, brush, path.0);
         });
     }
 
     pub fn stroke_path(&self, path: &Path, color: u32, width: f32) {
+        if let Some(context) = &self.1 {
+            context.path(path, color, Some(width));
+            return;
+        }
         let mut pen = null_mut();
         unsafe {
             if GdipCreatePen1(color, width, UnitPixel, &mut pen) == gdi::Ok {
@@ -163,7 +198,11 @@ impl Canvas {
 
 impl Drop for Canvas {
     fn drop(&mut self) {
-        unsafe { GdipDeleteGraphics(self.0) };
+        if let Some(context) = &self.1 {
+            for _ in 0..self.2.get() { context.pop_clip(); }
+        } else {
+            unsafe { GdipDeleteGraphics(self.0) };
+        }
     }
 }
 

@@ -77,6 +77,7 @@ const INK_SAVE_TIMER: usize = 9;
 const READING_SAVE_TIMER: usize = 10;
 const THUMBNAIL_WARMUP_TIMER: usize = 11;
 const GRID_LOADING_TIMER: usize = 12;
+const PAGE_PREPARE_TIMER: usize = 13;
 const VIEW_SETTLE_MS: u32 = 130;
 const INK_SAVE_MS: u32 = 180;
 const ZOOM_TIME: Duration = Duration::from_millis(170);
@@ -84,6 +85,7 @@ const WELCOME_LOGO: &[u8] = include_bytes!("../assets/scoredraw.png");
 
 mod animation;
 mod direct2d;
+mod turn_probe;
 mod association;
 mod browse;
 mod tools;
@@ -121,6 +123,7 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
         tool: settings.active_tool,
         settings,
         frame_timing: std::env::var_os("SCOREDRAW_RENDER_TRACE").map(|_| animation::FrameTiming::default()),
+        turn_probe: turn_probe::Probe::from_env(),
         ..Reader::default()
     });
     // The stack-owned state outlives the window and is removed from its data slot on destruction.
@@ -378,6 +381,7 @@ struct Reader {
     close_after_export: bool,
     animation: Option<Animation>,
     frame_timing: Option<animation::FrameTiming>,
+    turn_probe: Option<turn_probe::Probe>,
     slider_original: Option<Settings>,
     chrome_menu: Option<chrome::Menu>,
     chrome_visual: Option<chrome::Menu>,
@@ -394,6 +398,7 @@ struct Reader {
     direct2d_unavailable: bool,
     blend_buffer: RefCell<Option<Surface>>,
     page_surface: Option<PageSurface>,
+    prepared_neighbors: HashMap<PageKey, PreparedPage>,
     animate_next_turn: bool,
     page_animation: Option<PageAnimation>,
     page_drag: Option<PageDrag>,
@@ -436,6 +441,8 @@ impl Reader {
             WM_PAINT => self.paint(hwnd),
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_SIZE => unsafe {
+                self.prepared_neighbors.clear();
+                self.schedule_neighbor(hwnd);
                 self.page_animation = None;
                 self.zoom_animation = None;
                 SetTimer(Some(hwnd), RESIZE_TIMER, VIEW_SETTLE_MS, None);
@@ -465,6 +472,7 @@ impl Reader {
             WM_TIMER if wp.0 == READING_SAVE_TIMER => self.save_reading_position(hwnd),
             WM_TIMER if wp.0 == THUMBNAIL_WARMUP_TIMER => self.warm_thumbnails(hwnd),
             WM_TIMER if wp.0 == GRID_LOADING_TIMER => self.tick_grid_loading(hwnd),
+            WM_TIMER if wp.0 == PAGE_PREPARE_TIMER => self.prepare_neighbor(hwnd),
             WM_TIMER | ANIMATION_FRAME if msg == ANIMATION_FRAME || wp.0 == RADIAL_TIMER => {
                 let finished = self.animate_frame(hwnd);
                 // WM_PAINT is normally generated only after the input queue drains.
@@ -812,6 +820,8 @@ impl Reader {
         self.desired = None;
         self.visible = None;
         self.page_surface = None;
+        self.prepared_neighbors.clear();
+        let _ = unsafe { KillTimer(Some(hwnd), PAGE_PREPARE_TIMER) };
         self.page_drag = None;
         self.page_animation = None;
         self.animate_next_turn = false;
@@ -912,6 +922,9 @@ impl Reader {
                 Response::Rendered(key, frame) if self.queued.contains(&key) => {
                     self.queued.retain(|queued| *queued != key);
                     self.cache.insert(key, frame.clone());
+                    if key.index.abs_diff(self.selected) == 1 {
+                        self.schedule_neighbor(hwnd);
+                    }
                     changed |= self.page_drag.as_ref().and_then(|drag| drag.neighbor) == Some(key.index);
                     if self.desired == Some(key) {
                         if self.editable_frame().is_some()
@@ -987,8 +1000,8 @@ impl Reader {
         let base = PageKey {
             session: self.session,
             index: self.selected,
-            width: render_dimension(layout.viewport.right - layout.viewport.left),
-            height: render_dimension(layout.viewport.bottom - layout.viewport.top),
+            width: self.page_raster_dimension(layout.viewport.right - layout.viewport.left),
+            height: self.page_raster_dimension(layout.viewport.bottom - layout.viewport.top),
         };
         let zoom = self.view.zoom();
         // Cap the current page raster independently from the fit-sized neighbors.
@@ -1009,6 +1022,7 @@ impl Reader {
         }
         let mut neighbors = render_queue::render_plan(key, base, self.total, &self.scores);
         self.cache.retain(|page, _| neighbors.contains(page));
+        self.prepared_neighbors.retain(|page, _| neighbors.contains(page) && page.index != key.index);
         neighbors.retain(|page| !self.cache.contains_key(page));
         if neighbors != self.queued {
             self.queued = neighbors;
@@ -1047,6 +1061,11 @@ impl Reader {
 
     fn navigate(&mut self, hwnd: HWND, next: u32, animated: bool) {
         if next < self.total && next != self.selected {
+            if animated && let Some(probe) = &mut self.turn_probe {
+                probe.begin(next, self.page_drag.is_some(),
+                    self.cache.keys().any(|key| key.index == next),
+                    self.prepared_neighbors.keys().any(|key| key.index == next));
+            }
             self.ink.cancel_contact();
             if !self.save_ink(hwnd) {
                 return;
@@ -1118,7 +1137,13 @@ impl Reader {
                 }
             }
             self.recovered_page = false;
-            if let Some(saver) = &self.saver {
+            if let Some(prepared) = self.prepared_neighbors.remove(&key)
+                && Arc::ptr_eq(&prepared.surface.frame, &frame)
+            {
+                self.page_surface = Some(prepared.surface);
+                self.ink = prepared.ink;
+                self.recovered_page = prepared.recovered;
+            } else if let Some(saver) = &self.saver {
                 match self.ink.bind(path, saver) {
                     Ok(recovered) => self.recovered_page = recovered,
                     Err(error) => self.show_error(
@@ -1136,6 +1161,58 @@ impl Reader {
         }
         self.visible = Some((key, frame));
         self.status.clear();
+        if previous != Some((key.session, key.index)) {
+            self.schedule_neighbor(hwnd);
+        }
+    }
+
+    fn schedule_neighbor(&self, hwnd: HWND) {
+        unsafe { SetTimer(Some(hwnd), PAGE_PREPARE_TIMER, 140, None) };
+    }
+
+    fn prepare_neighbor(&mut self, hwnd: HWND) {
+        let _ = unsafe { KillTimer(Some(hwnd), PAGE_PREPARE_TIMER) };
+        if self.editable_frame().is_none() || self.page_grid_open() { return; }
+        if self.ink.is_drawing() || self.view_moving || self.page_animation.is_some() || self.page_drag.is_some() {
+            self.schedule_neighbor(hwnd);
+            return;
+        }
+        let layout = Layout::new(hwnd, self.fullscreen.is_some());
+        let candidate = [self.selected.checked_add(1), self.selected.checked_sub(1)]
+            .into_iter().flatten().find_map(|index| {
+                let key = PageKey { session: self.session, index,
+                    width: self.page_raster_dimension(layout.viewport.right - layout.viewport.left),
+                    height: self.page_raster_dimension(layout.viewport.bottom - layout.viewport.top) };
+                (!self.prepared_neighbors.contains_key(&key))
+                    .then(|| self.cache.get(&key).map(|frame| (key, frame.clone()))).flatten()
+            });
+        let Some((key, frame)) = candidate else { return };
+        let mut ink = Ink::default();
+        let mut recovered = false;
+        if let (Some(store), Some(saver), Some(score)) = (
+            &self.store, &self.saver,
+            self.scores.iter().rev().find(|score| score.first_page <= key.index),
+        ) {
+            let Ok(result) = ink.bind(Some(store.page_path(&score.source, score.pdf_page(key.index))), saver)
+                else { return };
+            recovered = result;
+        }
+        let bounds = View::default().bounds(fit(&frame, layout.viewport), layout.viewport);
+        let Some(clip) = intersect(bounds, layout.viewport) else { return };
+        let target = unsafe { GetDC(Some(hwnd)) };
+        if target.is_invalid() { return; }
+        let surface = PageSurface::new(target, frame, bounds, clip, None).map(|mut surface| {
+            surface.update_marks(target, &ink);
+            if let Some(renderer) = &mut self.direct2d {
+                renderer.warm_surface(surface.composite.as_ref().unwrap_or(&surface.raster));
+            }
+            surface
+        });
+        unsafe { ReleaseDC(Some(hwnd), target) };
+        if let Some(surface) = surface {
+            self.prepared_neighbors.insert(key, PreparedPage { surface, ink, recovered });
+            self.schedule_neighbor(hwnd);
+        }
     }
 
     fn save_reading_position(&mut self, hwnd: HWND) {
@@ -1149,6 +1226,10 @@ impl Reader {
     }
 
     fn save_ink(&mut self, hwnd: HWND) -> bool {
+        if self.ink.has_unsaved() && !self.prepared_neighbors.is_empty() {
+            self.prepared_neighbors.clear();
+            self.schedule_neighbor(hwnd);
+        }
         if std::mem::take(&mut self.ink_save_pending) {
             let _ = unsafe { KillTimer(Some(hwnd), INK_SAVE_TIMER) };
         }
@@ -1766,12 +1847,13 @@ impl Reader {
         } else {
             (dx / 4).clamp(-width / 8, width / 8)
         };
+        let prepared = neighbor.is_some_and(|index| self.prepared_neighbors.keys().any(|key| key.index == index));
         let drag = self.page_drag.get_or_insert_with(PageDrag::default);
         if drag.neighbor != neighbor {
             drag.neighbor = neighbor;
             drag.ink = Ink::default();
             drag.preview = None;
-            if let Some(index) = neighbor
+            if !prepared && let Some(index) = neighbor
                 && let Some(store) = &self.store
                 && let Some(saver) = &self.saver
                 && let Some(score) = self.scores.iter().rev().find(|score| score.first_page <= index)
@@ -1806,12 +1888,22 @@ impl Reader {
             with_clip(dc, clip, || draw_bitmap(dc, current, frame));
             self.ink.draw_committed(dc, current, clip, 0);
         }
-        if let Some(preview) = &drag.preview && dx != 0 {
+        if let Some((surface, bounds)) = self.drag_neighbor_surface(drag) && dx != 0 {
             let width = layout.viewport.right - layout.viewport.left;
             PageAnimation::copy_shifted(
-                dc, &preview.surface, preview.bounds, clip, dx - dx.signum() * width,
+                dc, surface, bounds, clip, dx - dx.signum() * width,
             );
         }
+    }
+
+    fn drag_neighbor_surface<'a>(&'a self, drag: &'a PageDrag) -> Option<(&'a Surface, RECT)> {
+        if let Some(index) = drag.neighbor
+            && let Some((_, prepared)) = self.prepared_neighbors.iter().find(|(key, _)| key.index == index)
+        {
+            let page = &prepared.surface;
+            return Some((page.composite.as_ref().unwrap_or(&page.raster), page.clip));
+        }
+        drag.preview.as_ref().map(|preview| (&preview.surface, preview.bounds))
     }
 
     fn touch_move(&mut self, hwnd: HWND, id: u32, point: POINT, scale: f32) -> Option<Motion> {
@@ -1935,6 +2027,7 @@ impl Reader {
             self.animate(hwnd);
         }
         self.sync_search(hwnd, &layout);
+        let paint_started = self.turn_probe.as_ref().map(|_| Instant::now());
         let mut paint = PAINTSTRUCT::default();
         unsafe {
             let dc = BeginPaint(hwnd, &mut paint);
@@ -1944,6 +2037,7 @@ impl Reader {
                 }
                 if let Some(drag) = &mut self.page_drag
                     && let Some(index) = drag.neighbor
+                    && !self.prepared_neighbors.keys().any(|key| key.index == index)
                     && let Some((_, frame)) = self.cache.iter().find(|(key, _)| key.index == index)
                 {
                     drag.prepare(dc, layout.viewport, frame);
@@ -1953,6 +2047,7 @@ impl Reader {
                 }
                 if self.paint_direct2d(hwnd, dc, &layout, paint.rcPaint) {
                     let _ = EndPaint(hwnd, &paint);
+                    self.record_turn_paint(paint_started, true);
                     self.start_presented_turn(hwnd);
                     return;
                 }
@@ -1987,7 +2082,26 @@ impl Reader {
             }
             let _ = EndPaint(hwnd, &paint);
         }
+        self.record_turn_paint(paint_started, false);
         self.start_presented_turn(hwnd);
+    }
+
+    fn record_turn_paint(&mut self, started: Option<Instant>, direct2d: bool) {
+        if let Some(probe) = &mut self.turn_probe
+            && let Some(started) = started
+            && let Some((key, frame)) = &self.visible
+        {
+            probe.painted(key.index, (frame.width, frame.height), started, self.page_animation.is_some(), direct2d);
+        }
+    }
+
+    fn page_raster_dimension(&self, px: i32) -> u32 {
+        let dimension = render_dimension(px);
+        if self.turn_probe.as_ref().is_some_and(|probe| probe.smaller) {
+            dimension * 3 / 4
+        } else {
+            dimension
+        }
     }
 
     fn start_presented_turn(&mut self, hwnd: HWND) {
@@ -2029,28 +2143,7 @@ impl Reader {
             !Arc::ptr_eq(&page.frame, frame) || page.bounds != bounds || page.clip != clip
         });
         if changed {
-            let (w, h) = (clip.right - clip.left, clip.bottom - clip.top);
-            let cached = self
-                .page_surface
-                .take()
-                .filter(|page| page.raster.fits(w, h));
-            let (raster, composite) = match cached {
-                Some(page) => (Some(page.raster), page.composite),
-                None => (Surface::new(target, w, h), None),
-            };
-            self.page_surface = raster.map(|mut raster| {
-                draw_bitmap(raster.dc, offset(bounds, -clip.left, -clip.top), frame);
-                raster.revision += 1;
-                PageSurface {
-                    frame: frame.clone(),
-                    bounds,
-                    clip,
-                    raster,
-                    composite,
-                    ink_version: None,
-                    pan_raster: None,
-                }
-            });
+            self.page_surface = PageSurface::new(target, frame.clone(), bounds, clip, self.page_surface.take());
         }
         if let Some(page) = &mut self.page_surface {
             page.update_marks(target, &self.ink);
@@ -2274,6 +2367,12 @@ struct PageSurface {
     pan_raster: Option<Surface>,
 }
 
+struct PreparedPage {
+    surface: PageSurface,
+    ink: Ink,
+    recovered: bool,
+}
+
 #[derive(Default)]
 struct PageDrag {
     dx: i32,
@@ -2376,6 +2475,17 @@ impl PageAnimation {
 }
 
 impl PageSurface {
+    fn new(target: HDC, frame: Arc<Frame>, bounds: RECT, clip: RECT, reuse: Option<Self>) -> Option<Self> {
+        let (w, h) = (clip.right - clip.left, clip.bottom - clip.top);
+        let (mut raster, composite) = match reuse.filter(|page| page.raster.fits(w, h)) {
+            Some(page) => (page.raster, page.composite),
+            None => (Surface::new(target, w, h)?, None),
+        };
+        draw_bitmap(raster.dc, offset(bounds, -clip.left, -clip.top), &frame);
+        raster.revision += 1;
+        Some(Self { frame, bounds, clip, raster, composite, ink_version: None, pan_raster: None })
+    }
+
     fn update_marks(&mut self, target: HDC, ink: &Ink) {
         let version = ink.layer_version();
         if self.ink_version == Some(version) {
@@ -2683,6 +2793,12 @@ fn offset(rect: RECT, dx: i32, dy: i32) -> RECT {
 }
 
 fn with_clip(dc: HDC, clip: RECT, draw: impl FnOnce()) {
+    if let Some(context) = canvas::native::current(dc) {
+        context.push_clip(clip);
+        draw();
+        context.pop_clip();
+        return;
+    }
     unsafe {
         let saved = SaveDC(dc);
         if saved != 0 {
@@ -2758,6 +2874,10 @@ pub(crate) fn draw_bitmap(dc: HDC, rect: RECT, frame: &Frame) {
 }
 
 pub(crate) fn fill(dc: HDC, rect: RECT, color: COLORREF) {
+    if let Some(context) = canvas::native::current(dc) {
+        context.fill(rect, color);
+        return;
+    }
     unsafe {
         let brush = CreateSolidBrush(color);
         FillRect(dc, &rect, brush);
@@ -2799,6 +2919,10 @@ fn draw_text(
 ) {
     // An empty Vec has no backing buffer to pass to DrawTextW.
     if label.is_empty() || rect.right <= rect.left || size < 1 {
+        return;
+    }
+    if let Some(context) = canvas::native::current(dc) {
+        context.text(rect, label, color, size, fit, alignment == DT_CENTER);
         return;
     }
     let mut utf16: Vec<u16> = label.encode_utf16().collect();

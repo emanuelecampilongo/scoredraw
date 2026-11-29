@@ -955,8 +955,12 @@ impl Reader {
             with_clip(dc, affected, || {
             let w = affected.right - affected.left;
             let h = affected.bottom - affected.top;
+            let native = canvas::native::current(dc).filter(|_| card.opacity < 1.0);
+            if let Some(context) = &native {
+                context.push_opacity(affected, card.opacity);
+            }
             let mut scratch = self.blend_buffer.borrow_mut();
-            let background = if card.opacity < 1.0 {
+            let background = if card.opacity < 1.0 && native.is_none() {
                 if scratch.as_ref().is_none_or(|surface| surface.width < w || surface.height < h) {
                     let (width, height) = scratch.as_ref().map_or((w, h), |surface| {
                         (w.max(surface.width), h.max(surface.height))
@@ -1096,6 +1100,9 @@ impl Reader {
                     let _ = AlphaBlend(dc, affected.left, affected.top, w, h, background.dc, 0, 0, w, h,
                         BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: ((1.0 - card.opacity) * 255.0).round() as u8, ..Default::default() });
                 }
+            }
+            if let Some(context) = native {
+                context.pop_opacity();
             }
             });
         }

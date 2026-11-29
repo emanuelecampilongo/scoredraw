@@ -1,6 +1,6 @@
 [package]
 name = "scoredraw"
-version = "0.4.16"
+version = "0.4.17"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-only"
@@ -17,6 +17,7 @@ windows = { version = "0.62.2", features = [
     "Services_Store",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_GdiPlus",
@@ -43,3 +44,4 @@ windows = { version = "0.62.2", features = [
 ] }
 windows-collections = "0.3.2"
 windows-future = "0.3.2"
+windows-numerics = "0.3.1"

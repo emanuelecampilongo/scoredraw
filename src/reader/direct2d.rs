@@ -12,10 +12,9 @@ const PIXEL_FORMAT: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
 
 pub(super) struct Renderer {
     target: ID2D1HwndRenderTarget,
-    interop: ID2D1GdiInteropRenderTarget,
+    canvas: std::rc::Rc<canvas::native::Context>,
     size: D2D_SIZE_U,
     textures: VecDeque<(u64, u64, ID2D1Bitmap)>,
-    chrome_buffer: Option<Surface>,
     hardware: bool,
     presented: bool,
 }
@@ -36,7 +35,6 @@ impl Renderer {
                 pixelFormat: PIXEL_FORMAT,
                 dpiX: 96.0,
                 dpiY: 96.0,
-                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
                 ..Default::default()
             };
             let (target, hardware) = match factory.CreateHwndRenderTarget(&properties, &window) {
@@ -46,13 +44,12 @@ impl Renderer {
                     (factory.CreateHwndRenderTarget(&properties, &window)?, false)
                 }
             };
-            let interop = target.cast()?;
+            let canvas = canvas::native::Context::new(target.cast()?, factory)?;
             Ok(Self {
                 target,
-                interop,
+                canvas,
                 size,
                 textures: VecDeque::new(),
-                chrome_buffer: None,
                 hardware,
                 presented: false,
             })
@@ -64,7 +61,6 @@ impl Renderer {
         if size.width != self.size.width || size.height != self.size.height {
             unsafe { self.target.Resize(&size)? };
             self.size = size;
-            self.chrome_buffer = None;
             damage = layout.client;
         }
         unsafe {
@@ -92,9 +88,9 @@ impl Renderer {
                 if let Some(drag) = &reader.page_drag {
                     let dx = drag.offset();
                     self.bitmap(source, offset(page.clip, dx, 0), clip)?;
-                    if let Some(preview) = &drag.preview && dx != 0 {
+                    if let Some((surface, bounds)) = reader.drag_neighbor_surface(drag) && dx != 0 {
                         let width = layout.viewport.right - layout.viewport.left;
-                        self.bitmap(&preview.surface, offset(preview.bounds, dx - dx.signum() * width, 0), clip)?;
+                        self.bitmap(surface, offset(bounds, dx - dx.signum() * width, 0), clip)?;
                     }
                 } else if let Some((travel, width, direction, _, _)) = turn
                     && let Some(animation) = &reader.page_animation
@@ -109,42 +105,44 @@ impl Renderer {
             unsafe { self.target.PopAxisAlignedClip() };
             drawn?;
         }
-        // Some display drivers drop GDI glyphs drawn straight to the interop DC.
-        // Compose the dirty region on a normal GDI surface and copy opaque pixels.
-        let (width, height) = (damage.right - damage.left, damage.bottom - damage.top);
-        if self.chrome_buffer.is_none() {
-            self.chrome_buffer = Surface::new(window_dc, self.size.width as i32, self.size.height as i32);
+        if (turn.is_some() || reader.page_drag.is_some() || reader.view_moving)
+            && reader.turn_probe.as_ref().is_some_and(|probe| probe.hide_chrome)
+        {
+            return Ok(());
         }
-        let buffer = self.chrome_buffer.as_ref().ok_or_else(|| {
-            windows::core::Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY)
-        })?;
-        unsafe {
-            let dc = self.interop.GetDC(D2D1_DC_INITIALIZE_MODE_COPY)?;
-            let copied = BitBlt(buffer.dc, damage.left, damage.top, width, height, Some(dc), damage.left, damage.top, SRCCOPY)
-                .and_then(|()| {
-                    with_clip(buffer.dc, damage, || {
-                        if let Some(clip) = clip {
-                            if let Some((_, _, direction, edge, progress)) = turn
-                                && let Some(animation) = &reader.page_animation
-                            {
-                                with_clip(buffer.dc, clip, || animation.draw_edge(buffer.dc, edge, direction, progress));
-                            } else if reader.page_drag.is_none() {
-                                reader.ink.draw_live(buffer.dc, layout.ink_area(bounds), clip, reader.tool);
-                            }
-                        }
-                        reader.draw_chrome(hwnd, buffer.dc, layout, damage);
-                    });
-                    BitBlt(dc, damage.left, damage.top, width, height, Some(buffer.dc), damage.left, damage.top, SRCCOPY)
-                });
-            let released = self.interop.ReleaseDC(Some(&damage));
-            copied.and(released)
-        }
+        canvas::native::with_target(window_dc, &self.canvas, || {
+            with_clip(window_dc, damage, || {
+                if let Some(clip) = clip {
+                    if let Some((_, _, direction, edge, progress)) = turn
+                        && let Some(animation) = &reader.page_animation
+                    {
+                        with_clip(window_dc, clip, || animation.draw_edge(window_dc, edge, direction, progress));
+                    } else if reader.page_drag.is_none() {
+                        reader.ink.draw_live(window_dc, layout.ink_area(bounds), clip, reader.tool);
+                    }
+                }
+                reader.draw_chrome(hwnd, window_dc, layout, damage);
+            });
+        });
+        Ok(())
     }
 
     fn bitmap(&mut self, surface: &Surface, bounds: RECT, clip: RECT) -> Result<()> {
         if intersect(bounds, clip).is_none() {
             return Ok(());
         }
+        let bitmap = self.texture(surface)?;
+        unsafe {
+            self.target.DrawBitmap(&bitmap, Some(&rectangle(bounds)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
+        Ok(())
+    }
+
+    pub(super) fn warm_surface(&mut self, surface: &Surface) {
+        let _ = self.texture(surface);
+    }
+
+    fn texture(&mut self, surface: &Surface) -> Result<ID2D1Bitmap> {
         let bitmap = if let Some(index) = self.textures.iter().position(|(id, revision, _)| {
             *id == surface.id && *revision == surface.revision
         }) {
@@ -161,14 +159,11 @@ impl Renderer {
                 )?
             }
         };
-        unsafe {
-            self.target.DrawBitmap(&bitmap, Some(&rectangle(bounds)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
-        }
-        self.textures.push_back((surface.id, surface.revision, bitmap));
+        self.textures.push_back((surface.id, surface.revision, bitmap.clone()));
         if self.textures.len() > 4 {
             self.textures.pop_front();
         }
-        Ok(())
+        Ok(bitmap)
     }
 }
 

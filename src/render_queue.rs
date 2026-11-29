@@ -42,21 +42,28 @@ impl ScoreInfo {
     }
 }
 
-pub fn render_plan(current: PageKey, fit: PageKey, total: u32, scores: &[ScoreInfo]) -> Vec<PageKey> {
+pub fn render_plan(current: PageKey, fit: PageKey, total: u32, scores: &[ScoreInfo], direction: i32) -> Vec<PageKey> {
     let at = |index| PageKey { index, ..fit };
     let mut pages = vec![current];
-    if current.index + 1 < total {
-        pages.push(at(current.index + 1));
-    }
-    if scores
+    let direction = if direction < 0 { -1 } else { 1 };
+    let next_score = scores
         .iter()
         .find(|score| score.first_page > current.index)
-        .is_some_and(|next| next.first_page - current.index == 2)
-    {
-        pages.push(at(current.index + 2));
+        .is_some_and(|next| next.first_page - current.index == 2);
+    let mut add_neighbor = |offset| {
+        if let Some(index) = current.index.checked_add_signed(offset).filter(|index| *index < total) {
+            let key = at(index);
+            if !pages.contains(&key) { pages.push(key); }
+        }
+    };
+    add_neighbor(direction);
+    if next_score && direction > 0 {
+        add_neighbor(2);
     }
-    if current.index > 0 {
-        pages.push(at(current.index - 1));
+    add_neighbor(-direction);
+    add_neighbor(direction * 2);
+    if next_score && direction < 0 {
+        add_neighbor(2);
     }
     pages
 }
@@ -343,10 +350,10 @@ mod tests {
             width: 1600,
             height: 2200,
         };
-        let entering = render_plan(turn(0), turn(0), 3, &scores);
+        let entering = render_plan(turn(0), turn(0), 3, &scores, 1);
         assert_eq!(entering, [turn(0), turn(1), turn(2)]);
-        let leaving = render_plan(turn(2), turn(2), 3, &scores);
-        assert_eq!(leaving, [turn(2), turn(1)]);
+        let leaving = render_plan(turn(2), turn(2), 3, &scores, -1);
+        assert_eq!(leaving, [turn(2), turn(1), turn(0)]);
         let started = Instant::now();
         let receive = |index, tone| {
             let Response::Rendered(key, frame) = responses.recv_timeout(timeout).unwrap() else {

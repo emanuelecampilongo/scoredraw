@@ -401,6 +401,10 @@ struct Reader {
     prepared_neighbors: HashMap<PageKey, PreparedPage>,
     animate_next_turn: bool,
     page_animation: Option<PageAnimation>,
+    page_direction: i32,
+    last_turn_request: Option<Instant>,
+    rapid_turn: bool,
+    ink_preview_damage: Option<RECT>,
     page_drag: Option<PageDrag>,
 }
 
@@ -824,6 +828,10 @@ impl Reader {
         let _ = unsafe { KillTimer(Some(hwnd), PAGE_PREPARE_TIMER) };
         self.page_drag = None;
         self.page_animation = None;
+        self.page_direction = 1;
+        self.last_turn_request = None;
+        self.rapid_turn = false;
+        self.ink_preview_damage = None;
         self.animate_next_turn = false;
         self.cache.clear();
         self.queued.clear();
@@ -922,7 +930,7 @@ impl Reader {
                 Response::Rendered(key, frame) if self.queued.contains(&key) => {
                     self.queued.retain(|queued| *queued != key);
                     self.cache.insert(key, frame.clone());
-                    if key.index.abs_diff(self.selected) == 1 {
+                    if key.index.abs_diff(self.selected) <= 2 {
                         self.schedule_neighbor(hwnd);
                     }
                     changed |= self.page_drag.as_ref().and_then(|drag| drag.neighbor) == Some(key.index);
@@ -1020,7 +1028,7 @@ impl Reader {
         {
             self.status = tr!("Caricamento pagina…", "Loading page…").into();
         }
-        let mut neighbors = render_queue::render_plan(key, base, self.total, &self.scores);
+        let mut neighbors = render_queue::render_plan(key, base, self.total, &self.scores, self.page_direction);
         self.cache.retain(|page, _| neighbors.contains(page));
         self.prepared_neighbors.retain(|page, _| neighbors.contains(page) && page.index != key.index);
         neighbors.retain(|page| !self.cache.contains_key(page));
@@ -1073,6 +1081,12 @@ impl Reader {
             if !self.page_grid_open() {
                 self.cancel_thumbnails();
             }
+            self.page_direction = if next > self.selected { 1 } else { -1 };
+            let now = Instant::now();
+            self.rapid_turn = animated && self.last_turn_request.is_some_and(|last| {
+                now.duration_since(last) < Duration::from_millis(270)
+            });
+            self.last_turn_request = animated.then_some(now);
             self.selected = next;
             self.animate_next_turn = animated && !self.view_moving;
             self.page_animation = None;
@@ -1113,6 +1127,7 @@ impl Reader {
                     clip: page.clip,
                     forward: key.index > index,
                     distance: drag_start,
+                    rapid: self.rapid_turn,
                     viewport: Layout::new(hwnd, self.fullscreen.is_some()).viewport,
                     started: None,
                 });
@@ -1167,7 +1182,7 @@ impl Reader {
     }
 
     fn schedule_neighbor(&self, hwnd: HWND) {
-        unsafe { SetTimer(Some(hwnd), PAGE_PREPARE_TIMER, 140, None) };
+        unsafe { SetTimer(Some(hwnd), PAGE_PREPARE_TIMER, 45, None) };
     }
 
     fn prepare_neighbor(&mut self, hwnd: HWND) {
@@ -1178,7 +1193,9 @@ impl Reader {
             return;
         }
         let layout = Layout::new(hwnd, self.fullscreen.is_some());
-        let candidate = [self.selected.checked_add(1), self.selected.checked_sub(1)]
+        let direction = if self.page_direction < 0 { -1 } else { 1 };
+        let candidate = [direction, -direction, direction * 2]
+            .map(|offset| self.selected.checked_add_signed(offset))
             .into_iter().flatten().find_map(|index| {
                 let key = PageKey { session: self.session, index,
                     width: self.page_raster_dimension(layout.viewport.right - layout.viewport.left),
@@ -1371,7 +1388,12 @@ impl Reader {
     fn repaint_ink(&mut self, hwnd: HWND, area: RECT) {
         let viewport = Layout::new(hwnd, self.fullscreen.is_some()).viewport;
         if let Some(damage) = self.ink.take_damage(area, viewport) {
-            repaint_rect(hwnd, damage);
+            if self.ink.is_drawing() && self.animation.is_some() {
+                self.ink_preview_damage = Some(self.ink_preview_damage.map_or(damage, |previous| union(previous, damage)));
+                self.animate(hwnd);
+            } else {
+                repaint_rect(hwnd, damage);
+            }
         }
     }
 
@@ -1384,6 +1406,9 @@ impl Reader {
     }
 
     fn animate_frame(&mut self, hwnd: HWND) -> bool {
+        if let Some(damage) = self.ink_preview_damage.take() {
+            repaint_rect(hwnd, damage);
+        }
         let layout = Layout::new(hwnd, self.fullscreen.is_some());
         let (bounds, scale) = self.radial_area(&layout);
         let old = self.radial.footprint(bounds, scale);
@@ -1458,7 +1483,8 @@ impl Reader {
                 }
             }
         }
-        if !radial && !overlay && !switched_drawer && !zooming && !self.view_moving && !dragging_page && turn_frame.is_none() {
+        if !radial && !overlay && !switched_drawer && !zooming && !self.view_moving && !dragging_page && turn_frame.is_none()
+            && !self.ink.is_drawing() {
             if let Some(clock) = &self.animation {
                 clock.stop();
             }
@@ -2418,6 +2444,7 @@ struct PageAnimation {
     clip: RECT,
     forward: bool,
     distance: i32,
+    rapid: bool,
     viewport: RECT,
     started: Option<Instant>,
 }
@@ -2425,7 +2452,8 @@ struct PageAnimation {
 impl PageAnimation {
     fn duration(&self) -> Duration {
         let width = (self.viewport.right - self.viewport.left).max(1);
-        Duration::from_millis((235 - 145 * i64::from(self.distance.min(width)) / i64::from(width)) as u64)
+        let duration = 235 - 145 * i64::from(self.distance.min(width)) / i64::from(width);
+        Duration::from_millis(if self.rapid { duration.min(125) } else { duration } as u64)
     }
 
     fn draw(&self, dc: HDC, damage: RECT, incoming: Option<&PageSurface>) -> bool {
@@ -2499,7 +2527,7 @@ impl PageSurface {
         }
         let (w, h) = (self.raster.width, self.raster.height);
         if self.composite.is_none() {
-            self.composite = Surface::new(target, w, h);
+            self.composite = Surface::new_pixels(target, w, h);
         }
         if let Some(composite) = &mut self.composite {
             let local = RECT {
@@ -2514,12 +2542,11 @@ impl PageSurface {
             if first.is_none() {
                 self.raster.copy_to(composite.dc, local, 0, 0);
             }
-            ink.draw_committed(
-                composite.dc,
-                offset(self.bounds, -self.clip.left, -self.clip.top),
-                local,
-                first.unwrap_or(0),
-            );
+            let area = offset(self.bounds, -self.clip.left, -self.clip.top);
+            let damage = first.and_then(|start| ink.committed_damage(area, start))
+                .and_then(|damage| intersect(local, damage));
+            ink.draw_committed(composite.dc, area, damage.unwrap_or(local), first.unwrap_or(0));
+            composite.patch = damage;
             composite.revision += 1;
             self.ink_version = Some(version);
         }
@@ -2577,10 +2604,20 @@ pub(crate) struct Surface {
     height: i32,
     id: u64,
     revision: u64,
+    pixels: Option<std::ptr::NonNull<u8>>,
+    patch: Option<RECT>,
 }
 
 impl Surface {
     pub(crate) fn new(target: HDC, width: i32, height: i32) -> Option<Self> {
+        Self::allocate(target, width, height, false)
+    }
+
+    fn new_pixels(target: HDC, width: i32, height: i32) -> Option<Self> {
+        Self::allocate(target, width, height, true)
+    }
+
+    fn allocate(target: HDC, width: i32, height: i32, mapped: bool) -> Option<Self> {
         if width <= 0 || height <= 0 {
             return None;
         }
@@ -2589,7 +2626,13 @@ impl Surface {
             if dc.is_invalid() {
                 return None;
             }
-            let bitmap = CreateCompatibleBitmap(target, width, height);
+            let mut pixels = std::ptr::null_mut();
+            let bitmap = if mapped {
+                CreateDIBSection(Some(target), &bitmap_info(width, height), DIB_RGB_COLORS,
+                    &mut pixels, None, 0).unwrap_or_default()
+            } else {
+                CreateCompatibleBitmap(target, width, height)
+            };
             if bitmap.is_invalid() {
                 let _ = DeleteDC(dc);
                 return None;
@@ -2611,6 +2654,8 @@ impl Surface {
                     NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 },
                 revision: 0,
+                pixels: std::ptr::NonNull::new(pixels.cast()),
+                patch: None,
             })
         }
     }
@@ -2840,19 +2885,23 @@ fn pointer_position(hwnd: HWND, id: u32) -> Option<POINT> {
     }
 }
 
-pub(crate) fn draw_bitmap(dc: HDC, rect: RECT, frame: &Frame) {
-    let info = BITMAPINFO {
+fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+    BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: frame.width,
-            biHeight: -frame.height,
+            biWidth: width,
+            biHeight: -height,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
             ..Default::default()
         },
         ..Default::default()
-    };
+    }
+}
+
+pub(crate) fn draw_bitmap(dc: HDC, rect: RECT, frame: &Frame) {
+    let info = bitmap_info(frame.width, frame.height);
     unsafe {
         SetStretchBltMode(dc, HALFTONE);
         StretchDIBits(
@@ -3225,6 +3274,11 @@ mod tests {
         assert_eq!(page.raster.bitmap, raster);
         assert_eq!(page.composite.as_ref().unwrap().bitmap, composite);
         assert_eq!(page.ink_version.unwrap().append_from(ink_version), Some(1));
+        let composite = page.composite.as_ref().unwrap();
+        assert!(composite.pixels.is_some());
+        let patch = composite.patch.expect("an appended stroke only updates its bounding region");
+        assert!(patch.right - patch.left < viewport.right - viewport.left);
+        assert!(patch.bottom - patch.top < viewport.bottom - viewport.top);
         let committed = page.ink_version;
         reader.ink.undo();
         reader.prepare_page_surface(dc, &layout);

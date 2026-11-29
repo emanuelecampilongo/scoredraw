@@ -132,6 +132,33 @@ impl Context {
         }
     }
 
+    pub(super) fn opaque_pen(
+        &self,
+        quads: impl Iterator<Item = [PointF; 4]>,
+        dots: impl Iterator<Item = (f32, f32, f32)>,
+        tint: u32,
+    ) {
+        unsafe {
+            self.brush.SetColor(&color(tint));
+            for quad in quads {
+                let points = quad.map(|p| Vector2 { X: p.X, Y: p.Y });
+                let Ok(geometry) = self.factory.CreatePathGeometry() else { continue };
+                let Ok(sink) = geometry.Open() else { continue };
+                sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&points[1..]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    self.target.FillGeometry(&geometry, &self.brush, None::<&ID2D1Brush>);
+                }
+            }
+            for (x, y, radius) in dots {
+                self.target.FillEllipse(&D2D1_ELLIPSE {
+                    point: Vector2 { X: x, Y: y }, radiusX: radius, radiusY: radius,
+                }, &self.brush);
+            }
+        }
+    }
+
     fn geometry(&self, path: &Path) -> Result<ID2D1PathGeometry> {
         unsafe {
             let geometry = self.factory.CreatePathGeometry()?;

@@ -43,6 +43,26 @@ pub struct Canvas(
 );
 
 impl Canvas {
+    pub(crate) fn opaque_pen(
+        &self,
+        quads: impl Iterator<Item = [PointF; 4]>,
+        dots: impl Iterator<Item = (f32, f32, f32)>,
+        color: u32,
+    ) {
+        if let Some(context) = &self.1 {
+            context.opaque_pen(quads, dots, color);
+            return;
+        }
+        self.brush(color, |brush| unsafe {
+            for quad in quads {
+                GdipFillPolygon(self.0, brush, quad.as_ptr(), 4, FillModeWinding);
+            }
+            for (x, y, radius) in dots {
+                GdipFillEllipse(self.0, brush, x - radius, y - radius, radius * 2.0, radius * 2.0);
+            }
+        });
+    }
+
     pub fn new(dc: HDC) -> Option<Self> {
         if let Some(context) = native::current(dc) {
             return Some(Self(null_mut(), Some(context), std::cell::Cell::new(0)));

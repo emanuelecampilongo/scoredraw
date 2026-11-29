@@ -143,27 +143,51 @@ impl Renderer {
     }
 
     fn texture(&mut self, surface: &Surface) -> Result<ID2D1Bitmap> {
-        let bitmap = if let Some(index) = self.textures.iter().position(|(id, revision, _)| {
-            *id == surface.id && *revision == surface.revision
-        }) {
-            self.textures.remove(index).unwrap().2
-        } else {
-            self.textures.retain(|(id, _, _)| *id != surface.id);
-            let pixels = read_pixels(surface)?;
-            unsafe {
-                self.target.CreateBitmap(
-                    D2D_SIZE_U { width: surface.width as u32, height: surface.height as u32 },
-                    Some(pixels.as_ptr().cast()),
-                    surface.width as u32 * 4,
-                    &D2D1_BITMAP_PROPERTIES { pixelFormat: PIXEL_FORMAT, dpiX: 96.0, dpiY: 96.0 },
-                )?
+        let previous = self.textures.iter().position(|(id, _, _)| *id == surface.id)
+            .and_then(|index| self.textures.remove(index));
+        let pitch = surface.width as u32 * 4;
+        let bitmap = match previous {
+            Some((_, revision, bitmap)) if revision == surface.revision => bitmap,
+            Some((_, revision, bitmap))
+                if revision + 1 == surface.revision && surface.patch.is_some() && surface.pixels.is_some() =>
+            {
+                let patch = surface.patch.unwrap();
+                let pixels = surface.pixels.unwrap();
+                let region = D2D_RECT_U { left: patch.left as u32, top: patch.top as u32,
+                    right: patch.right as u32, bottom: patch.bottom as u32 };
+                unsafe {
+                    GdiFlush().ok()?;
+                    let start = pixels.as_ptr().add(patch.top as usize * pitch as usize + patch.left as usize * 4);
+                    bitmap.CopyFromMemory(Some(&region), start.cast(), pitch)?;
+                }
+                bitmap
             }
+            _ => self.upload_surface(surface, pitch)?,
         };
         self.textures.push_back((surface.id, surface.revision, bitmap.clone()));
         if self.textures.len() > 4 {
             self.textures.pop_front();
         }
         Ok(bitmap)
+    }
+
+    fn upload_surface(&self, surface: &Surface, pitch: u32) -> Result<ID2D1Bitmap> {
+        let readback;
+        let pixels = if let Some(pixels) = surface.pixels {
+            unsafe { GdiFlush().ok()? };
+            pixels.as_ptr().cast_const()
+        } else {
+            readback = read_pixels(surface)?;
+            readback.as_ptr()
+        };
+            unsafe {
+                self.target.CreateBitmap(
+                    D2D_SIZE_U { width: surface.width as u32, height: surface.height as u32 },
+                    Some(pixels.cast()),
+                    pitch,
+                    &D2D1_BITMAP_PROPERTIES { pixelFormat: PIXEL_FORMAT, dpiX: 96.0, dpiY: 96.0 },
+                )
+            }
     }
 }
 
@@ -239,18 +263,7 @@ fn background() -> D2D1_COLOR_F {
 
 fn read_pixels(surface: &Surface) -> Result<Vec<u8>> {
     let mut pixels = vec![0; surface.width as usize * surface.height as usize * 4];
-    let mut info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: surface.width,
-            biHeight: -surface.height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut info = bitmap_info(surface.width, surface.height);
     unsafe {
         SelectObject(surface.dc, surface.previous);
         let rows = GetDIBits(

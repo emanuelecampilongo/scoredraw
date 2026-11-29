@@ -764,6 +764,34 @@ impl Ink {
         }
     }
 
+    pub fn committed_damage(&self, area: RECT, from: usize) -> Option<RECT> {
+        self.marks[from..self.layer_version().count].iter().filter_map(|mark| {
+            match mark {
+                Mark::Stroke { points, style, .. } => {
+                    let first = points.first()?.client(area);
+                    let short = (area.right - area.left).min(area.bottom - area.top) as f32;
+                    let pad = (style.width * short).ceil() as i32 + 4;
+                    let mut bounds = RECT { left: first.x, top: first.y, right: first.x, bottom: first.y };
+                    for p in points.iter().skip(1) {
+                        let p = p.client(area);
+                        bounds.left = bounds.left.min(p.x);
+                        bounds.top = bounds.top.min(p.y);
+                        bounds.right = bounds.right.max(p.x);
+                        bounds.bottom = bounds.bottom.max(p.y);
+                    }
+                    Some(RECT { left: bounds.left - pad, top: bounds.top - pad,
+                        right: bounds.right + pad, bottom: bounds.bottom + pad })
+                }
+                Mark::Shape { bounds, .. } => {
+                    let bounds = bounds.pixels(area);
+                    Some(RECT { left: bounds.left - 2, top: bounds.top - 2,
+                        right: bounds.right + 2, bottom: bounds.bottom + 2 })
+                }
+            }
+        }).reduce(|a, b| RECT { left: a.left.min(b.left), top: a.top.min(b.top),
+            right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) })
+    }
+
     fn active_stroke(&self) -> Option<&Mark> {
         if matches!(
             self.gesture.as_ref().map(|gesture| &gesture.action),
@@ -832,7 +860,9 @@ fn draw_mark(canvas: &Canvas, area: RECT, mark: &Mark, clip: RECT) {
             points,
         } => {
             let scale = (area.right - area.left).min(area.bottom - area.top) as f32;
-            let samples = stroke_samples(points, area, style.width * scale, *variable);
+            let width = style.width * scale;
+            let points = stroke_points_in_clip(points, area, clip, width);
+            let samples = stroke_samples(points, area, width, *variable);
             draw_stroke_clipped(
                 canvas,
                 &samples,
@@ -892,6 +922,31 @@ impl StrokeSample {
     fn distance(self, end: Self) -> f32 {
         (self.x - end.x).hypot(self.y - end.y)
     }
+}
+
+fn stroke_points_in_clip(points: &[Point], area: RECT, clip: RECT, width: f32) -> &[Point] {
+    if points.len() < 8 { return points; }
+    let w = (area.right - area.left).max(1) as f32;
+    let h = (area.bottom - area.top).max(1) as f32;
+    // Padding covers the widest pressure sample and antialiasing. Curves stay
+    // inside the union of their local control points.
+    let pad = width.max(1.0) + 2.0;
+    let left = ((clip.left - area.left) as f32 - pad) / w;
+    let right = ((clip.right - area.left) as f32 + pad) / w;
+    let top = ((clip.top - area.top) as f32 - pad) / h;
+    let bottom = ((clip.bottom - area.top) as f32 + pad) / h;
+    // A quadratic can cut a corner even if neither of the two straight
+    // segments touches the clip, so also test their three-point bounds.
+    let touches_curve = |triple: &[Point]| {
+        let [a, b, c] = [triple[0], triple[1], triple[2]];
+        a.x.max(b.x).max(c.x) >= left && a.x.min(b.x).min(c.x) <= right
+            && a.y.max(b.y).max(c.y) >= top && a.y.min(b.y).min(c.y) <= bottom
+    };
+    let Some(first) = points.windows(3).position(touches_curve) else { return &[] };
+    let last = points.windows(3).rposition(touches_curve).unwrap_or(first);
+    // Keep enough neighboring points to preserve pressure and smoothing at
+    // both ends of the visible portion.
+    &points[first.saturating_sub(3)..(last + 6).min(points.len())]
 }
 
 fn stroke_samples(points: &[Point], area: RECT, width: f32, variable: bool) -> Vec<StrokeSample> {
@@ -1022,6 +1077,17 @@ fn draw_stroke_clipped(
     if samples.is_empty() || color >> 24 == 0 {
         return;
     }
+    let dots = || samples.iter().filter(|sample| {
+        sample.x + sample.radius >= clip.left as f32
+            && sample.x - sample.radius <= clip.right as f32
+            && sample.y + sample.radius >= clip.top as f32
+            && sample.y - sample.radius <= clip.bottom as f32
+    }).map(|sample| (sample.x, sample.y, sample.radius));
+    let quads = || stroke_quads(samples).filter(|quad| polygon_overlaps(quad, clip));
+    if variable && color >> 24 == 255 {
+        canvas.opaque_pen(quads(), dots(), color);
+        return;
+    }
     let Some(path) = Path::new() else { return };
     if !variable {
         for polygon in highlighter_polygons(samples) {
@@ -1032,19 +1098,11 @@ fn draw_stroke_clipped(
         canvas.fill_path(&path, color);
         return;
     }
-    for quad in stroke_quads(samples) {
-        if polygon_overlaps(&quad, clip) {
-            path.polygon(&quad);
-        }
+    for quad in quads() {
+        path.polygon(&quad);
     }
-    for sample in samples {
-        if sample.x + sample.radius >= clip.left as f32
-            && sample.x - sample.radius <= clip.right as f32
-            && sample.y + sample.radius >= clip.top as f32
-            && sample.y - sample.radius <= clip.bottom as f32
-        {
-            path.dot(sample.x, sample.y, sample.radius);
-        }
+    for (x, y, radius) in dots() {
+        path.dot(x, y, radius);
     }
     // Fill all segments together so a translucent stroke has uniform opacity at its joins.
     canvas.fill_path(&path, color);
@@ -1315,6 +1373,25 @@ mod tests {
         let trash = geometry.trash(staff).unwrap();
         assert_eq!(trash.right - trash.left, 66);
         assert!(trash.bottom + geometry.px(9.0) < control.top);
+    }
+
+    #[test]
+    fn clipped_thick_stroke_keeps_the_visible_pressure_samples() {
+        let points: Vec<_> = (0..100).map(|i| Point {
+            x: i as f32 / 100.0,
+            y: if i % 5 == 0 { 0.53 } else { 0.5 },
+            pressure: (i % 9) as f32 / 8.0,
+        }).collect();
+        let area = RECT { left: 0, top: 0, right: 2000, bottom: 1000 };
+        let clip = RECT { left: 1780, top: 400, right: 2000, bottom: 650 };
+        let clipped = stroke_points_in_clip(&points, area, clip, 80.0);
+        assert!(clipped.len() < points.len() / 2);
+        let visible = |p: &StrokeSample| p.x + p.radius >= clip.left as f32;
+        let full: Vec<_> = stroke_samples(&points, area, 80.0, true).into_iter()
+            .filter(visible).map(|p| (p.x, p.y, p.radius)).collect();
+        let optimised: Vec<_> = stroke_samples(clipped, area, 80.0, true).into_iter()
+            .filter(visible).map(|p| (p.x, p.y, p.radius)).collect();
+        assert_eq!(full, optimised);
     }
 
     #[test]

@@ -356,6 +356,12 @@ impl Reader {
                     E::DeleteShape,
                     self.can_delete_shape(),
                 ),
+                (
+                    tr!("Preferenze…", "Settings…"),
+                    Glyph::Sliders,
+                    E::Advanced,
+                    true,
+                ),
             ],
             Menu::View => &[
                 (
@@ -401,12 +407,6 @@ impl Reader {
                     C::Tool(self.tool).icon(),
                     E::Command(C::Settings),
                     has_options,
-                ),
-                (
-                    tr!("Preferenze…", "Settings…"),
-                    Glyph::Sliders,
-                    E::Advanced,
-                    true,
                 ),
             ],
             Menu::Help => &[

@@ -132,16 +132,16 @@ impl Context {
         }
     }
 
-    pub(super) fn opaque_pen(
+    pub(super) fn opaque_stroke<const N: usize>(
         &self,
-        quads: impl Iterator<Item = [PointF; 4]>,
+        polygons: impl Iterator<Item = [PointF; N]>,
         dots: impl Iterator<Item = (f32, f32, f32)>,
         tint: u32,
     ) {
         unsafe {
             self.brush.SetColor(&color(tint));
-            for quad in quads {
-                let points = quad.map(|p| Vector2 { X: p.X, Y: p.Y });
+            for polygon in polygons {
+                let points = polygon.map(|p| Vector2 { X: p.X, Y: p.Y });
                 let Ok(geometry) = self.factory.CreatePathGeometry() else { continue };
                 let Ok(sink) = geometry.Open() else { continue };
                 sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_FILLED);
@@ -293,6 +293,7 @@ mod tests {
             target.Clear(Some(&color(0xff000000)));
             let box_rect = RECT { left: 6, top: 6, right: 32, bottom: 32 };
             context.push_opacity(box_rect, 0.5);
+            context.rounded(box_rect, 8, 0xffff0000);
             context.rounded(box_rect, 8, 0xffff0000);
             context.pop_opacity();
             let path = Path::new().unwrap();

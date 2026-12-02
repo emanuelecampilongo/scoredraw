@@ -70,6 +70,7 @@ pub enum Event {
     Finalize,
     CloseDocument,
     DefaultPdf,
+    DesktopShortcut,
     OpenStore,
     DismissStoreUpdate,
     AudioToggle(usize),
@@ -524,7 +525,7 @@ impl Overlay {
                     332
                 }
             }
-            Sheet::Preferences => 263,
+            Sheet::Preferences => 321,
             Sheet::About => 299,
         };
         let width_dp = if sheet == Sheet::Bookmarks { 386 } else { 320 };
@@ -931,7 +932,13 @@ impl Card {
             E::DefaultPdf,
             false,
         );
-        self.label([18, 175, 282, 28], tr!("Lingua", "Language"), 15, true);
+        self.button(
+            [16, 175, 288, 48],
+            tr!("Crea collegamento sul desktop", "Create desktop shortcut"),
+            E::DesktopShortcut,
+            false,
+        );
+        self.label([18, 233, 282, 28], tr!("Lingua", "Language"), 15, true);
         for (index, (preference, label)) in [
             (LanguagePreference::System, tr!("Automatica", "Automatic")),
             (LanguagePreference::Italian, "Italiano"),
@@ -941,7 +948,7 @@ impl Card {
         .enumerate()
         {
             self.button(
-                [16 + index as i32 * 98, 207, 92, 40],
+                [16 + index as i32 * 98, 265, 92, 40],
                 label,
                 E::Language(preference),
                 data.language == preference,

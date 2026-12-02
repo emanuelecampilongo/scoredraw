@@ -85,6 +85,7 @@ const WELCOME_LOGO: &[u8] = include_bytes!("../assets/scoredraw.png");
 
 mod animation;
 mod direct2d;
+mod shortcut;
 mod turn_probe;
 mod association;
 mod browse;
@@ -120,7 +121,7 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
         store: Some(store.clone()),
         recent: store.recent().unwrap_or_default(),
         favorites: store.favorites().unwrap_or_default(),
-        tool: settings.active_tool,
+        tool: Tool::Pen,
         settings,
         frame_timing: std::env::var_os("SCOREDRAW_RENDER_TRACE").map(|_| animation::FrameTiming::default()),
         turn_probe: turn_probe::Probe::from_env(),

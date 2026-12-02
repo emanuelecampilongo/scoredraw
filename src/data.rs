@@ -1,4 +1,3 @@
-use crate::ink::Tool;
 use crate::overlay::SWATCHES;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -92,7 +91,6 @@ pub struct Settings {
     pub highlighter: Style,
     pub rectangle: Style,
     pub staff: Style,
-    pub active_tool: Tool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -160,7 +158,6 @@ impl Default for Settings {
                 opacity: 255,
                 width: 0.0015,
             },
-            active_tool: Tool::default(),
         }
     }
 }

@@ -43,24 +43,73 @@ pub struct Canvas(
 );
 
 impl Canvas {
-    pub(crate) fn opaque_pen(
+    pub(crate) fn opaque_stroke<const N: usize>(
         &self,
-        quads: impl Iterator<Item = [PointF; 4]>,
+        polygons: impl Iterator<Item = [PointF; N]>,
         dots: impl Iterator<Item = (f32, f32, f32)>,
         color: u32,
     ) {
         if let Some(context) = &self.1 {
-            context.opaque_pen(quads, dots, color);
+            context.opaque_stroke(polygons, dots, color);
             return;
         }
         self.brush(color, |brush| unsafe {
-            for quad in quads {
-                GdipFillPolygon(self.0, brush, quad.as_ptr(), 4, FillModeWinding);
+            for polygon in polygons {
+                GdipFillPolygon(self.0, brush, polygon.as_ptr(), N as i32, FillModeWinding);
             }
             for (x, y, radius) in dots {
                 GdipFillEllipse(self.0, brush, x - radius, y - radius, radius * 2.0, radius * 2.0);
             }
         });
+    }
+
+    pub(crate) fn stroke_group(&self, bounds: RECT, opacity: u8, draw: impl FnOnce(&Self)) -> bool {
+        if opacity == 255 {
+            draw(self);
+            return true;
+        }
+        if let Some(context) = &self.1 {
+            context.push_opacity(bounds, f32::from(opacity) / 255.0);
+            draw(self);
+            context.pop_opacity();
+            return true;
+        }
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
+        if width <= 0 || height <= 0 { return true; }
+        // GDI+ has no general opacity layer. Paint the opaque stroke into a
+        // premultiplied bitmap of just its affected region and blend it once.
+        const PREMULTIPLIED_BGRA: i32 = 0x000e_200b;
+        unsafe {
+            let mut bitmap = null_mut();
+            if GdipCreateBitmapFromScan0(width, height, 0, PREMULTIPLIED_BGRA, None, &mut bitmap) != gdi::Ok {
+                return false;
+            }
+            let mut graphics = null_mut();
+            let mut attributes = null_mut();
+            let ready = GdipGetImageGraphicsContext(bitmap.cast(), &mut graphics) == gdi::Ok
+                && GdipCreateImageAttributes(&mut attributes) == gdi::Ok;
+            let result = if ready {
+                let canvas = Self(graphics, None, std::cell::Cell::new(0));
+                GdipGraphicsClear(graphics, 0);
+                GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+                GdipTranslateWorldTransform(graphics, -bounds.left as f32, -bounds.top as f32, MatrixOrderAppend);
+                draw(&canvas);
+                drop(canvas);
+                graphics = null_mut();
+                let mut matrix = ColorMatrix::default();
+                for i in [0, 6, 12, 24] { matrix.m[i] = 1.0; }
+                matrix.m[18] = f32::from(opacity) / 255.0;
+                GdipSetImageAttributesColorMatrix(attributes, ColorAdjustTypeBitmap, true,
+                    &matrix, null_mut(), ColorMatrixFlagsDefault) == gdi::Ok
+                    && GdipDrawImageRectRectI(self.0, bitmap.cast(), bounds.left, bounds.top,
+                        width, height, 0, 0, width, height, UnitPixel, attributes, 0, null_mut()) == gdi::Ok
+            } else { false };
+            if !graphics.is_null() { GdipDeleteGraphics(graphics); }
+            if !attributes.is_null() { GdipDisposeImageAttributes(attributes); }
+            GdipDisposeImage(bitmap.cast());
+            result
+        }
     }
 
     pub fn new(dc: HDC) -> Option<Self> {

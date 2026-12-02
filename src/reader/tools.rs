@@ -20,23 +20,14 @@ impl Reader {
         true
     }
 
-    fn select_tool(&mut self, hwnd: HWND, tool: Tool) {
+    fn select_tool(&mut self, tool: Tool) {
         self.tool = tool;
-        if self.settings.active_tool != tool {
-            self.commit_settings(
-                hwnd,
-                Settings {
-                    active_tool: tool,
-                    ..self.settings
-                },
-            );
-        }
     }
 
     pub(super) fn command(&mut self, hwnd: HWND, command: Command) {
         match command {
             Command::Tool(tool) => {
-                self.select_tool(hwnd, tool);
+                self.select_tool(tool);
                 if self.overlay.drawer && self.overlay.sheet == Some(Sheet::Style) {
                     if tool.has_options() {
                         self.drawer_tool = Some(tool);
@@ -69,7 +60,7 @@ impl Reader {
                 self.close_drawer(hwnd);
             }
             Command::ToolOptions(tool) if self.total > 0 => {
-                self.select_tool(hwnd, tool);
+                self.select_tool(tool);
                 self.open_sheet(hwnd, Sheet::Style);
             }
             Command::ToolOptions(_) | Command::Shapes | Command::Back => {}
@@ -445,6 +436,16 @@ impl Reader {
             Event::DefaultPdf => {
                 let _ = unsafe { PostMessageW(Some(hwnd), DEFAULT_PDF, WPARAM(1), LPARAM(0)) };
             }
+            Event::DesktopShortcut => match shortcut::create() {
+                Ok(path) => self.notify(hwnd, trf!(
+                    "Collegamento sul desktop · {}", "Desktop shortcut · {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                )),
+                Err(error) => self.notify(hwnd, trf!(
+                    "Impossibile creare il collegamento · {error}",
+                    "Couldn’t create the shortcut · {error}"
+                )),
+            },
             Event::OpenStore => store_update::open_listing(hwnd),
             Event::DismissStoreUpdate => self.store_update_available = false,
             Event::AddFavorite => self.save_favorite(hwnd, None),

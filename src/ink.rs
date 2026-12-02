@@ -1084,16 +1084,32 @@ fn draw_stroke_clipped(
             && sample.y - sample.radius <= clip.bottom as f32
     }).map(|sample| (sample.x, sample.y, sample.radius));
     let quads = || stroke_quads(samples).filter(|quad| polygon_overlaps(quad, clip));
-    if variable && color >> 24 == 255 {
-        canvas.opaque_pen(quads(), dots(), color);
+    let highlighter = || highlighter_polygons(samples).filter(|polygon| polygon_overlaps(polygon, clip));
+    let mut dirty = RECT { left: clip.right, top: clip.bottom, right: clip.left, bottom: clip.top };
+    for sample in samples {
+        dirty.left = dirty.left.min((sample.x - sample.radius).floor() as i32 - 2);
+        dirty.top = dirty.top.min((sample.y - sample.radius).floor() as i32 - 2);
+        dirty.right = dirty.right.max((sample.x + sample.radius).ceil() as i32 + 2);
+        dirty.bottom = dirty.bottom.max((sample.y + sample.radius).ceil() as i32 + 2);
+    }
+    dirty.left = dirty.left.max(clip.left);
+    dirty.top = dirty.top.max(clip.top);
+    dirty.right = dirty.right.min(clip.right);
+    dirty.bottom = dirty.bottom.min(clip.bottom);
+    let solid = color | 0xff00_0000;
+    if canvas.stroke_group(dirty, (color >> 24) as u8, |canvas| {
+        if variable {
+            canvas.opaque_stroke(quads(), dots(), solid);
+        } else {
+            canvas.opaque_stroke(highlighter(), std::iter::empty(), solid);
+        }
+    }) {
         return;
     }
     let Some(path) = Path::new() else { return };
     if !variable {
-        for polygon in highlighter_polygons(samples) {
-            if polygon_overlaps(&polygon, clip) {
-                path.polygon(&polygon);
-            }
+        for polygon in highlighter() {
+            path.polygon(&polygon);
         }
         canvas.fill_path(&path, color);
         return;

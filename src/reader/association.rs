@@ -63,7 +63,7 @@ fn remember_prompt(hwnd: HWND, state: &RefCell<Reader>) {
     }
 }
 
-fn package_app_id() -> Option<String> {
+pub(super) fn package_app_id() -> Option<String> {
     let mut value = [0; 256];
     let mut len = value.len() as u32;
     if unsafe { GetCurrentApplicationUserModelId(&mut len, Some(PWSTR(value.as_mut_ptr()))) }

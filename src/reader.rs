@@ -3365,10 +3365,11 @@ mod tests {
             let top = logo.top;
             let pixel = |y| unsafe { GetPixel(surface.dc, center, top + y) };
             assert_eq!(pixel(0), BACKGROUND);
-            assert_eq!(pixel(layout.px(19)), ACCENT);
+            let logo_fill = COLORREF(0x87_C9_B7); // #B7C987 in Win32 BGR order.
+            assert_eq!(pixel(layout.px(19)), logo_fill);
             assert!((1..layout.px(19)).any(|y| {
                 let color = pixel(y);
-                color != BACKGROUND && color != ACCENT
+                color != BACKGROUND && color != logo_fill
             }));
         }
         assert_ne!(unsafe { ReleaseDC(None, screen) }, 0);

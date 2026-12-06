@@ -1,14 +1,9 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
-  <title id="title">Documento PDF | ScoreDraw</title>
-  <desc id="desc">Foglio bianco con contorno scuro, angolo ripiegato grigio e logo verde di ScoreDraw.</desc>
-  <path d="M63 14 H155 L204 63 V223 Q204 236 191 236 H62 Q49 236 49 223 V27 Q49 14 63 14 Z" fill="#F8FAFD" stroke="#53515A" stroke-width="6" stroke-linejoin="round"/>
-  <path d="M155 14 V52 Q155 63 166 63 H204 Z" fill="#D8DFEA" stroke="#53515A" stroke-width="4" stroke-linejoin="round"/>
-  <g transform="translate(53 66) scale(.58)">
-    <path d="M 83 37 C 58 41 43 57 38 86 L 25 179 C 21 208 35 226 64 227 L 171 227 C 198 227 214 210 217 182 L 233 74 C 238 43 222 23 194 23 Z" fill="#BACD90"/>
-    <g fill="none" stroke="#1B1E18" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M65 86 H190 M65 106 H190 M65 126 H190 M65 146 H190 M65 166 H190" stroke-width="7"/>
-      <path d="M72 159 C85 136 105 105 119 101 C136 96 116 139 121 145 C127 153 144 125 154 125 C164 124 157 144 168 140 C176 137 181 133 185 132" stroke-width="13"/>
-    </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <path fill="#F4F7EB" stroke="#638048" stroke-width="5.5" stroke-linejoin="round" d="M35 14 L80 6 L118 39 L109 99 C107 113 99 121 83 121 H25 C11 121 6 112 8 98 L15 44 C17 28 23 19 35 14 Z"/>
+  <path fill="#B7C987" stroke="#638048" stroke-width="4" stroke-linejoin="round" d="M80 7 L117 39 L88 43 Q76 44 77 34 Z"/>
+  <g transform="translate(0 10)">
+    <path fill="none" stroke="#62754C" stroke-width="2.75" stroke-linecap="round" d="M32.5 43 H95 M32.5 53 H95 M32.5 63 H95 M32.5 73 H95 M32.5 83 H95"/>
+    <path fill="none" stroke="#F4F7EB" stroke-width="9" stroke-linecap="round" stroke-linejoin="round" d="M36 79.5 C42.5 68 52.5 52.5 59.5 50.5 C68 48 58 69.5 60.5 72.5 C63.5 76.5 72 62.5 77 62.5 C82 62 78.5 72 84 70 C88 68.5 90.5 66.5 92.5 66"/>
+    <path fill="none" stroke="#262237" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" d="M36 79.5 C42.5 68 52.5 52.5 59.5 50.5 C68 48 58 69.5 60.5 72.5 C63.5 76.5 72 62.5 77 62.5 C82 62 78.5 72 84 70 C88 68.5 90.5 66.5 92.5 66"/>
   </g>
 </svg>

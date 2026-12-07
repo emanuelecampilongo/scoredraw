@@ -155,7 +155,7 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
             WINDOW_EX_STYLE::default(),
             class_name,
             w!("ScoreDraw"),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            chrome::READER_WINDOW_STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             940,
@@ -1987,7 +1987,7 @@ impl Reader {
                 SetWindowLongPtrW(
                     hwnd,
                     GWL_STYLE,
-                    (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN).0 as isize,
+                    (chrome::READER_WINDOW_STYLE | WS_VISIBLE).0 as isize,
                 );
                 let _ = SetWindowPlacement(hwnd, &placement);
                 let _ = SetWindowPos(

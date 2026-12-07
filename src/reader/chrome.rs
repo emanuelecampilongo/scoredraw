@@ -160,8 +160,25 @@ impl Strip {
     }
 }
 
+// ScoreDraw owns the title bar and its three buttons. Keep the native sizing and
+// system-command styles, but do not ask DWM to create a second caption.
+pub(super) const READER_WINDOW_STYLE: WINDOW_STYLE =
+    WINDOW_STYLE((WS_OVERLAPPEDWINDOW.0 & !WS_CAPTION.0) | WS_CLIPCHILDREN.0);
+
 fn enabled(hwnd: HWND) -> bool {
-    unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 }
+    unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0 }
+}
+
+fn top_resize_hit(client: RECT, point: POINT, border: i32) -> Option<i32> {
+    (point.y < client.top + border).then(|| {
+        if point.x < client.left + border {
+            HTTOPLEFT as i32
+        } else if point.x >= client.right - border {
+            HTTOPRIGHT as i32
+        } else {
+            HTTOP as i32
+        }
+    })
 }
 
 pub fn frame_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -170,7 +187,6 @@ pub fn frame_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
     }
     unsafe {
         if msg == WM_NCCALCSIZE {
-            // Let Windows reserve the resizable frame, including the insets of a maximized window.
             let rect = if wp.0 == 0 {
                 lp.0 as *mut RECT
             } else {
@@ -178,24 +194,30 @@ pub fn frame_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
             };
             let proposed = *rect;
             DefWindowProcW(hwnd, msg, wp, lp);
-            let border = ((*rect).left - proposed.left).max(0);
-            (*rect).top = proposed.top + border;
+            // Preserve monitor-edge clipping when maximized, but reserve
+            // only the sizing inset, not the native caption height.
+            let side_inset = ((*rect).left - proposed.left).max(0);
+            (*rect).top = proposed.top + if IsZoomed(hwnd).as_bool() { side_inset } else { 0 };
             return Some(LRESULT(0));
         }
         let mut point = point_from_mouse(lp);
         let _ = ScreenToClient(hwnd, &mut point);
         let layout = Layout::new(hwnd, false);
-        if !inside(layout.client, point) {
-            if point.y < layout.client.top && !IsZoomed(hwnd).as_bool() {
-                let edge = if point.x < layout.client.left {
-                    HTTOPLEFT
-                } else if point.x >= layout.client.right {
-                    HTTOPRIGHT
-                } else {
-                    HTTOP
-                };
-                return Some(LRESULT(edge as isize));
+        if !IsZoomed(hwnd).as_bool() {
+            let mut bounds = RECT::default();
+            let mut origin = POINT::default();
+            let border = if GetWindowRect(hwnd, &mut bounds).is_ok()
+                && ClientToScreen(hwnd, &mut origin).as_bool()
+            {
+                (origin.x - bounds.left).max(1)
+            } else {
+                1
+            };
+            if let Some(code) = top_resize_hit(layout.client, point, border) {
+                return Some(LRESULT(code as isize));
             }
+        }
+        if !inside(layout.client, point) {
             return None;
         }
         let strip = layout.strip?;
@@ -207,6 +229,31 @@ pub fn frame_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
         Some(LRESULT(code as isize))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_window_has_sizing_styles_without_native_caption() {
+        assert_eq!(READER_WINDOW_STYLE.0 & WS_CAPTION.0, 0);
+        for flag in [WS_THICKFRAME, WS_SYSMENU, WS_MINIMIZEBOX, WS_MAXIMIZEBOX] {
+            assert_ne!(READER_WINDOW_STYLE.0 & flag.0, 0);
+        }
+    }
+
+    #[test]
+    fn restored_top_edge_resizes_without_stealing_caption_button_center() {
+        let client = RECT { left: 0, top: 0, right: 800, bottom: 600 };
+        assert_eq!(top_resize_hit(client, POINT { x: 2, y: 1 }, 8), Some(HTTOPLEFT as i32));
+        assert_eq!(top_resize_hit(client, POINT { x: 400, y: 1 }, 8), Some(HTTOP as i32));
+        assert_eq!(top_resize_hit(client, POINT { x: 798, y: 1 }, 8), Some(HTTOPRIGHT as i32));
+        let close_center = POINT { x: 778, y: 21 };
+        assert_eq!(top_resize_hit(client, close_center, 8), None);
+        assert_eq!(Strip::new(client, 1.0).hit(close_center), Some(Target::Close));
+    }
+}
+
 
 impl Reader {
     pub(super) fn update_chrome_hover(&mut self, hwnd: HWND, point: POINT) {

@@ -244,7 +244,7 @@ impl LayerVersion {
 enum Damage {
     #[default]
     None,
-    Stroke {
+    Area {
         bounds: Bounds,
         width: f32,
     },
@@ -252,36 +252,30 @@ enum Damage {
 }
 
 impl Damage {
+    fn region(&mut self, next: Bounds, next_width: f32) {
+        *self = match *self {
+            Self::Full => Self::Full,
+            Self::None => Self::Area { bounds: next, width: next_width },
+            Self::Area { bounds, width } => {
+                let x = bounds.x.min(next.x);
+                let y = bounds.y.min(next.y);
+                Self::Area {
+                    width: width.max(next_width),
+                    bounds: Bounds {
+                        x,
+                        y,
+                        w: (bounds.x + bounds.w).max(next.x + next.w) - x,
+                        h: (bounds.y + bounds.h).max(next.y + next.h) - y,
+                    },
+                }
+            }
+        };
+    }
+
     fn points(&mut self, points: &[Point], width: f32) {
-        if matches!(self, Self::Full) {
-            return;
-        }
         // A new sample can change the smoothed curve around the previous endpoint.
         for point in points.iter().rev().take(3) {
-            *self = match *self {
-                Self::Stroke { bounds, width } => {
-                    let x = bounds.x.min(point.x);
-                    let y = bounds.y.min(point.y);
-                    Self::Stroke {
-                        width,
-                        bounds: Bounds {
-                            x,
-                            y,
-                            w: (bounds.x + bounds.w).max(point.x) - x,
-                            h: (bounds.y + bounds.h).max(point.y) - y,
-                        },
-                    }
-                }
-                _ => Self::Stroke {
-                    bounds: Bounds {
-                        x: point.x,
-                        y: point.y,
-                        w: 0.0,
-                        h: 0.0,
-                    },
-                    width,
-                },
-            };
+            self.region(Bounds { x: point.x, y: point.y, w: 0.0, h: 0.0 }, width);
         }
     }
 }
@@ -337,7 +331,7 @@ impl Ink {
     pub fn layer_version(&self) -> LayerVersion {
         LayerVersion {
             generation: self.layer_generation,
-            count: self.marks.len() - usize::from(self.active_stroke().is_some()),
+            count: self.marks.len() - usize::from(self.active_mark().is_some()),
         }
     }
 
@@ -345,7 +339,7 @@ impl Ink {
         match std::mem::take(&mut self.damage) {
             Damage::None => None,
             Damage::Full => Some(viewport),
-            Damage::Stroke { bounds, width } => {
+            Damage::Area { bounds, width } => {
                 let zone = bounds.pixels(page);
                 let short = (page.right - page.left).min(page.bottom - page.top) as f32;
                 let pad = (width * short).ceil() as i32 + 5;
@@ -601,7 +595,9 @@ impl Ink {
                 Action::Erase
             }
             Tool::Staff | Tool::Rectangle => {
-                self.selected = None;
+                if self.selected.take().is_some() {
+                    self.damage = Damage::Full;
+                }
                 let staff = tool == Tool::Staff;
                 let (w, h) = if staff { (0.32, 0.045) } else { (0.18, 0.065) };
                 let default = Bounds {
@@ -615,8 +611,8 @@ impl Ink {
                     staff,
                     bounds: default,
                 });
-                self.change_layer();
-                self.damage = Damage::Full;
+                // Preview on the live layer until the shape is placed.
+                self.damage.region(default, 0.0);
                 changed = true;
                 Action::Shape {
                     start: point,
@@ -715,9 +711,9 @@ impl Ink {
                         default
                     };
                     if *bounds != resized {
+                        self.damage.region(*bounds, 0.0);
+                        self.damage.region(resized, 0.0);
                         *bounds = resized;
-                        self.layer_generation = self.layer_generation.wrapping_add(1);
-                        self.damage = Damage::Full;
                     }
                 }
             }
@@ -792,10 +788,10 @@ impl Ink {
             right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) })
     }
 
-    fn active_stroke(&self) -> Option<&Mark> {
+    fn active_mark(&self) -> Option<&Mark> {
         if matches!(
             self.gesture.as_ref().map(|gesture| &gesture.action),
-            Some(Action::Stroke)
+            Some(Action::Stroke | Action::Shape { .. })
         ) {
             self.marks.last()
         } else {
@@ -805,7 +801,7 @@ impl Ink {
 
     pub fn draw_live(&self, dc: HDC, geometry: InkArea, clip: RECT, tool: Tool) {
         let area = geometry.page;
-        if let Some(mark) = self.active_stroke()
+        if let Some(mark) = self.active_mark()
             && let Some(canvas) = Canvas::new(dc)
         {
             canvas.clip(clip);
@@ -1450,6 +1446,47 @@ mod tests {
         assert_eq!(revision.count, 0);
         ink.cancel_contact();
         assert_eq!(ink.layer_version().append_from(Some(revision)), Some(0));
+        assert_eq!(ink.layer_version().count, 1);
+    }
+
+    #[test]
+    fn dragging_a_new_staff_on_zoomed_page_does_not_invalidate_committed_ink() {
+        let scratch = data::Scratch::new();
+        let saver = Saver::start(None).unwrap();
+        let mut ink = Ink::default();
+        ink.bind(Some(scratch.0.join("staff.json")), &saver).unwrap();
+        let page = RECT { left: -800, top: -1100, right: 1800, bottom: 2300 };
+        let viewport = RECT { left: 0, top: 0, right: 900, bottom: 1200 };
+        let settings = Settings::default();
+        assert!(ink.begin(1, page, POINT { x: 100, y: 120 }, 0.6, Tool::Pen, &settings));
+        ink.cancel_contact();
+        ink.take_damage(page, viewport);
+        let committed = ink.layer_version();
+
+        assert!(ink.begin(2, page, POINT { x: 120, y: 150 }, 0.5, Tool::Staff, &settings));
+        let initial = ink.take_damage(page, viewport).unwrap();
+        assert_eq!(ink.layer_version(), committed);
+        assert!(initial.bottom - initial.top < 200);
+        assert!(matches!(ink.active_mark(), Some(Mark::Shape { staff: true, .. })));
+
+        ink.contact_update(2, page, POINT { x: 420, y: 240 });
+        let replace_default = ink.take_damage(page, viewport).unwrap();
+        assert!(replace_default.right >= initial.right);
+        assert!(replace_default.bottom >= initial.bottom);
+        ink.contact_update(2, page, POINT { x: 350, y: 195 });
+        let shrink = ink.take_damage(page, viewport).unwrap();
+        assert!(shrink.left < 120 && shrink.right > 420);
+        assert!(shrink.top < 150 && shrink.bottom > 240);
+        assert!(shrink.right - shrink.left < 330);
+        assert!(shrink.bottom - shrink.top < 120);
+        assert_eq!(ink.layer_version(), committed);
+
+        assert!(ink.complete_contact());
+        assert!(ink.active_mark().is_none());
+        assert_eq!(ink.layer_version().count, 2);
+        assert_eq!(ink.layer_version().append_from(Some(committed)), Some(1));
+        assert!(ink.has_selected_shape());
+        ink.undo();
         assert_eq!(ink.layer_version().count, 1);
     }
 

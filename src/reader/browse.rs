@@ -9,6 +9,7 @@ pub(super) const SEARCH_KEY: u32 = WM_APP + 32;
 pub(super) struct Browser {
     edit: Option<HWND>,
     edit_rect: RECT,
+    edit_shown: bool,
     mode: Option<Mode>,
     home_query: String,
     page_query: String,
@@ -155,6 +156,15 @@ impl Grid {
     }
 }
 
+fn search_edit_bounds(bounds: RECT, mode: Mode, layout: &Layout) -> RECT {
+    let height = layout.px(18).max(17).min(bounds.bottom - bounds.top);
+    let left = layout.px(if mode == Mode::Pages { 33 } else { 8 });
+    rect(
+        bounds.left + left, (bounds.top + bounds.bottom - height) / 2,
+        (bounds.right - bounds.left - left - layout.px(8)).max(1), height,
+    )
+}
+
 fn entry_name(entry: &ReadingPosition) -> String {
     entry.path.file_stem().unwrap_or(entry.path.as_os_str()).to_string_lossy().into_owned()
 }
@@ -222,11 +232,9 @@ impl Reader {
 
     pub(super) fn sync_search(&mut self, hwnd: HWND, layout: &Layout) {
         if hwnd.0.is_null() { return; }
-        let mode = self.browse_mode();
-        let Some(mode) = mode else {
-            if self.browser.mode.take().is_some() && let Some(edit) = self.browser.edit {
-                unsafe { let _ = ShowWindow(edit, SW_HIDE); }
-            }
+        let Some(mode) = self.browse_mode() else {
+            self.browser.mode = None;
+            self.hide_search(hwnd);
             return;
         };
         let bounds = match mode { Mode::Home => Home::new(layout).search, Mode::Pages => Grid::new(layout, self.scores.len() > 1).search };
@@ -252,13 +260,53 @@ impl Reader {
                 SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(0)), Some(LPARAM(cue.as_ptr() as isize)));
                 let _ = SetWindowTextW(edit, &HSTRING::from(self.search_text(mode)));
             }
-            if !changed && self.browser.edit_rect == bounds { return; }
-            self.browser.edit_rect = bounds;
-            let height = layout.px(18).max(17).min(bounds.bottom - bounds.top);
-            let left = layout.px(if mode == Mode::Pages { 33 } else { 8 });
-            let _ = SetWindowPos(edit, None, bounds.left + left, (bounds.top + bounds.bottom - height) / 2,
-                (bounds.right - bounds.left - left - layout.px(8)).max(1), height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let edit_bounds = search_edit_bounds(bounds, mode, layout);
+            if self.search_covered(layout, edit_bounds) {
+                self.hide_search(hwnd);
+            } else if !self.browser.edit_shown || self.browser.edit_rect != edit_bounds {
+                self.browser.edit_rect = edit_bounds;
+                self.browser.edit_shown = SetWindowPos(
+                    edit, None, edit_bounds.left, edit_bounds.top,
+                    edit_bounds.right - edit_bounds.left, edit_bounds.bottom - edit_bounds.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                ).is_ok();
+            }
         }
+    }
+
+    fn search_covered(&self, layout: &Layout, edit_bounds: RECT) -> bool {
+        // A native EDIT child always paints and receives clicks above the parent's custom menu.
+        // Hide it only where it would overlap, including during the menu's closing animation.
+        self.chrome_menu
+            .or(self.chrome_visual)
+            .and_then(|menu| self.chrome_card_for(layout, menu))
+            .is_some_and(|card| intersect(card.rect, edit_bounds).is_some())
+    }
+
+    fn hide_search(&mut self, hwnd: HWND) {
+        if let Some(edit) = self.browser.edit && std::mem::take(&mut self.browser.edit_shown) {
+            unsafe {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+                if GetFocus() == edit {
+                    let _ = SetFocus(Some(hwnd));
+                }
+                let _ = ShowWindow(edit, SW_HIDE);
+            }
+        }
+    }
+
+    fn draw_search_fallback(&self, dc: HDC, layout: &Layout, bounds: RECT, mode: Mode) {
+        if self.browser.edit_shown { return; }
+        let query = self.search_text(mode);
+        let (label, color) = if query.is_empty() {
+            (match mode {
+                Mode::Home => tr!("Cerca nei recenti", "Search recent PDFs"),
+                Mode::Pages => tr!("Cerca una pagina", "Find a page"),
+            }, MUTED)
+        } else {
+            (query, TEXT)
+        };
+        text_left(dc, search_edit_bounds(bounds, mode, layout), label, color, layout.px(14));
     }
 
     pub(super) fn search_command(&mut self, hwnd: HWND, wp: WPARAM) -> bool {
@@ -281,6 +329,10 @@ impl Reader {
     }
 
     pub(super) fn search_key(&mut self, hwnd: HWND, key: usize) {
+        if key == 27 && self.chrome_menu.take().is_some() {
+            repaint(hwnd);
+            return;
+        }
         match (self.browse_mode(), key) {
             (Some(Mode::Pages), 13) => {
                 if let Some((first, 1)) = self.grid_pages() { self.select_grid_page(hwnd, first); }
@@ -298,7 +350,7 @@ impl Reader {
             return false;
         }
         self.sync_search(hwnd, &Layout::new(hwnd, self.fullscreen.is_some()));
-        if let Some(edit) = self.browser.edit {
+        if self.browser.edit_shown && let Some(edit) = self.browser.edit {
             let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(edit)) };
         }
         true
@@ -658,6 +710,7 @@ impl Reader {
         text_left(dc, RECT { left: home.search.left, top: home.panel.top + px(8), bottom: home.search.top, ..home.search },
             tr!("PDF recenti", "Recent PDFs"), TEXT, px(20));
         rounded(dc, home.search, SURFACE, px(12));
+        self.draw_search_fallback(dc, layout, home.search, Mode::Home);
         let hits = self.recent_indices();
         if hits.is_empty() {
             text(dc, home.list, if self.recent.is_empty() { tr!("Nessun PDF recente", "No recent PDFs") }
@@ -696,6 +749,7 @@ impl Reader {
             text_left(dc, RECT { left: v.left + px(15), right: grid.search.left - px(5), top: v.top + px(6), bottom: v.top + px(54) },
                 tr!("Vai a pagina", "Go to page"), TEXT, px(23));
             rounded(dc, grid.search, SURFACE, px(14));
+            self.draw_search_fallback(dc, layout, grid.search, Mode::Pages);
             icons::draw(dc, Glyph::Search, RECT { right: grid.search.left + px(31), ..grid.search },
                 px(17) as f32, MUTED);
             icon_button(dc, grid.close, Glyph::X, true, layout.scale);
@@ -841,6 +895,25 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_masks_overlapping_home_search_until_the_fade_finishes() {
+        let client = rect(0, 0, 800, 600);
+        let strip = chrome::Strip::new(client, 1.0);
+        let layout = Layout { client, viewport: RECT { top: strip.rect.bottom, ..client },
+            strip: Some(strip), scale: 1.0, dpi: 1.0 };
+        let edit = search_edit_bounds(Home::new(&layout).search, Mode::Home, &layout);
+        let mut reader = Reader::default();
+        assert!(!reader.search_covered(&layout, edit));
+        reader.chrome_menu = Some(chrome::Menu::Help);
+        assert!(reader.search_covered(&layout, edit));
+        assert!(!reader.search_covered(&layout, rect(700, edit.top, 50, 20)));
+        reader.chrome_visual = reader.chrome_menu.take();
+        reader.overlay.popup_opacity = 0.3;
+        assert!(reader.search_covered(&layout, edit));
+        reader.chrome_visual = None;
+        assert!(!reader.search_covered(&layout, edit));
+    }
 
     #[test]
     fn recent_search_preserves_order_and_matches_file_names() {

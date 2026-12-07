@@ -1,10 +1,10 @@
-# Avvisi di terze parti
+# Third-Party Notices
 
 ## Lucide 0.511.0
 
 https://github.com/lucide-icons/lucide/tree/0.511.0
 
-Le icone vettoriali sono adattate per GDI+.
+The vector icons are adapted for GDI+.
 
 ~~~~
 ISC License
@@ -28,7 +28,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 https://github.com/feathericons/feather/tree/v4.29.2
 
-Alcune icone Lucide derivano da Feather.
+Some Lucide icons are derived from Feather.
 
 ~~~~
 The MIT License (MIT)

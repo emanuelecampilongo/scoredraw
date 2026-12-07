@@ -20,17 +20,17 @@ if (-not (Test-Path -LiteralPath $archive) -or (Get-FileHash -LiteralPath $archi
     Invoke-WebRequest -Uri $url -OutFile $archive
 }
 if ((Get-FileHash -LiteralPath $archive).Hash -ne $checksums[$Architecture]) {
-    throw "Il checksum di $archiveName non corrisponde alla release PDFium."
+    throw "The checksum of $archiveName does not match the PDFium release."
 }
 
 $entries = @(tar.exe -tf $archive)
-if ($LASTEXITCODE -ne 0) { throw 'Non è stato possibile leggere il pacchetto PDFium.' }
+if ($LASTEXITCODE -ne 0) { throw 'Could not read the PDFium archive.' }
 $members = @($entries | Where-Object { $_ -match '^(\./)?(bin/pdfium\.dll|LICEN[CS]E[^/]*|NOTICE[^/]*)$' })
 $notices = @($entries | Where-Object { $_ -match '^(\./)?licenses/[A-Za-z0-9_.-]+\.[A-Za-z0-9]+$' })
-if (-not ($members -match 'bin/pdfium\.dll$')) { throw 'pdfium.dll manca nel pacchetto.' }
-if ($notices.Count -eq 0) { throw 'Gli avvisi di terze parti mancano nel pacchetto PDFium.' }
+if (-not ($members -match 'bin/pdfium\.dll$')) { throw 'pdfium.dll is missing from the archive.' }
+if ($notices.Count -eq 0) { throw 'Third-party notices are missing from the PDFium archive.' }
 tar.exe -xf $archive -C $cache @members @notices
-if ($LASTEXITCODE -ne 0) { throw 'Non è stato possibile estrarre PDFium.' }
+if ($LASTEXITCODE -ne 0) { throw 'Could not extract PDFium.' }
 Copy-Item -LiteralPath (Join-Path $cache 'bin\pdfium.dll') -Destination $OutputDirectory
 foreach ($member in ($members -notmatch 'bin/pdfium\.dll$')) {
     $name = Split-Path $member -Leaf

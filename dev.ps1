@@ -3,7 +3,7 @@ $env:RUSTUP_HOME = Join-Path $scoreDrawToolchain 'rustup'
 $env:CARGO_HOME = Join-Path $scoreDrawToolchain 'cargo'
 $scoreDrawCargoBin = Join-Path $env:CARGO_HOME 'bin'
 if (-not (Test-Path -LiteralPath (Join-Path $scoreDrawCargoBin 'cargo.exe'))) {
-    throw 'Toolchain locale assente. Consulta README.md per la configurazione di Rust.'
+    throw 'Local toolchain not found. See README.md for Rust setup instructions.'
 }
 if ($scoreDrawCargoBin -notin ($env:Path -split ';')) {
     $env:Path = "$scoreDrawCargoBin;$env:Path"

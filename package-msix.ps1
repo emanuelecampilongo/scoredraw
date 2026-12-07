@@ -4,12 +4,12 @@ param(
     [string]$IdentityName = 'ScoreDraw.Development',
     [string]$Publisher = 'CN=ScoreDraw Development',
     [string]$PublisherDisplayName = 'ScoreDraw',
-    [version]$Version = '0.4.21.0',
+    [version]$Version = '0.4.22.0',
     [string]$OutputDirectory = (Join-Path $PSScriptRoot 'target\msix')
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Version.Revision -ne 0) { throw 'Per il Microsoft Store usa una versione che termina con .0.' }
+if ($Version.Revision -ne 0) { throw 'For Microsoft Store submissions, use a version ending in .0.' }
 if (-not $MakeAppx) {
     $command = Get-Command makeappx.exe -ErrorAction SilentlyContinue
     if ($command) { $MakeAppx = $command.Source }
@@ -22,19 +22,19 @@ if (-not $MakeAppx) {
         }
     }
 }
-if (-not $MakeAppx) { throw 'MakeAppx non trovato. Indica il percorso dello strumento con -MakeAppx.' }
+if (-not $MakeAppx) { throw 'MakeAppx not found. Specify its path with -MakeAppx.' }
 
 $build = (Resolve-Path -LiteralPath $BuildDirectory).ProviderPath
 $files = @('scoredraw.exe', 'pdfium.dll', 'PDFium-LICENSE')
 foreach ($file in $files) {
     if (-not (Test-Path -LiteralPath (Join-Path $build $file) -PathType Leaf)) {
-        throw "Manca $file nella cartella della build. Esegui la build e setup-pdfium.ps1."
+        throw "$file is missing from the build directory. Build ScoreDraw and run setup-pdfium.ps1."
     }
 }
 $pdfiumLicenses = Join-Path $build 'PDFium-licenses'
 if (-not (Test-Path -LiteralPath $pdfiumLicenses -PathType Container) -or
     -not (Get-ChildItem -LiteralPath $pdfiumLicenses -File)) {
-    throw 'Mancano le licenze delle dipendenze di PDFium. Esegui setup-pdfium.ps1 nella cartella della build.'
+    throw 'PDFium dependency licenses are missing. Run setup-pdfium.ps1 for this build directory.'
 }
 $exe = [IO.File]::ReadAllBytes((Join-Path $build 'scoredraw.exe'))
 $peHeader = [BitConverter]::ToInt32($exe, 60)
@@ -42,7 +42,7 @@ $architecture = switch ([BitConverter]::ToUInt16($exe, $peHeader + 4)) {
     34404 { 'x64' }
     43620 { 'arm64' }
     332 { 'x86' }
-    default { throw 'Architettura del file eseguibile non riconosciuta.' }
+    default { throw 'Unrecognized executable architecture.' }
 }
 
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)

@@ -4,7 +4,7 @@
 
 I built ScoreDraw after years of reading music on a Surface. I wanted to mark up a score with a pen, add a blank staff when I needed one, and turn the page during a performance without waiting.
 
-[Get ScoreDraw on the Microsoft Store](https://apps.microsoft.com/detail/9N5Q5Q5N916X) · [More information on the ScoreDraw website](https://emanuelecampilongo.com/software/scoredraw/)
+[Get ScoreDraw on the Microsoft Store](https://apps.microsoft.com/detail/9N5Q5Q5N916X) · [More information on the ScoreDraw website](https://emanuelecampilongo.com/en/software/scoredraw/)
 
 <img src="docs/images/annotated-score.png" width="520" alt="ScoreDraw showing a page from The Barber of Seville with handwritten rehearsal notes and highlighted passages">
 

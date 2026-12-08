@@ -489,8 +489,8 @@ impl Ink {
         if unsafe { GetPointerPenInfo(id, &mut current) }.is_err() {
             return false;
         }
-        let (position, pressure) = pen_sample(hwnd, &current);
         if msg == WM_POINTERDOWN {
+            let (position, pressure) = pen_sample(hwnd, &current);
             let tool = if current.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED | PEN_FLAG_BARREL)
                 != 0
             {

@@ -399,6 +399,7 @@ struct Reader {
     direct2d_unavailable: bool,
     blend_buffer: RefCell<Option<Surface>>,
     page_surface: Option<PageSurface>,
+    parked_motion_surface: Option<PageSurface>,
     prepared_neighbors: HashMap<PageKey, PreparedPage>,
     animate_next_turn: bool,
     page_animation: Option<PageAnimation>,
@@ -825,6 +826,7 @@ impl Reader {
         self.desired = None;
         self.visible = None;
         self.page_surface = None;
+        self.parked_motion_surface = None;
         self.prepared_neighbors.clear();
         let _ = unsafe { KillTimer(Some(hwnd), PAGE_PREPARE_TIMER) };
         self.page_drag = None;
@@ -1107,6 +1109,7 @@ impl Reader {
             .as_ref()
             .map(|(key, _)| (key.session, key.index));
         if previous != Some((key.session, key.index)) {
+            self.parked_motion_surface = None;
             self.schedule_thumbnail_warmup(hwnd);
             self.ink.cancel_contact();
             if !self.save_ink(hwnd) {
@@ -1647,6 +1650,7 @@ impl Reader {
             }
         }
         if matches!(pointer_type, PT_PEN | PT_TOUCH)
+            && (self.total == 0 || self.page_grid_open())
             && let Some(point) = pointer_position(hwnd, id)
             && self.browse_contact(hwnd, msg, id, point)
         {
@@ -2143,14 +2147,19 @@ impl Reader {
     fn prepare_page_surface(&mut self, target: HDC, layout: &Layout) {
         let Some((key, frame)) = &self.visible else {
             self.page_surface = None;
+            self.parked_motion_surface = None;
             return;
         };
+        if self.parked_motion_surface.as_ref().is_some_and(|page| !Arc::ptr_eq(&page.frame, frame)) {
+            self.parked_motion_surface = None;
+        }
         let base = fit(frame, layout.viewport);
         let awaiting_detail = self.desired.is_some_and(|desired| {
             key.index == desired.index && *key != desired && self.queued.contains(&desired)
         });
         let view_bounds = self.view.bounds(base, layout.viewport);
-        let (bounds, clip) = if self.view_moving || (awaiting_detail && self.view.zoom() > 1.0) {
+        let moving = self.view_moving || (awaiting_detail && self.view.zoom() > 1.0);
+        let (bounds, clip) = if moving {
             // Keep all source pixels and newly exposed edges available during the gesture.
             let full_page = RECT {
                 right: frame.width,
@@ -2170,7 +2179,22 @@ impl Reader {
             !Arc::ptr_eq(&page.frame, frame) || page.bounds != bounds || page.clip != clip
         });
         if changed {
-            self.page_surface = PageSurface::new(target, frame.clone(), bounds, clip, self.page_surface.take());
+            let mut reuse = self.page_surface.take();
+            // A second pan at the same detail level can use the full-page pixels
+            // and existing ink immediately. A different PDF render must never
+            // reuse that composite, even when its dimensions match.
+            if moving {
+                self.page_surface = self.parked_motion_surface.take();
+            } else if let Some(page) = reuse.as_ref()
+                && Arc::ptr_eq(&page.frame, frame)
+                && page.is_full_frame()
+                && page.can_park_for_next_gesture()
+            {
+                self.parked_motion_surface = reuse.take();
+            }
+            if self.page_surface.is_none() {
+                self.page_surface = PageSurface::new(target, frame.clone(), bounds, clip, reuse);
+            }
         }
         if let Some(page) = &mut self.page_surface {
             page.update_marks(target, &self.ink);
@@ -2504,11 +2528,30 @@ impl PageAnimation {
 }
 
 impl PageSurface {
+    fn is_full_frame(&self) -> bool {
+        self.bounds == self.clip && self.bounds == (RECT {
+            right: self.frame.width,
+            bottom: self.frame.height,
+            ..Default::default()
+        })
+    }
+
+    fn can_park_for_next_gesture(&self) -> bool {
+        const MAX_PARKED_PIXELS: i64 = 12 * 1024 * 1024; // 48 MiB at 32 bits per pixel.
+        let size = |surface: &Surface| i64::from(surface.width) * i64::from(surface.height);
+        size(&self.raster)
+            + self.composite.as_ref().map_or(0, size)
+            + self.pan_raster.as_ref().map_or(0, size)
+            <= MAX_PARKED_PIXELS
+    }
+
     fn new(target: HDC, frame: Arc<Frame>, bounds: RECT, clip: RECT, reuse: Option<Self>) -> Option<Self> {
         let (w, h) = (clip.right - clip.left, clip.bottom - clip.top);
         let (mut raster, composite) = match reuse.filter(|page| page.raster.fits(w, h)) {
             Some(page) => (page.raster, page.composite),
-            None => (Surface::new(target, w, h)?, None),
+            // The same CPU bitmap can serve GDI and Direct2D without a GetDIBits
+            // readback and extra full-page allocation on its first GPU upload.
+            None => (Surface::new_pixels(target, w, h)?, None),
         };
         draw_bitmap(raster.dc, offset(bounds, -clip.left, -clip.top), &frame);
         raster.revision += 1;
@@ -2520,8 +2563,8 @@ impl PageSurface {
         if self.ink_version == Some(version) {
             return;
         }
-        self.pan_raster = None;
         if version.count == 0 {
+            self.pan_raster = None;
             self.composite = None;
             self.ink_version = Some(version);
             return;
@@ -2544,8 +2587,18 @@ impl PageSurface {
                 self.raster.copy_to(composite.dc, local, 0, 0);
             }
             let area = offset(self.bounds, -self.clip.left, -self.clip.top);
-            let damage = first.and_then(|start| ink.committed_damage(area, start))
-                .and_then(|damage| intersect(local, damage));
+            let damage = if let Some(damage) = first.and_then(|start| ink.committed_damage(area, start)) {
+                let Some(damage) = intersect(local, damage) else {
+                    // The newly committed marks are outside this crop. Advance
+                    // the ink bookkeeping, but leave the bitmap and GPU texture alone.
+                    self.ink_version = Some(version);
+                    return;
+                };
+                Some(damage)
+            } else {
+                None
+            };
+            self.pan_raster = None;
             ink.draw_committed(composite.dc, area, damage.unwrap_or(local), first.unwrap_or(0));
             composite.patch = damage;
             composite.revision += 1;
@@ -3316,9 +3369,132 @@ mod tests {
         reader.prepare_page_surface(dc, &layout);
         let settled = reader.page_surface.as_ref().unwrap();
         assert_eq!(settled.bounds, reader.view.bounds(viewport, viewport));
+        assert_eq!(reader.parked_motion_surface.as_ref().unwrap().composite.as_ref().unwrap().bitmap, preview_bitmap);
+        let parked_revision = reader.parked_motion_surface.as_ref().unwrap().composite.as_ref().unwrap().revision;
+        let bounds = settled.bounds;
+        reader.ink.begin(3, bounds, POINT { x: 120, y: 145 }, 0.6, Tool::Pen, &reader.settings);
+        reader.ink.cancel_contact();
+        reader.prepare_page_surface(dc, &layout);
+        reader.view_moving = true;
+        reader.prepare_page_surface(dc, &layout);
+        let moved = reader.page_surface.as_ref().unwrap();
+        let texture = moved.composite.as_ref().unwrap();
+        assert_eq!(texture.bitmap, preview_bitmap);
+        assert_eq!(texture.revision, parked_revision + 1);
+        assert!(texture.patch.is_some());
+        assert_eq!(moved.ink_version, Some(reader.ink.layer_version()));
+
+        // Undo is not an append: redraw the retained bitmap and invalidate the whole texture.
+        reader.view_moving = false;
+        reader.prepare_page_surface(dc, &layout);
+        reader.ink.undo();
+        reader.view_moving = true;
+        reader.prepare_page_surface(dc, &layout);
+        let updated = reader.page_surface.as_ref().unwrap();
+        assert_eq!(updated.ink_version.unwrap().count, 1);
+        assert!(updated.composite.as_ref().unwrap().patch.is_none());
+
+        // Replacing a PDF frame at the same size still invalidates both caches.
+        reader.view_moving = false;
+        reader.prepare_page_surface(dc, &layout);
+        let (_, new_frame) = reader.visible.as_mut().unwrap();
+        *new_frame = Arc::new(Frame { width: 4, height: 5, pixels: vec![192; 80] });
+        reader.view_moving = true;
+        reader.prepare_page_surface(dc, &layout);
+        assert!(reader.parked_motion_surface.is_none());
+        let current = reader.page_surface.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&current.frame, &reader.visible.as_ref().unwrap().1));
+
         drop(reader);
         assert!(unsafe { DeleteDC(dc) }.as_bool());
         drop(drawing);
+    }
+
+    #[test]
+    fn offscreen_appends_keep_the_visible_texture_unchanged() {
+        let _drawing = canvas::Startup::new().unwrap();
+        let screen = unsafe { GetDC(None) };
+        let raster = Arc::new(Frame { width: 4, height: 5, pixels: vec![255; 80] });
+        let page = RECT { right: 800, bottom: 900, ..Default::default() };
+        let clip = RECT { right: 240, bottom: 300, ..Default::default() };
+        let mut surface = PageSurface::new(screen, raster, page, clip, None).unwrap();
+        let scratch = crate::data::Scratch::new();
+        let saver = Saver::start(None).unwrap();
+        let mut ink = Ink::default();
+        ink.bind(Some(scratch.0.join("offscreen.json")), &saver).unwrap();
+        for (i, x) in [120, 600, 150].into_iter().enumerate() {
+            assert!(ink.begin(i as u32 + 1, page, POINT { x, y: 145 }, 0.6, Tool::Pen, &Settings::default()));
+            ink.cancel_contact();
+            surface.update_marks(screen, &ink);
+            let texture = surface.composite.as_ref().unwrap();
+            assert_eq!(texture.revision, if i < 2 { 1 } else { 2 });
+            assert_eq!(surface.ink_version, Some(ink.layer_version()));
+        }
+        let patch = surface.composite.as_ref().unwrap().patch.unwrap();
+        assert!(patch.left > 120 && patch.right < 240);
+        drop(surface);
+        unsafe { ReleaseDC(None, screen) };
+    }
+
+    // Run with: cargo test --release benchmark_pan_preparation -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual timing on Windows"]
+    fn benchmark_pan_preparation() {
+        let _drawing = canvas::Startup::new().unwrap();
+        let screen = unsafe { GetDC(None) };
+        let viewport = RECT { right: 1080, bottom: 1440, ..Default::default() };
+        let layout = Layout { client: viewport, viewport, strip: None, scale: 1.0, dpi: 1.0 };
+        let key = PageKey { session: 1, index: 0, width: 1920, height: 2560 };
+        let frame = Arc::new(Frame {
+            width: key.width as i32,
+            height: key.height as i32,
+            pixels: vec![248; (key.width * key.height * 4) as usize],
+        });
+        let mut reader = Reader {
+            visible: Some((key, frame.clone())),
+            ..Reader::default()
+        };
+        let base = fit(&frame, viewport);
+        reader.view.transform(base, viewport, (540.0, 720.0), (540.0, 720.0), 2.4);
+        let scratch = crate::data::Scratch::new();
+        let saver = Saver::start(None).unwrap();
+        reader.ink.bind(Some(scratch.0.join("benchmark.json")), &saver).unwrap();
+        let bounds = reader.view.bounds(base, viewport);
+        for id in 1..=144 {
+            let x = 130 + id as i32 % 12 * 65;
+            let y = 150 + id as i32 / 12 * 75;
+            reader.ink.begin(id, bounds, POINT { x, y }, 0.6, Tool::Pen, &reader.settings);
+            for j in 1..18 {
+                reader.ink.contact_update(id, bounds, POINT { x: x + j * 2, y: y + j % 4 });
+            }
+            reader.ink.cancel_contact();
+        }
+        let mut times = [Vec::new(), Vec::new()];
+        reader.prepare_page_surface(screen, &layout);
+        for id in 200..225 {
+            let warm = (id % 2) as usize;
+            if warm == 0 { reader.parked_motion_surface = None; }
+            let bounds = reader.view.bounds(base, viewport);
+            reader.ink.begin(id, bounds, POINT { x: 467, y: 548 }, 0.6, Tool::Pen, &reader.settings);
+            reader.ink.contact_update(id, bounds, POINT { x: 504, y: 551 });
+            reader.ink.cancel_contact();
+            reader.prepare_page_surface(screen, &layout);
+            reader.view.transform(base, viewport, (540.0, 720.0), (550.0 - 20.0 * warm as f32, 720.0), 1.0);
+            reader.view_moving = true;
+            let started = Instant::now();
+            reader.prepare_page_surface(screen, &layout);
+            assert!(unsafe { GdiFlush() }.as_bool());
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            if id != 200 { times[warm].push(elapsed); }
+            reader.view_moving = false;
+            reader.prepare_page_surface(screen, &layout);
+        }
+        for (samples, name) in times.iter_mut().zip(["discarded", "retained"]) {
+            samples.sort_by(f64::total_cmp);
+            println!("{name}: median {:.2} ms, slowest {:.2} ms", samples[samples.len() / 2], samples[samples.len() - 1]);
+        }
+        drop(reader);
+        assert_ne!(unsafe { ReleaseDC(None, screen) }, 0);
     }
 
     #[test]

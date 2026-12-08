@@ -4,7 +4,7 @@ param(
     [string]$IdentityName = 'ScoreDraw.Development',
     [string]$Publisher = 'CN=ScoreDraw Development',
     [string]$PublisherDisplayName = 'ScoreDraw',
-    [version]$Version = '0.4.22.0',
+    [version]$Version = '0.4.23.0',
     [string]$OutputDirectory = (Join-Path $PSScriptRoot 'target\msix')
 )
 
@@ -56,17 +56,26 @@ Copy-Item -LiteralPath $pdfiumLicenses -Destination $stage -Recurse
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'assets\scoredraw.ico') -Destination $assets
 
 Add-Type -AssemblyName System.Drawing
-foreach ($asset in @(
+$assetDefinitions = @(
     @('Square150', 150, 'scoredraw'),
     @('Square44', 44, 'scoredraw'),
     @('StoreLogo', 50, 'scoredraw'),
     @('Pdf', 44, 'scoredraw-pdf'),
     @('Pdf.scale-200', 88, 'scoredraw-pdf'),
     @('Pdf.scale-400', 176, 'scoredraw-pdf')
-)) {
+)
+# Use unplated app icons so the Windows shell does not add a contrasting backplate.
+# The same full-color artwork has contrast on both light and dark backgrounds.
+foreach ($size in @(16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256)) {
+    $assetDefinitions += ,@("Square44.targetsize-$size", $size, 'scoredraw')
+    foreach ($variant in @('unplated', 'lightunplated')) {
+        $assetDefinitions += ,@("Square44.targetsize-${size}_altform-$variant", $size, 'scoredraw')
+    }
+}
+foreach ($asset in $assetDefinitions) {
     $size = [int]$asset[1]
     $source = [Drawing.Image]::FromFile((Join-Path $PSScriptRoot ('assets\' + $asset[2] + '.png')))
-    $bitmap = [Drawing.Bitmap]::new($size, $size)
+    $bitmap = [Drawing.Bitmap]::new($size, $size, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $canvas = [Drawing.Graphics]::FromImage($bitmap)
     try {
         $canvas.CompositingMode = [Drawing.Drawing2D.CompositingMode]::SourceCopy

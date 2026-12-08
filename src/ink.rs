@@ -223,6 +223,7 @@ pub struct Ink {
     dirty: bool,
     revision: data::Revision,
     layer_generation: u64,
+    last_layer_edit: Option<(LayerVersion, usize, Bounds, f32)>,
     damage: Damage,
 }
 
@@ -355,6 +356,24 @@ impl Ink {
 
     fn change_layer(&mut self) {
         self.layer_generation = self.layer_generation.wrapping_add(1);
+        self.last_layer_edit = None;
+    }
+
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+
+    pub fn edited_damage(&self, area: RECT, previous: Option<LayerVersion>) -> Option<RECT> {
+        let (before, after_count, bounds, width) = self.last_layer_edit?;
+        // If more edits or an append happened before paint, use the full rebuild.
+        if previous != Some(before) || self.layer_version().count != after_count {
+            return None;
+        }
+        let zone = bounds.pixels(area);
+        let short = (area.right - area.left).min(area.bottom - area.top) as f32;
+        let pad = (width * short).ceil() as i32 + 5;
+        Some(RECT { left: zone.left - pad, top: zone.top - pad,
+            right: zone.right + pad, bottom: zone.bottom + pad })
     }
 
     pub fn has_contact(&self, contact: u32) -> bool {
@@ -696,9 +715,22 @@ impl Ink {
             }
             Action::Erase => {
                 if let Some(index) = self.marks.iter().rposition(|mark| mark.hit(point)) {
-                    self.marks.remove(index);
+                    let before = LayerVersion { generation: self.layer_generation, count: self.marks.len() };
+                    let removed = self.marks.remove(index);
                     gesture.changed = true;
                     self.layer_generation = self.layer_generation.wrapping_add(1);
+                    self.last_layer_edit = if let Mark::Stroke { style, points, .. } = removed {
+                        points.first().map(|first| {
+                            let (mut left, mut top, mut right, mut bottom) = (first.x, first.y, first.x, first.y);
+                            for point in points.iter().skip(1) {
+                                left = left.min(point.x);
+                                top = top.min(point.y);
+                                right = right.max(point.x);
+                                bottom = bottom.max(point.y);
+                            }
+                            (before, self.marks.len(), Bounds { x: left, y: top, w: right - left, h: bottom - top }, style.width)
+                        })
+                    } else { None };
                     self.damage = Damage::Full;
                 }
             }
@@ -723,6 +755,7 @@ impl Ink {
                 index,
                 handle,
             } => {
+                let count = self.marks.len();
                 if let Some(Mark::Shape { bounds, .. }) = self.marks.get_mut(index) {
                     let previous = *bounds;
                     let (dx, dy) = (point.x - start.x, point.y - start.y);
@@ -739,7 +772,13 @@ impl Ink {
                     };
                     gesture.changed |= *bounds != original;
                     if previous != *bounds {
+                        let before = LayerVersion { generation: self.layer_generation, count };
                         self.layer_generation = self.layer_generation.wrapping_add(1);
+                        let x = previous.x.min(bounds.x);
+                        let y = previous.y.min(bounds.y);
+                        let w = (previous.x + previous.w).max(bounds.x + bounds.w) - x;
+                        let h = (previous.y + previous.h).max(bounds.y + bounds.h) - y;
+                        self.last_layer_edit = Some((before, count, Bounds { x, y, w, h }, 0.0));
                         self.damage = Damage::Full;
                     }
                 }

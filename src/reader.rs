@@ -1032,7 +1032,12 @@ impl Reader {
             self.status = tr!("Caricamento pagina…", "Loading page…").into();
         }
         let mut neighbors = render_queue::render_plan(key, base, self.total, &self.scores, self.page_direction);
-        self.cache.retain(|page, _| neighbors.contains(page));
+        self.cache.retain(|page, frame| {
+            neighbors.contains(page)
+                // Keep the fit-size render already in memory while zoomed.
+                // Returning to this page or zooming out need not re-render the PDF.
+                || (*page == base && frame.pixels.len() <= 24 * 1024 * 1024)
+        });
         self.prepared_neighbors.retain(|page, _| neighbors.contains(page) && page.index != key.index);
         neighbors.retain(|page| !self.cache.contains_key(page));
         if neighbors != self.queued {
@@ -1246,9 +1251,17 @@ impl Reader {
         }
     }
 
+    fn invalidate_saved_ink_aliases(&mut self) -> bool {
+        let Some(path) = self.ink.path() else { return false };
+        let before = self.prepared_neighbors.len();
+        // Another setlist entry can refer to the same physical page. Its
+        // snapshot needs replacing, but unrelated prepared pages are still valid.
+        self.prepared_neighbors.retain(|_, page| page.ink.path() != Some(path));
+        self.prepared_neighbors.len() != before
+    }
+
     fn save_ink(&mut self, hwnd: HWND) -> bool {
-        if self.ink.has_unsaved() && !self.prepared_neighbors.is_empty() {
-            self.prepared_neighbors.clear();
+        if self.ink.has_unsaved() && self.invalidate_saved_ink_aliases() {
             self.schedule_neighbor(hwnd);
         }
         if std::mem::take(&mut self.ink_save_pending) {
@@ -2583,11 +2596,12 @@ impl PageSurface {
             let first = version
                 .append_from(self.ink_version)
                 .filter(|first| *first > 0);
-            if first.is_none() {
-                self.raster.copy_to(composite.dc, local, 0, 0);
-            }
             let area = offset(self.bounds, -self.clip.left, -self.clip.top);
-            let damage = if let Some(damage) = first.and_then(|start| ink.committed_damage(area, start)) {
+            let change = first.map_or_else(
+                || ink.edited_damage(area, self.ink_version),
+                |start| ink.committed_damage(area, start),
+            );
+            let damage = if let Some(damage) = change {
                 let Some(damage) = intersect(local, damage) else {
                     // The newly committed marks are outside this crop. Advance
                     // the ink bookkeeping, but leave the bitmap and GPU texture alone.
@@ -2599,7 +2613,11 @@ impl PageSurface {
                 None
             };
             self.pan_raster = None;
-            ink.draw_committed(composite.dc, area, damage.unwrap_or(local), first.unwrap_or(0));
+            let redraw = damage.unwrap_or(local);
+            if first.is_none() {
+                self.raster.copy_to(composite.dc, redraw, redraw.left, redraw.top);
+            }
+            ink.draw_committed(composite.dc, area, redraw, first.unwrap_or(0));
             composite.patch = damage;
             composite.revision += 1;
             self.ink_version = Some(version);
@@ -3495,6 +3513,210 @@ mod tests {
         }
         drop(reader);
         assert_ne!(unsafe { ReleaseDC(None, screen) }, 0);
+    }
+
+    fn rgb(surface: &Surface) -> Vec<[u8; 3]> {
+        assert!(unsafe { GdiFlush() }.as_bool());
+        let bytes = unsafe { std::slice::from_raw_parts(
+            surface.pixels.unwrap().as_ptr(),
+            (surface.width * surface.height * 4) as usize,
+        ) };
+        bytes.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect()
+    }
+
+    #[test]
+    fn styles_survive_writing_zoom_undo_and_redo() {
+        let _drawing = canvas::Startup::new().unwrap();
+        let screen = unsafe { GetDC(None) };
+        let viewport = RECT { right: 240, bottom: 300, ..Default::default() };
+        let layout = Layout { client: viewport, viewport, strip: None, scale: 1.0, dpi: 1.0 };
+        let frame = Arc::new(Frame { width: 240, height: 300, pixels: vec![255; 240 * 300 * 4] });
+        let key = PageKey { session: 1, index: 0, width: 256, height: 384 };
+        let scratch = crate::data::Scratch::new();
+        let saver = Saver::start(None).unwrap();
+        for tool in [Tool::Pen, Tool::Highlighter, Tool::Staff, Tool::Rectangle] {
+            for zoom in [1.0, 2.0, 3.0, 4.0] {
+                for width in [0.0005, 0.008, 0.06] {
+                    for opacity in [0, 96, 255] {
+                        let style = crate::data::Style { color: 0, opacity, width };
+                        let settings = Settings { pen: style, highlighter: style, staff: style, rectangle: style, ..Settings::default() };
+                        let mut reader = Reader {
+                            session: key.session, total: 1, visible: Some((key, frame.clone())), tool, settings, ..Reader::default()
+                        };
+                        reader.ink.bind(Some(scratch.0.join("style.json")), &saver).unwrap();
+                        let mid = (120.0, 150.0);
+                        reader.view.transform(viewport, viewport, mid, mid, zoom);
+                        let bounds = reader.view.bounds(viewport, viewport);
+                        assert!(reader.ink.begin(1, bounds, POINT { x: 65, y: 125 }, 0.35, tool, &settings));
+                        for j in 1..=16 {
+                            reader.ink.contact_update(1, bounds, POINT { x: 65 + j * 7, y: 125 + j * 2 });
+                        }
+                        reader.prepare_page_surface(screen, &layout);
+                        assert_eq!(reader.ink.layer_version().count, 0);
+                        let surface = Surface::new_pixels(screen, 240, 300).unwrap();
+                        fill(surface.dc, viewport, COLORREF(0x00ff_ffff));
+                        reader.ink.draw_live(surface.dc, layout.ink_area(bounds), viewport, tool);
+                        let live = rgb(&surface);
+                        assert_eq!(live.iter().any(|p| *p != [255; 3]), opacity != 0, "{tool:?} {zoom} {width} {opacity}");
+
+                        reader.ink.complete_contact();
+                        reader.prepare_page_surface(screen, &layout);
+                        let first = rgb(reader.page_surface.as_ref().unwrap().composite.as_ref().unwrap());
+                        assert_eq!(first, live, "live differs from committed: {tool:?} {zoom} {width} {opacity}");
+
+                        // Exercise the new view before idle/quality refresh, then return to the same viewport.
+                        reader.view.transform(viewport, viewport, mid, (123.0, 149.0), if zoom == 4.0 { 0.8 } else { 1.2 });
+                        reader.view_moving = true;
+                        reader.prepare_page_surface(screen, &layout);
+                        assert_eq!(reader.page_surface.as_ref().unwrap().ink_version, Some(reader.ink.layer_version()));
+                        reader.view = View::default();
+                        reader.view.transform(viewport, viewport, mid, mid, zoom);
+                        reader.view_moving = false;
+                        reader.prepare_page_surface(screen, &layout);
+                        assert_eq!(rgb(reader.page_surface.as_ref().unwrap().composite.as_ref().unwrap()), first);
+                        reader.ink.undo();
+                        reader.prepare_page_surface(screen, &layout);
+                        assert!(reader.page_surface.as_ref().unwrap().composite.is_none());
+                        reader.ink.redo();
+                        reader.prepare_page_surface(screen, &layout);
+                        assert_eq!(rgb(reader.page_surface.as_ref().unwrap().composite.as_ref().unwrap()), first);
+                    }
+                }
+            }
+        }
+        assert_ne!(unsafe { ReleaseDC(None, screen) }, 0);
+    }
+
+    #[test]
+    fn erase_and_move_recompose_only_their_affected_pixels() {
+        let _drawing = canvas::Startup::new().unwrap();
+        let screen = unsafe { GetDC(None) };
+        let clip = RECT { right: 400, bottom: 500, ..Default::default() };
+        let bounds = offset(RECT { right: 800, bottom: 1000, ..Default::default() }, -200, -250);
+        let frame = Arc::new(Frame { width: 400, height: 500, pixels: vec![255; 400 * 500 * 4] });
+        let scratch = crate::data::Scratch::new();
+        let saver = Saver::start(None).unwrap();
+        let mut ink = Ink::default();
+        ink.bind(Some(scratch.0.join("edit.json")), &saver).unwrap();
+        let settings = Settings::default();
+        for (i, tool, start, end) in [
+            (1, Tool::Pen, POINT { x: 50, y: 200 }, POINT { x: 115, y: 219 }),
+            (2, Tool::Highlighter, POINT { x: 68, y: 201 }, POINT { x: 160, y: 203 }),
+            (3, Tool::Staff, POINT { x: 250, y: 300 }, POINT { x: 360, y: 345 }),
+        ] {
+            assert!(ink.begin(i, bounds, start, 0.6, tool, &settings));
+            ink.contact_update(i, bounds, end);
+            ink.complete_contact();
+        }
+        let mut surface = PageSurface::new(screen, frame.clone(), bounds, clip, None).unwrap();
+        surface.update_marks(screen, &ink);
+        for (id, tool, start, end) in [
+            (4, Tool::Eraser, POINT { x: 143, y: 203 }, POINT { x: 143, y: 203 }),
+            (5, Tool::Select, POINT { x: 303, y: 320 }, POINT { x: 325, y: 343 }),
+        ] {
+            if tool == Tool::Select { assert!(ink.select_shape(bounds, start)); }
+            let previous = rgb(surface.composite.as_ref().unwrap());
+            assert!(ink.begin(id, bounds, start, 0.6, tool, &settings));
+            if tool == Tool::Select { ink.contact_update(id, bounds, end); }
+            surface.update_marks(screen, &ink);
+            let result = surface.composite.as_ref().unwrap();
+            let patch = result.patch.expect("one destructive edit updates only its region");
+            assert!(patch.right - patch.left < 180 && patch.bottom - patch.top < 150);
+            let mut reference = PageSurface::new(screen, frame.clone(), bounds, clip, None).unwrap();
+            reference.update_marks(screen, &ink);
+            let partial = rgb(result);
+            // The GDI+ clip can affect antialias coverage at subpixel boundaries.
+            // Compare all RGB channels with a single-level rounding tolerance.
+            assert!(partial != previous);
+            let full = rgb(reference.composite.as_ref().unwrap());
+            assert!(partial.iter().zip(full).all(|(a, b)| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1)));
+            ink.complete_contact();
+        }
+        drop(surface);
+        assert_ne!(unsafe { ReleaseDC(None, screen) }, 0);
+    }
+
+    #[test]
+    fn immediate_zoom_and_page_turn_keep_new_ink_and_prepared_neighbors() {
+        let _drawing = canvas::Startup::new().unwrap();
+        let hwnd = unsafe { CreateWindowExW(
+            WINDOW_EX_STYLE::default(), w!("STATIC"), w!("ScoreDraw transition test"),
+            WS_POPUP, 0, 0, 320, 400, None, None, None, None,
+        ) }.unwrap();
+        let screen = unsafe { GetDC(Some(hwnd)) };
+        let layout = Layout::new(hwnd, false);
+        let width = render_dimension(layout.viewport.right - layout.viewport.left);
+        let height = render_dimension(layout.viewport.bottom - layout.viewport.top);
+        let fit_key = PageKey { session: 1, index: 0, width, height };
+        let next = PageKey { index: 1, ..fit_key };
+        let alias = PageKey { index: 2, ..fit_key };
+        let detail = PageKey { width: width * 2, height: height * 2, ..fit_key };
+        let frame = Arc::new(Frame { width: 240, height: 300, pixels: vec![248; 240 * 300 * 4] });
+        let detail_frame = Arc::new(Frame { width: 480, height: 600, pixels: vec![248; 480 * 600 * 4] });
+        let scratch = crate::data::Scratch::new();
+        let file = scratch.0.join("score.pdf");
+        std::fs::write(&file, b"fixture for annotation file identity").unwrap();
+        let (source, _) = ScoreFile::open(&file).unwrap();
+        let store = Store::at(scratch.0.clone());
+        let first = store.page_path(&source, 1);
+        let second = store.page_path(&source, 2);
+        let saver = Saver::start(None).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut reader = Reader {
+            session: 1, total: 3, visible: Some((fit_key, frame.clone())),
+            desired: Some(detail), queued: vec![detail], responses: Some(rx),
+            cache: HashMap::from([(fit_key, frame.clone()), (next, frame.clone()), (alias, frame.clone())]),
+            store: Some(store), saver: Some(saver),
+            scores: vec![
+                ScoreInfo { title: "Test".into(), source: source.clone(), first_page: 0, count: 2,
+                    pdf_start: 1, pdf_count: 2, entry: ScoreEntry::new(file.clone(), None) },
+                ScoreInfo { title: "Alias".into(), source, first_page: 2, count: 1,
+                    pdf_start: 1, pdf_count: 2, entry: ScoreEntry::new(file, Some((1, 1))) },
+            ],
+            ..Reader::default()
+        };
+        reader.ink.bind(Some(first.clone()), reader.saver.as_ref().unwrap()).unwrap();
+        for (key, path) in [(next, second.clone()), (alias, first.clone())] {
+            let mut ink = Ink::default();
+            ink.bind(Some(path), reader.saver.as_ref().unwrap()).unwrap();
+            let bounds = fit(&frame, layout.viewport);
+            let mut surface = PageSurface::new(screen, frame.clone(), bounds, bounds, None).unwrap();
+            surface.update_marks(screen, &ink);
+            reader.prepared_neighbors.insert(key, PreparedPage { surface, ink, recovered: false });
+        }
+        let cached = reader.prepared_neighbors[&next].surface.raster.id;
+        let mid = ((layout.viewport.left + layout.viewport.right) as f32 / 2.0,
+            (layout.viewport.top + layout.viewport.bottom) as f32 / 2.0);
+        reader.view.transform(fit(&frame, layout.viewport), layout.viewport, mid, mid, 2.0);
+        let start = POINT { x: mid.0 as i32, y: mid.1 as i32 };
+        assert!(reader.ink.begin(1, reader.page_area(hwnd).unwrap(), start, 0.6, Tool::Pen, &reader.settings));
+        tx.send(Response::Rendered(detail, detail_frame)).unwrap();
+        reader.receive(hwnd);
+        assert!(reader.cache.contains_key(&detail));
+        assert_eq!(reader.visible.as_ref().unwrap().0, fit_key);
+        reader.complete_ink_contact(hwnd);
+        reader.refresh(hwnd);
+        assert_eq!(reader.visible.as_ref().unwrap().0, detail);
+        assert_eq!(reader.ink.layer_version().count, 1);
+
+        // Write again and turn without an intervening paint or autosave tick.
+        assert!(reader.ink.begin(2, reader.page_area(hwnd).unwrap(), POINT { x: start.x + 36, ..start }, 0.4, Tool::Highlighter, &reader.settings));
+        reader.complete_ink_contact(hwnd);
+        reader.turn(hwnd, 1);
+        assert_eq!(reader.selected, 1);
+        assert_eq!(reader.visible.as_ref().unwrap().0, next);
+        assert_eq!(reader.ink.path(), Some(second.as_path()));
+        assert_eq!(reader.ink.layer_version().count, 0);
+        assert_eq!(reader.page_surface.as_ref().unwrap().raster.id, cached);
+        assert!(!reader.prepared_neighbors.contains_key(&alias));
+        reader.turn(hwnd, -1);
+        assert_eq!(reader.selected, 0);
+        assert_eq!(reader.ink.path(), Some(first.as_path()));
+        assert_eq!(reader.ink.layer_version().count, 2);
+        assert_eq!(reader.view.zoom(), 1.0);
+        drop(reader);
+        assert_ne!(unsafe { ReleaseDC(Some(hwnd), screen) }, 0);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 
     #[test]

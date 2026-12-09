@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="490" viewBox="0 0 600 490">
+<title>Where your score changes go</title>
+<desc>From ScoreDraw, Save writes editable annotations and bookmarks to the current PDF; Remember session keeps the draft on this computer; Make permanent can create a shareable PDF with marks in the page content.</desc>
+<rect x="1" y="1" width="598" height="488" rx="22" fill="#141e19" stroke="#435b4c" stroke-width="2"/>
+<g font-family="system-ui, Segoe UI, sans-serif">
+  <text x="34" y="50" font-size="26" fill="#f3f8f2" font-weight="700">Where your changes go</text>
+  <text x="34" y="82" font-size="17" fill="#bacdc0">Choose an action based on what you need next.</text>
+  <g stroke-width="1.5">
+    <rect x="33" y="107" width="534" height="103" rx="12" fill="#22392d" stroke="#50785b"/>
+    <rect x="33" y="220" width="534" height="103" rx="12" fill="#20343a" stroke="#50737e"/>
+    <rect x="33" y="333" width="534" height="122" rx="12" fill="#393125" stroke="#806c4e"/>
+  </g>
+  <g font-size="23" font-weight="700">
+    <text x="57" y="145" fill="#c9eca9">Save</text>
+    <text x="57" y="258" fill="#b9dded">Remember session</text>
+    <text x="57" y="371" fill="#f1d8a8">Make permanent → Create a copy</text>
+  </g>
+  <g font-size="17" fill="#eef2ef">
+    <text x="57" y="178">Current PDF · editable marks + bookmarks</text>
+    <text x="57" y="291">This computer · local draft; PDF unchanged</text>
+    <text x="57" y="404">New PDF · marks become part of the page</text>
+    <text x="57" y="431">Original stays unchanged</text>
+  </g>
+</g>
+</svg>

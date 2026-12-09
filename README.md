@@ -12,6 +12,8 @@ I built ScoreDraw after years of reading music on a Surface. I wanted to mark up
 - **Annotate:** Use the radial menu to reach the pen, highlighter, eraser and staff tool without leaving the page.
 - **Rehearse and perform:** Use the built-in metronome and tuner, and move between PDFs in a setlist without reopening each file.
 
+**User guide:** [Learn to read, annotate and organise scores](docs/user-guide/README.md).
+
 **Build and contribute:** See [Contributing to ScoreDraw](CONTRIBUTING.md) for Windows build instructions and how to send feedback.
 
 **License:** [GPL-3.0-only](LICENSE). See the [third-party notices](THIRD_PARTY_NOTICES.md) for credits. Cover score: Rossini's *Il barbiere di Siviglia*.

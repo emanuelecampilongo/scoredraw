@@ -1,4 +1,4 @@
-use crate::data::{ScoreEntry, ScoreFile};
+use crate::data::{RetainedPdf, ScoreEntry, ScoreFile};
 use crate::pdf::{Frame, Score, open_engine, preview_dimensions};
 use pdfium_render::prelude::Pdfium;
 use std::collections::VecDeque;
@@ -24,6 +24,7 @@ pub struct PageKey {
 pub struct ScoreInfo {
     pub title: String,
     pub source: ScoreFile,
+    pub(crate) retained: Option<RetainedPdf>,
     pub first_page: u32,
     pub count: u32,
     pub pdf_start: u32,
@@ -70,6 +71,7 @@ pub fn render_plan(current: PageKey, fit: PageKey, total: u32, scores: &[ScoreIn
 
 pub enum Request {
     Open(u64, Vec<ScoreEntry>),
+    Reopen(u64, Vec<ScoreEntry>, Vec<Option<RetainedPdf>>),
     Close(u64),
     Thumbnails(Vec<PageKey>),
     Render {
@@ -80,6 +82,7 @@ pub enum Request {
 
 pub enum Response {
     Opened(u64, Vec<ScoreInfo>, u32),
+    OwnedAnnotations(PageKey, Arc<Vec<crate::ink::Mark>>),
     Preview(PageKey, Arc<Frame>),
     Rendered(PageKey, Arc<Frame>),
     Thumbnail(PageKey, Option<Arc<Frame>>),
@@ -142,12 +145,17 @@ fn work(engine: &Pdfium, inbox: Receiver<Request>, cache: Option<ThumbnailCache>
                 session = epoch;
                 scores.clear();
             }
-            Some(Request::Open(epoch, files)) => {
+            Some(request @ (Request::Open(..) | Request::Reopen(..))) => {
+                let (epoch, files, retained) = match request {
+                    Request::Open(epoch, files) => (epoch, files, Vec::new()),
+                    Request::Reopen(epoch, files, retained) => (epoch, files, retained),
+                    _ => unreachable!(),
+                };
                 pending.clear();
                 thumbnails.clear();
                 session = epoch;
                 scores.clear();
-                match open_scores(engine, files) {
+                match open_scores(engine, files, retained) {
                     Ok((new_scores, info, page_count)) => {
                         scores = new_scores;
                         notify(Response::Opened(epoch, info, page_count));
@@ -199,14 +207,18 @@ fn work(engine: &Pdfium, inbox: Receiver<Request>, cache: Option<ThumbnailCache>
                     }
                     if preview {
                         if let Some((width, height)) = preview_dimensions(key.width, key.height)
-                            && let Ok(frame) = score.render_page(pdf_page, width, height)
+                            && let Ok((frame, marks)) = score.render_editable(pdf_page, width, height)
                         {
+                            if let Some(marks) = marks { notify(Response::OwnedAnnotations(key, marks)); }
                             notify(Response::Preview(key, Arc::new(frame)));
                         }
                         continue;
                     }
-                    match score.render_page(pdf_page, key.width, key.height) {
-                        Ok(frame) => notify(Response::Rendered(key, Arc::new(frame))),
+                    match score.render_editable(pdf_page, key.width, key.height) {
+                        Ok((frame, marks)) => {
+                            if let Some(marks) = marks { notify(Response::OwnedAnnotations(key, marks)); }
+                            notify(Response::Rendered(key, Arc::new(frame)));
+                        }
                         Err(error) => notify(Response::RenderError(key, error.to_string())),
                     }
                 }
@@ -218,14 +230,18 @@ fn work(engine: &Pdfium, inbox: Receiver<Request>, cache: Option<ThumbnailCache>
 fn open_scores(
     engine: &Pdfium,
     files: Vec<ScoreEntry>,
+    retained: Vec<Option<RetainedPdf>>,
 ) -> Result<(Vec<(Score<'_>, u32)>, Vec<ScoreInfo>, u32), String> {
     let mut scores = Vec::new();
     let mut info = Vec::new();
     let mut page_count = 0u32;
+    let mut retained = retained.into_iter();
     for entry in files {
         let file = entry.path();
-        let score = Score::open(engine, file, page_count)
-            .map_err(|error| format!("{}: {error}", file.display()))?;
+        let score = match retained.next().flatten() {
+            Some(original) => Score::open_retained(engine, original, page_count),
+            None => Score::open(engine, file, page_count),
+        }.map_err(|error| format!("{}: {error}", file.display()))?;
         if score.count == 0 {
             return Err(trf!(
                 "{} è privo di pagine.",
@@ -255,6 +271,7 @@ fn open_scores(
         info.push(ScoreInfo {
             title,
             source: score.source.clone(),
+            retained: Some(score.retained.clone()),
             first_page: page_count,
             count,
             pdf_start: start - 1,
@@ -320,6 +337,7 @@ mod tests {
         let (requests, inbox) = channel();
         let (outbox, responses) = channel();
         let worker = std::thread::spawn(move || {
+            let _pdfium = crate::pdf::TEST_ENGINE_LOCK.lock().unwrap();
             let engine = open_engine().unwrap();
             work(&engine, inbox, None, |response| outbox.send(response).unwrap());
         });

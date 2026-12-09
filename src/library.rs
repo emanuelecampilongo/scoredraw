@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT};
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON, ODT_LISTBOX, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, ODT_BUTTON, ODT_LISTBOX, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -28,7 +28,7 @@ const CANCEL: u16 = 2;
 const LISTS_PANEL: [i32; 4] = [12, 37, 119, 167];
 const SCORES_PANEL: [i32; 4] = [137, 37, 277, 167];
 
-pub fn show(owner: HWND, store: &Store) -> Result<Option<Vec<ScoreEntry>>, String> {
+pub fn show(owner: HWND, store: &Store) -> Result<Option<Setlist>, String> {
     let lists = store.setlists().map_err(|error| error.to_string())?;
     let state = RefCell::new(Library {
         list: (!lists.is_empty()).then_some(0),
@@ -38,6 +38,7 @@ pub fn show(owner: HWND, store: &Store) -> Result<Option<Vec<ScoreEntry>>, Strin
         files: None,
         missing: Vec::new(),
         contact: None,
+        hovered_action: None,
         drag_offsets: Vec::new(),
         drag_buffer: None,
         drag_autoscroll: None,
@@ -64,7 +65,7 @@ pub fn show(owner: HWND, store: &Store) -> Result<Option<Vec<ScoreEntry>>, Strin
         list(SCORES, [141, 41, 269, 159]),
         Control::label(STATUS, [14, 217, 245, 17], ""),
         Control::button(CANCEL, [268, 212, 57, 25], tr!("Chiudi", "Close")),
-        Control::button(PLAY, [331, 212, 83, 25], tr!("Avvia concerto", "Start concert")),
+        Control::button(PLAY, [331, 212, 83, 25], tr!("Apri scaletta", "Open setlist")),
     ];
     dialog::show(
         owner,
@@ -83,9 +84,10 @@ struct Library {
     lists: Vec<Setlist>,
     list: Option<usize>,
     score: Option<usize>,
-    files: Option<Vec<ScoreEntry>>,
+    files: Option<Setlist>,
     missing: Vec<bool>,
     contact: Option<RowContact>,
+    hovered_action: Option<(usize, u16)>,
     drag_offsets: Vec<f32>,
     drag_buffer: Option<Surface>,
     drag_autoscroll: Option<Instant>,
@@ -122,6 +124,7 @@ impl Library {
     }
 
     fn refresh_scores(&mut self, hwnd: HWND) {
+        self.hovered_action = None;
         self.missing = self.scores().iter().map(|path| !path.path().is_file()).collect();
         let scores = self.scores();
         dialog::rows(
@@ -277,7 +280,7 @@ impl Library {
                         missing.join("\n")
                     ));
                 }
-                self.files = Some(scores.clone());
+                self.files = self.list.map(|index| self.lists[index].clone());
                 let _ = unsafe { EndDialog(hwnd, 1) };
             }
             _ => {}
@@ -397,7 +400,8 @@ impl Library {
         fill(item.hDC, item.rcItem, PANEL);
         let index = item.itemID as usize;
         let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
-        let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
+        let focused = item.itemState.0 & ODS_FOCUS.0 != 0
+            && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0;
         let is_list = item.CtlID == u32::from(LISTS);
         let name = if is_list {
             let Some(list) = self.lists.get(index) else {
@@ -456,8 +460,10 @@ impl Library {
             for (action, glyph, slot) in [(RANGE, Glyph::PageRange, 2), (LOCATE, Glyph::FolderOpen, 1), (REMOVE, Glyph::Trash, 0)] {
                 let bounds = row_action_rect(row, dpi, slot);
                 let pressed = matches!(self.contact, Some(RowContact::Action { index: i, action: a }) if i == index && a == action);
-                rounded(item.hDC, bounds, if pressed { SURFACE } else { PANEL }, px(10));
-                icons::draw(item.hDC, glyph, bounds, px(16) as f32, if action == LOCATE && missing { ALERT } else { MUTED });
+                let hovered = self.contact.is_none() && self.hovered_action == Some((index, action));
+                rounded(item.hDC, bounds, if pressed || hovered { SURFACE } else { PANEL }, px(10));
+                let ink = if action == LOCATE && missing { ALERT } else if hovered { TEXT } else { MUTED };
+                icons::draw(item.hDC, glyph, bounds, px(16) as f32, ink);
             }
 
         }
@@ -587,7 +593,10 @@ fn draw_toolbar_button(hwnd: HWND, item: &DRAWITEMSTRUCT) -> bool {
     };
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
-    let engaged = item.itemState.0 & (ODS_SELECTED.0 | ODS_FOCUS.0) != 0;
+    let key_focus = item.itemState.0 & ODS_FOCUS.0 != 0
+        && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0;
+    let engaged = !disabled && (item.itemState.0 & ODS_SELECTED.0 != 0
+        || key_focus || dialog::button_hovered(item.hwndItem));
     let background = if engaged && !disabled { SURFACE } else { PANEL };
     fill(item.hDC, item.rcItem, BACKGROUND);
     rounded(item.hDC, item.rcItem, background, (15 * dpi / 96) as i32);
@@ -596,9 +605,25 @@ fn draw_toolbar_button(hwnd: HWND, item: &DRAWITEMSTRUCT) -> bool {
         glyph,
         item.rcItem,
         17.0 * dpi as f32 / 96.0,
-        if disabled { MUTED } else if engaged { ACCENT } else { TEXT },
+        if disabled { crate::reader::DISABLED_TEXT } else if engaged { ACCENT } else { TEXT },
     );
     true
+}
+
+fn update_score_action_hover(
+    state: &mut Library, control: HWND, next: Option<(usize, u16)>,
+) {
+    if state.hovered_action == next { return; }
+    let old = std::mem::replace(&mut state.hovered_action, next);
+    for (index, _) in old.into_iter().chain(next) {
+        let mut row = RECT::default();
+        let result = unsafe {
+            SendMessageW(control, LB_GETITEMRECT, Some(WPARAM(index)), Some(LPARAM((&mut row as *mut RECT) as isize)))
+        };
+        if result.0 >= 0 {
+            let _ = unsafe { InvalidateRect(Some(control), Some(&row), false) };
+        }
+    }
 }
 
 fn row_at(control: HWND, point: POINT, count: usize) -> Option<(usize, RECT)> {
@@ -734,7 +759,10 @@ unsafe extern "system" fn score_list_proc(
                     ..TRACKMOUSEEVENT::default()
                 };
                 let _ = TrackMouseEvent(&mut track);
-                if let Some((_, bounds)) = hit().filter(|(_, bounds)| inside(*bounds, point)) {
+                let row = hit().filter(|(_, bounds)| inside(*bounds, point));
+                let hover = row.and_then(|(index, bounds)| row_action(bounds, dpi, point).map(|id| (index, id)));
+                update_score_action_hover(&mut state, control, hover);
+                if let Some((_, bounds)) = row {
                     let hint = match row_action(bounds, dpi, point) {
                         Some(RANGE) => Some(tr!("Intervallo pagine", "Page range")),
                         Some(LOCATE) => Some(tr!("Ricollega PDF", "Relink PDF")),
@@ -753,7 +781,11 @@ unsafe extern "system" fn score_list_proc(
                 }
                 None
             }
-            WM_MOUSELEAVE => { state.status(hwnd); None }
+            WM_MOUSELEAVE => {
+                update_score_action_hover(&mut state, control, None);
+                state.status(hwnd);
+                None
+            }
             WM_CAPTURECHANGED => {
                 let _ = KillTimer(Some(control), DRAG_TIMER);
                 if state.contact.take().is_some() {

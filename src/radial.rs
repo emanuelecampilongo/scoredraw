@@ -91,8 +91,8 @@ enum Group {
     Shapes,
 }
 
-#[derive(Clone, Copy)]
-enum Target {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target {
     Hub,
     Item(Command),
 }
@@ -121,6 +121,8 @@ pub struct Radial {
     group: Group,
     next_group: Option<Group>,
     group_progress: f32,
+    presented_document: bool,
+    keep_during_load: bool,
 }
 
 impl Radial {
@@ -234,6 +236,20 @@ impl Radial {
             .find_map(|(command, rect)| hit(rect, point).then_some(Target::Item(command)))
     }
 
+    pub(crate) fn hover(&self, viewport: RECT, scale: f32, point: POINT) -> Option<(Target, RECT)> {
+        if self.grab.is_some() || point.x < viewport.left || point.x >= viewport.right
+            || point.y < viewport.top || point.y >= viewport.bottom { return None; }
+        let hub = self.hub(viewport, scale);
+        if hit(hub, point) { return Some((Target::Hub, hub)); }
+        if !self.open || self.next_group.is_some() || self.group_progress != 0.0 { return None; }
+        // Avoid walking the fan on the much more common moves over the page.
+        let (x, y) = self.center(viewport, scale);
+        let span = OPEN_SPAN * scale;
+        if (point.x as f32 - x).abs() > span || (point.y as f32 - y).abs() > span { return None; }
+        self.options(viewport, scale).chain(self.items(viewport, scale))
+            .find_map(|(command, rect)| hit(rect, point).then_some((Target::Item(command), rect)))
+    }
+
     pub fn begin(&mut self, viewport: RECT, scale: f32, id: u32, point: POINT) -> bool {
         let Some(target) = self.target(viewport, scale, point) else {
             return false;
@@ -282,7 +298,7 @@ impl Radial {
         if grab.drag {
             let gain = (-8.0 * grab.stamp.elapsed().as_secs_f32()).exp();
             let speed = grab.velocity.0.hypot(grab.velocity.1).max(1.0);
-            let factor = gain * (2450.0 * scale / speed).min(1.0);
+            let factor = gain * (4100.0 * scale / speed).min(1.0);
             let velocity = mul(grab.velocity, factor);
             self.velocity = grab.contact.map_or(velocity, |normal| reflect(velocity, normal));
             self.frame = Some(Instant::now());
@@ -315,11 +331,56 @@ impl Radial {
         self.grabbed(id) && self.grab.take().is_some_and(|grab| grab.drag)
     }
 
+    /// Cancel document-specific contacts, retaining the user's menu choice and position.
+    pub fn begin_document_load(&mut self, keep_visible: bool) {
+        self.keep_during_load = keep_visible;
+        self.grab = None;
+        self.velocity = (0.0, 0.0);
+    }
+
+    pub fn showing_during_load(&self) -> bool {
+        self.keep_during_load
+    }
+
+    pub fn finish_document_load(&mut self) {
+        if std::mem::take(&mut self.keep_during_load) {
+            self.frame = None;
+        }
+    }
+
+    pub fn present_document(&mut self, viewport: RECT, input_scale: f32, obstacles: &[RECT]) {
+        if std::mem::replace(&mut self.presented_document, true) {
+            return;
+        }
+
+        // First page: place the fully open menu before painting, instead of
+        // flashing a closed hub near the corner and moving it a frame later.
+        let base = Self::fit_scale(viewport, input_scale);
+        let center = self.center(viewport, base);
+        for fraction in [1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4] {
+            let scale = base * fraction;
+            if let Some(position) = clear_position(center, viewport, OPEN_SPAN * scale + 1.0, obstacles) {
+                self.open = true;
+                self.progress = 1.0;
+                self.display_scale = Some(scale);
+                self.place(viewport, scale, position);
+                break;
+            }
+        }
+    }
+
     pub fn reset_frame_time(&mut self) {
         self.frame = None;
     }
 
     pub fn tick(&mut self, viewport: RECT, input_scale: f32, obstacles: &[RECT]) -> bool {
+        // While the raster and dock contents are changing, keep the same layout,
+        // including the angular fan and the text size derived from display_scale.
+        // Also keep an already-pressed target under the pointer until release,
+        // even while an overlapping menu fades away.
+        if self.keep_during_load || self.grab.as_ref().is_some_and(|grab| !grab.drag) {
+            return false;
+        }
         let now = Instant::now();
         let dt = self.frame.replace(now)
             .map_or(0.016, |last| now.duration_since(last).as_secs_f32().min(0.05));
@@ -590,12 +651,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_document_opens_radial_without_reopening_a_closed_menu_on_switch() {
+        let viewport = RECT { left: 0, top: 0, right: 900, bottom: 700 };
+        let utilities = RECT { left: 175, top: 636, right: 725, bottom: 689 };
+        let mut radial = Radial::default();
+        radial.begin_document_load(false);
+        assert!(!radial.open && !radial.showing_during_load());
+        radial.present_document(viewport, 1.0, &[utilities]);
+        assert!(radial.open);
+        assert_eq!(radial.progress, 1.0);
+        let point = radial.anchor;
+
+        radial.open = false;
+        radial.progress = 0.0;
+        radial.begin_document_load(true);
+        assert!(radial.showing_during_load());
+        radial.present_document(viewport, 1.0, &[utilities]);
+        assert!(!radial.open && radial.showing_during_load());
+        radial.finish_document_load();
+        assert!(!radial.showing_during_load());
+        assert_eq!(radial.anchor, point);
+
+        radial.begin_document_load(false);
+        assert!(!radial.showing_during_load());
+    }
+
+    #[test]
+    fn switch_keeps_label_sizes_and_circle_positions_through_the_first_frame() {
+        let viewport = RECT { right: 900, bottom: 700, ..RECT::default() };
+        let mut radial = Radial::default();
+        radial.present_document(viewport, 1.0, &[]);
+        let scale = radial.display_scale(viewport, 1.0);
+        let before: Vec<_> = radial.items(viewport, scale).chain(radial.options(viewport, scale)).collect();
+        radial.begin_document_load(true);
+
+        // A transient overlap covers the viewport: an unfrozen tick would
+        // normally force the menu closed and then animate new geometry.
+        for _ in 0..5 { assert!(!radial.tick(viewport, 1.0, &[viewport])); }
+        radial.present_document(viewport, 1.0, &[]);
+        assert!(!radial.tick(viewport, 1.0, &[viewport]));
+        assert!(radial.open);
+        assert_eq!(radial.display_scale(viewport, 1.0), scale);
+        let after: Vec<_> = radial.items(viewport, scale).chain(radial.options(viewport, scale)).collect();
+        assert_eq!(before, after);
+
+        radial.finish_document_load();
+        assert!(radial.tick(viewport, 1.0, &[viewport]));
+        assert!(!radial.open);
+    }
+
+    #[test]
     fn a_fast_radial_flick_rebounds_from_a_panel() {
         let viewport = RECT { right: 900, bottom: 600, ..RECT::default() };
         let panel = RECT { left: 340, top: 100, right: 440, bottom: 350 };
         let mut radial = Radial {
             anchor: Some((300.0 / 900.0, 0.4)),
-            velocity: (2300.0, 0.0),
+            velocity: (4100.0, 0.0),
             frame: Some(Instant::now() - std::time::Duration::from_millis(48)),
             ..Radial::default()
         };

@@ -82,7 +82,12 @@ impl Saver {
         Ok(Self { jobs, ledger })
     }
 
+    #[cfg(test)]
     pub(super) fn load(&self, path: &Path) -> io::Result<(Vec<Mark>, Revision, bool)> {
+        self.load_with_import(path, &[])
+    }
+
+    pub(super) fn load_with_import(&self, path: &Path, imported: &[Mark]) -> io::Result<(Vec<Mark>, Revision, bool)> {
         if let Some(entry) = lock(&self.ledger).pages.get(path) {
             if let Some(latest) = &entry.pending {
                 return Ok((latest.marks.as_ref().clone(), entry.revision, false));
@@ -91,7 +96,10 @@ impl Saver {
                 return Ok((recovery.marks.as_ref().clone(), entry.revision, false));
             }
         }
-        let (marks, revision, recovered) = data::read_page(path)?;
+        let (mut marks, revision, recovered): (Vec<Mark>, _, _) = data::read_page(path)?;
+        if revision.is_none() {
+            marks.extend_from_slice(imported);
+        }
         if let Some(entry) = lock(&self.ledger).pages.get_mut(path) {
             entry.revision = revision;
         }

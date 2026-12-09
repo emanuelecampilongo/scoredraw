@@ -7,6 +7,8 @@ const CAPTION_WIDTH: i32 = 43;
 pub enum Menu {
     File,
     Edit,
+    Annotations,
+    Documents,
     View,
     Tools,
     Help,
@@ -28,7 +30,7 @@ pub struct Strip {
 
 impl Strip {
     pub fn new(client: RECT, scale: f32) -> Self {
-        let scale = scale.min((client.right - client.left) as f32 / 440.0);
+        let scale = scale.min((client.right - client.left) as f32 / 480.0);
         Self {
             rect: RECT {
                 bottom: (HEIGHT as f32 * scale).round() as i32,
@@ -36,6 +38,14 @@ impl Strip {
             },
             scale,
         }
+    }
+
+    pub(super) fn document_px(self, dp: i32) -> i32 { self.px(dp) }
+
+    pub(super) fn document_space(self) -> RECT {
+        let left = self.tabs().last().map_or(self.rect.left, |(_, _, rect)| rect.right) + self.px(4);
+        let right = self.rect.right - self.px(3 * CAPTION_WIDTH + 5);
+        RECT { left, right, top: self.px(5), bottom: self.rect.bottom - self.px(5) }
     }
 
     fn px(self, dp: i32) -> i32 {
@@ -107,7 +117,7 @@ impl Strip {
         fill(dc, rule, MENU_BORDER);
         let mut caption_left = 0;
         for (menu, title, bounds) in self.tabs() {
-            let selected = active == Some(menu);
+            let selected = active == Some(menu) || (menu == Menu::Edit && active == Some(Menu::Annotations));
             if selected || hover == Some(Target::Menu(menu)) {
                 rounded(dc, bounds, SURFACE, self.px(12));
             }
@@ -266,21 +276,14 @@ impl Reader {
         };
         let hovering = strip.hit(point);
         if self.chrome_hover != hovering {
-            if self.chrome_hover.is_none() && hovering.is_some() {
-                let mut tracking = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                let _ = unsafe { TrackMouseEvent(&mut tracking) };
-            }
+
             self.chrome_hover = hovering;
             repaint_rect(hwnd, strip.rect);
         }
     }
 
     pub(super) fn chrome_contact(&mut self, hwnd: HWND, msg: u32, id: u32, point: POINT) -> bool {
+        if self.document_contact(hwnd, msg, id, point) { return true; }
         if self.fullscreen.is_some() || (msg == WM_POINTERDOWN && point.y > 125) {
             return false;
         }
@@ -320,7 +323,9 @@ impl Reader {
     fn invoke_chrome(&mut self, hwnd: HWND, target: Target) {
         let system = match target {
             Target::Menu(menu) => {
-                self.chrome_menu = (self.chrome_menu != Some(menu)).then_some(menu);
+                let open = self.chrome_menu == Some(menu)
+                    || menu == Menu::Edit && self.chrome_menu == Some(Menu::Annotations);
+                self.chrome_menu = (!open).then_some(menu);
                 repaint(hwnd);
                 return;
             }
@@ -349,7 +354,9 @@ impl Reader {
         use Command as C;
         use Event as E;
         let strip = layout.strip?;
-        let (_, _, anchor) = strip.tabs().find(|(id, _, _)| *id == menu)?;
+        if menu == Menu::Documents { return self.document_card(layout, strip); }
+        let parent = if menu == Menu::Annotations { Menu::Edit } else { menu };
+        let (_, _, anchor) = strip.tabs().find(|(id, _, _)| *id == parent)?;
         let s = self.total > 0;
         let has_options = s && self.tool.has_options();
         let tool = if has_options { trf!(
@@ -372,16 +379,34 @@ impl Reader {
                     true,
                 ),
                 (
-                    tr!("Rendi modifiche permanenti…", "Make changes permanent…"),
+                    tr!("Salva", "Save"),
                     Glyph::Save,
-                    E::Finalize,
-                    self.can_finalize(),
+                    E::SavePdf(false),
+                    self.can_save_annotations(),
                 ),
                 (
-                    tr!("Home", "Home"),
-                    Glyph::Home,
+                    tr!("Salva con nome…", "Save as…"),
+                    Glyph::SaveAs,
+                    E::SavePdf(true),
+                    self.can_save_annotations(),
+                ),
+                (
+                    tr!("Rendi permanente la scaletta…", "Make setlist changes permanent…"),
+                    Glyph::Save,
+                    E::Finalize,
+                    self.can_save_annotations(),
+                ),
+                (
+                    tr!("Chiudi scheda", "Close tab"),
+                    Glyph::X,
                     E::CloseDocument,
-                    self.total > 0 && self.exporting.is_none(),
+                    self.can_close_current_document(),
+                ),
+                (
+                    tr!("Vai alla Home", "Go to Home"),
+                    Glyph::Home,
+                    E::ShowHome,
+                    !self.workspace.tabs.is_empty() && !self.showing_workspace_home && !self.tab_mutation_blocked(),
                 ),
             ],
             Menu::Edit => &[
@@ -404,10 +429,41 @@ impl Reader {
                     self.can_delete_shape(),
                 ),
                 (
+                    tr!("Annotazioni…", "Annotations…"),
+                    Glyph::Pencil,
+                    E::Annotations,
+                    self.visible.is_some(),
+                ),
+                (
                     tr!("Preferenze…", "Settings…"),
                     Glyph::Sliders,
                     E::Advanced,
                     true,
+                ),
+            ],
+            Menu::Documents => unreachable!(),
+            Menu::Annotations => &[
+                (
+                    if self.annotations_hidden {
+                        tr!("Mostra annotazioni di ScoreDraw", "Show ScoreDraw annotations")
+                    } else {
+                        tr!("Nascondi annotazioni di ScoreDraw", "Hide ScoreDraw annotations")
+                    },
+                    if self.annotations_hidden { Glyph::EyeOff } else { Glyph::Eye },
+                    E::ToggleAnnotations,
+                    self.visible.is_some(),
+                ),
+                (
+                    tr!("Rendi permanenti…", "Make permanent…"),
+                    Glyph::Save,
+                    E::FlattenAnnotations,
+                    self.can_save_annotations(),
+                ),
+                (
+                    tr!("Elimina annotazioni…", "Delete annotations…"),
+                    Glyph::Trash,
+                    E::DeleteAnnotations,
+                    self.can_save_annotations(),
                 ),
             ],
             Menu::View => &[
@@ -466,20 +522,51 @@ impl Reader {
                 ),
             ],
         };
+        let entries = entries.iter().filter(|entry| self.concert || entry.2 != E::Finalize);
         let px = |x| strip.px(x);
-        let width = px(300);
+        let popup_y = strip.rect.bottom + px(3) - px((4.0 * (1.0 - self.overlay.popup_opacity)).round() as i32);
+        let gap = px(3);
+        // Keep room for the child without moving the parent when it opens.
+        let width_dp = if matches!(menu, Menu::Edit | Menu::Annotations) {
+            (((layout.client.right - anchor.left - gap) as f32 / strip.scale / 2.0) as i32).clamp(120, 300)
+        } else {
+            300
+        };
+        let width = px(width_dp);
         let x = anchor.left.min((layout.client.right - width).max(0));
+        let (x, y) = if menu == Menu::Annotations {
+            let edit = self.chrome_card_for(layout, Menu::Edit)?;
+            let annotation = edit.buttons.iter().find(|row| row.event == E::Annotations)?;
+            (edit.rect.right + gap, annotation.rect.top - px(8))
+        } else {
+            (x, popup_y)
+        };
         let mut card = overlay::Card::new(
             x,
-            strip.rect.bottom + px(3) - px((4.0 * (1.0 - self.overlay.popup_opacity)).round() as i32),
+            y,
             width,
-            px(16 + 53 * entries.len() as i32),
+            px(16 + 53 * entries.clone().count() as i32 + if menu == Menu::File { 12 } else { 0 }),
             strip.scale,
             None,
         );
         card.opacity = self.overlay.popup_opacity;
-        for (i, &(label, icon, event, enabled)) in entries.iter().enumerate() {
-            card.menu_item([8, 8 + 53 * i as i32, 284, 48], label, icon, event, enabled);
+        for (i, &(label, icon, event, enabled)) in entries.enumerate() {
+            let row = 8 + 53 * i as i32;
+            if menu == Menu::File && event == E::CloseDocument {
+                let top = y + px(row + 4);
+                card.separators.push(RECT { left: x + px(14), right: x + width - px(14),
+                    top, bottom: top + px(1).max(1) });
+            }
+            let shift = if menu == Menu::File && matches!(event, E::CloseDocument | E::ShowHome) { 12 } else { 0 };
+            card.menu_item([8, row + shift, width_dp - 16, 48], label, icon, event, enabled);
+            if event == E::Annotations {
+                if let Some(row) = card.buttons.last() {
+                    card.labels.push(overlay::Label {
+                        rect: RECT { left: row.rect.right - px(24), right: row.rect.right - px(8), ..row.rect },
+                        text: "›".into(), size: 19, muted: !enabled, dark: false,
+                    });
+                }
+            }
         }
         Some(card)
     }

@@ -226,6 +226,18 @@ impl Context {
         }
     }
 
+    pub(crate) fn text_width(&self, label: &str, size: i32) -> Option<i32> {
+        if label.is_empty() { return Some(0); }
+        let label: Vec<u16> = label.encode_utf16().collect();
+        let format = self.format(size, true).ok()?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let layout = self.write.CreateTextLayout(&label, &format, 16_384.0, size as f32 * 2.0).ok()?;
+            layout.GetMetrics(&mut metrics).ok()?;
+        }
+        Some(metrics.widthIncludingTrailingWhitespace.ceil() as i32)
+    }
+
     pub(crate) fn text(&self, bounds: RECT, label: &str, tint: COLORREF, mut size: i32, fit: bool, centered: bool) {
         let width = (bounds.right - bounds.left) as f32;
         let height = (bounds.bottom - bounds.top) as f32;

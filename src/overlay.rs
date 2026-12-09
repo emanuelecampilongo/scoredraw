@@ -1,4 +1,4 @@
-use crate::data::Style;
+use crate::data::{StartupBehavior, Style};
 use crate::icons::Glyph;
 use crate::ink::Tool;
 use crate::language::LanguagePreference;
@@ -50,7 +50,6 @@ pub enum Sheet {
     Bookmarks,
     Style,
     Preferences,
-    About,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,6 +60,7 @@ pub enum Event {
     ResetZoom,
     ToggleTap,
     Language(LanguagePreference),
+    StartupBehavior(StartupBehavior),
     BookmarkSelect(usize),
     BookmarkAddMenu,
     BookmarkAdd(BookmarkPosition),
@@ -68,7 +68,15 @@ pub enum Event {
     BookmarkDelete(usize),
     BookmarkCollapse(usize),
     Finalize,
+    Annotations,
+    SavePdf(bool),
+    ToggleAnnotations,
+    FlattenAnnotations,
+    DeleteAnnotations,
+    ShowHome,
     CloseDocument,
+    SelectDocument(usize),
+    DocumentMenuStep(isize),
     DefaultPdf,
     DesktopShortcut,
     OpenStore,
@@ -95,8 +103,6 @@ pub enum Event {
     LoadFavorite(usize),
     DeleteFavorite(usize),
     CustomColor,
-    Website(&'static str),
-    Licenses,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -146,6 +152,7 @@ pub struct Model<'a> {
     pub zoom: f32,
     pub tap: bool,
     pub language: LanguagePreference,
+    pub startup_behavior: StartupBehavior,
     pub page_loaded: bool,
     pub page_indicator: String,
     pub undo: bool,
@@ -525,8 +532,7 @@ impl Overlay {
                     332
                 }
             }
-            Sheet::Preferences => 321,
-            Sheet::About => 299,
+            Sheet::Preferences => 481,
         };
         let width_dp = if sheet == Sheet::Bookmarks { 386 } else { 320 };
         let scale = scale
@@ -551,7 +557,6 @@ impl Overlay {
                 &style_title
             }
             Sheet::Preferences => tr!("Preferenze", "Settings"),
-            Sheet::About => "ScoreDraw",
         };
         card.label([52, 6, 203, 36], title, 20, false);
         card.icon(
@@ -565,7 +570,6 @@ impl Overlay {
             Sheet::Bookmarks => card.bookmarks(data),
             Sheet::Style => card.style(self, data),
             Sheet::Preferences => card.preferences(data),
-            Sheet::About => card.about(),
         }
         cards.push(card);
         cards.sort_by_key(|card| card.dock);
@@ -682,27 +686,41 @@ impl Overlay {
 impl Card {
     pub fn store_update(viewport: RECT, scale: f32) -> Option<Self> {
         let px = |dp: i32| (dp as f32 * scale).round() as i32;
-        let w = px(366);
-        let h = px(54);
+        let width = (((viewport.right - viewport.left) as f32 / scale).floor() as i32 - 16).min(420);
+        if width < 285 { return None; }
+        let w = px(width);
+        let h = px(132);
         if viewport.right - viewport.left < w || viewport.bottom - viewport.top < h + px(8) {
             return None;
         }
         let x = viewport.left + (viewport.right - viewport.left - w) / 2;
         let mut card = Self::new(x, viewport.top + px(8), w, h, scale, None);
         card.label(
-            [9, 6, 181, 42],
-            tr!("È disponibile un aggiornamento", "An update is available"),
-            13,
+            [14, 8, width - 28, 27],
+            tr!("Aggiornamento disponibile", "Update available"),
+            16,
+            false,
+        );
+        card.label(
+            [14, 36, width - 28, 20],
+            tr!("Per installarlo, chiudi ScoreDraw", "To install it, close ScoreDraw"),
+            14,
+            false,
+        );
+        card.label(
+            [14, 56, width - 28, 20],
+            tr!("e aggiorna dal Microsoft Store.", "and update from the Microsoft Store."),
+            14,
             false,
         );
         card.button(
-            [192, 6, 82, 42],
-            tr!("Aggiorna", "Update"),
+            [14, 82, width - 122, 38],
+            tr!("Chiudi e apri lo Store", "Close and open Store"),
             Event::OpenStore,
             true,
         );
         card.button(
-            [280, 6, 78, 42],
+            [width - 100, 82, 86, 38],
             tr!("Più tardi", "Later"),
             Event::DismissStoreUpdate,
             false,
@@ -851,10 +869,6 @@ impl Card {
         }
     }
 
-    fn pair(&mut self, y: i32, a: (&str, Event), b: (&str, Event)) {
-        self.button([12, y, 144, 39], a.0, a.1, false);
-        self.button([164, y, 144, 39], b.0, b.1, false);
-    }
 
     fn action(&mut self, rect: [i32; 4], text: &str, event: Event, active: bool, enabled: bool) {
         let i = self.buttons.len();
@@ -954,48 +968,14 @@ impl Card {
                 data.language == preference,
             );
         }
-
-    }
-
-    fn about(&mut self) {
-        self.label(
-            [12, 54, 296, 32],
-            trf!("Versione {}", "Version {}", env!("CARGO_PKG_VERSION")),
-            15,
-            true,
-        );
-        self.label(
-            [12, 89, 296, 38],
-            tr!(
-                "Sviluppato da Emanuele Campilongo",
-                "Developed by Emanuele Campilongo"
-            ),
-            16,
-            false,
-        );
-        self.button(
-            [16, 134, 288, 44],
-            tr!("Sito di ScoreDraw", "ScoreDraw website"),
-            Event::Website("https://emanuelecampilongo.com/software/scoredraw/"),
-            true,
-        );
-        self.button(
-            [16, 186, 288, 44],
-            tr!("Codice sorgente su GitHub", "Source code on GitHub"),
-            Event::Website("https://github.com/emanuelecampilongo/scoredraw"),
-            false,
-        );
-        self.pair(
-            242,
-            (
-                tr!("Sito dell’autore", "Author’s website"),
-                Event::Website("https://emanuelecampilongo.com"),
-            ),
-            (
-                tr!("Crediti e licenze", "Credits and licenses"),
-                Event::Licenses,
-            ),
-        );
+        self.label([18, 317, 282, 29], tr!("Avvio del programma", "On startup"), 15, true);
+        for (index, (choice, label)) in [
+            (StartupBehavior::Home, tr!("Mostra la schermata iniziale", "Show the Home screen")),
+            (StartupBehavior::Restore, tr!("Riprendi la sessione precedente", "Resume the previous session")),
+        ].into_iter().enumerate() {
+            self.button([16, 352 + index as i32 * 40, 288, 36], label,
+                E::StartupBehavior(choice), data.startup_behavior == choice);
+        }
     }
 
     fn style(&mut self, state: &Overlay, data: &Model<'_>) {

@@ -1,6 +1,7 @@
 use windows::Win32::Foundation::{POINT, RECT};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct View {
     zoom: f32,
     offset: (f32, f32),
@@ -16,6 +17,12 @@ impl Default for View {
 }
 
 impl View {
+    pub fn checked(self) -> Self {
+        if self.zoom.is_finite() && self.offset.0.is_finite() && self.offset.1.is_finite() {
+            Self { zoom: self.zoom.clamp(1.0, 4.0), ..self }
+        } else { Self::default() }
+    }
+
     pub fn zoom(self) -> f32 {
         self.zoom
     }

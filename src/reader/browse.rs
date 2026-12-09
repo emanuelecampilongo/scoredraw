@@ -173,6 +173,35 @@ fn max_scroll(bounds: RECT, height: i32) -> i32 {
     (height - (bounds.bottom - bounds.top)).max(0)
 }
 
+fn home_recent_row(home: Home, row: i32, scroll: i32, layout: &Layout) -> RECT {
+    let top = home.list.top + row * home.row - scroll;
+    RECT { top, bottom: top + home.row - layout.px(2), ..home.list }
+}
+
+fn home_recent_trash(home: Home, point: POINT, layout: &Layout) -> bool {
+    point.x >= home.list.right - layout.px(36)
+}
+
+fn browse_action(dc: HDC, bounds: RECT, label: &str, primary: bool, hot: bool, scale: f32) {
+    if !hot {
+        button(dc, bounds, label, primary, scale);
+        return;
+    }
+    let background = if primary { blend_color(ACCENT, TEXT, 27) } else { blend_color(SURFACE, ACCENT, 20) };
+    rounded(dc, bounds, background, (scale * 25.0).round() as i32);
+    text(dc, bounds, label, if primary { BACKGROUND } else { TEXT }, (scale * 15.0).round() as i32);
+}
+
+fn browse_icon(dc: HDC, bounds: RECT, glyph: Glyph, hot: bool, tint: COLORREF, scale: f32) {
+    if !hot {
+        icon_button(dc, bounds, glyph, true, scale);
+        return;
+    }
+    rounded(dc, bounds, blend_color(SURFACE, tint, 26), (scale * 19.0).round() as i32);
+    icons::draw(dc, glyph, bounds, scale * 20.0, tint);
+}
+
+
 fn scroll_bar(bounds: RECT, height: i32, scroll: i32, layout: &Layout) -> Option<overlay::Scrollbar> {
     let left = bounds.right + layout.px(1);
     let track = RECT { left, right: left + layout.px(12).max(4), ..bounds };
@@ -181,7 +210,9 @@ fn scroll_bar(bounds: RECT, height: i32, scroll: i32, layout: &Layout) -> Option
 
 impl Reader {
     fn browse_mode(&self) -> Option<Mode> {
-        if self.overlay.drawer && self.overlay.sheet == Some(Sheet::Page) {
+        if self.startup_pending {
+            None
+        } else if self.overlay.drawer && self.overlay.sheet == Some(Sheet::Page) {
             Some(Mode::Pages)
         } else if self.total == 0 && self.status.is_empty() {
             Some(Mode::Home)
@@ -237,6 +268,10 @@ impl Reader {
             self.hide_search(hwnd);
             return;
         };
+        if mode == Mode::Home && self.scene_transition.is_some() {
+            self.hide_search(hwnd);
+            return;
+        }
         let bounds = match mode { Mode::Home => Home::new(layout).search, Mode::Pages => Grid::new(layout, self.scores.len() > 1).search };
         unsafe {
             if self.browser.edit.is_none() {
@@ -277,10 +312,8 @@ impl Reader {
     fn search_covered(&self, layout: &Layout, edit_bounds: RECT) -> bool {
         // A native EDIT child always paints and receives clicks above the parent's custom menu.
         // Hide it only where it would overlap, including during the menu's closing animation.
-        self.chrome_menu
-            .or(self.chrome_visual)
-            .and_then(|menu| self.chrome_card_for(layout, menu))
-            .is_some_and(|card| intersect(card.rect, edit_bounds).is_some())
+        self.chrome_cards_for(layout, self.chrome_menu.or(self.chrome_visual))
+            .any(|card| intersect(card.rect, edit_bounds).is_some())
     }
 
     fn hide_search(&mut self, hwnd: HWND) {
@@ -386,12 +419,12 @@ impl Reader {
     fn home_click(&mut self, hwnd: HWND, home: Home, point: POINT, layout: &Layout) {
         if inside(home.open, point) { request_file_picker(hwnd); }
         else if inside(home.setlists, point) { post(hwnd, OPEN_LIBRARY); }
-        else if inside(home.resume, point) { self.resume_recent(hwnd, 0); }
+        else if inside(home.resume, point) && self.home_document_count() > 0 { self.reopen_previous(hwnd); }
         else if inside(home.list, point) {
             let scroll = self.home_scroll(home);
             let row = (point.y - home.list.top + scroll) / home.row;
             if let Some(index) = self.recent_indices().get(row as usize).copied() {
-                if point.x >= home.list.right - layout.px(36) {
+                if home_recent_trash(home, point, layout) {
                     let mut recent = self.recent.clone();
                     recent.remove(index);
                     if let Some(store) = &self.store
@@ -414,7 +447,7 @@ impl Reader {
         let Some(entry) = self.recent.get(index).cloned() else { return };
         let session = self.session;
         self.open(hwnd, vec![entry.path], false);
-        if self.session != session { self.resume_page = Some(entry.page); }
+        if self.session != session && self.settings.recent_open_last_page { self.resume_page = Some(entry.page); }
     }
 
     fn home_scroll(&self, home: Home) -> i32 {
@@ -655,29 +688,50 @@ impl Reader {
     }
 
     pub(super) fn browse_hover(&mut self, hwnd: HWND, point: Option<POINT>) {
-        if self.browse_mode().is_some() && self.browser.hover != point {
-            let previous = std::mem::replace(&mut self.browser.hover, point);
-            let layout = Layout::new(hwnd, self.fullscreen.is_some());
-            if self.page_grid_open() {
-                let grid = Grid::new(&layout, self.scores.len() > 1);
-                let count = self.grid_pages().map_or(0, |(_, count)| count);
-                let scroll = self.grid_scroll(grid, count);
-                let hit = |point: POINT| {
-                    [grid.back, grid.next].into_iter()
-                        .filter(|_| self.scores.len() > 1)
+        let Some(mode) = self.browse_mode() else {
+            self.browser.hover = None;
+            return;
+        };
+        if self.browser.hover == point { return; }
+        let previous = std::mem::replace(&mut self.browser.hover, point);
+        let layout = Layout::new(hwnd, self.fullscreen.is_some());
+        // Each candidate supplies its damage bounds. Distinguish the two actions in a
+        // recent row so crossing into its trash hit zone redraws that row as well.
+        let hit = |point: POINT| -> Option<(RECT, bool)> {
+            match mode {
+                Mode::Pages => {
+                    let grid = Grid::new(&layout, self.scores.len() > 1);
+                    let count = self.grid_pages().map_or(0, |(_, count)| count);
+                    let scroll = self.grid_scroll(grid, count);
+                    [Some(grid.close), (self.browser.score > 0).then_some(grid.back),
+                        (self.browser.score + 1 < self.scores.len()).then_some(grid.next)]
+                        .into_iter().flatten()
                         .chain(grid.visible(count, scroll)
                             .filter_map(|index| intersect(grid.card(index, scroll, &layout), grid.list)))
-                        .find(|rect| inside(*rect, point))
-                };
-                let old = previous.and_then(hit);
-                let new = point.and_then(hit);
-                if old != new {
-                    for rect in old.into_iter().chain(new) {
-                        repaint_rect(hwnd, rect);
-                    }
+                        .find(|rect| inside(*rect, point)).map(|rect| (rect, false))
                 }
-            } else {
-                repaint_rect(hwnd, Home::new(&layout).list);
+                Mode::Home => {
+                    let home = Home::new(&layout);
+                    for bounds in [Some(home.open), Some(home.setlists),
+                        (self.home_document_count() > 0).then_some(home.resume)].into_iter().flatten() {
+                        if inside(bounds, point) { return Some((bounds, false)); }
+                    }
+                    if !inside(home.list, point) { return None; }
+                    let scroll = self.home_scroll(home);
+                    let row = (point.y - home.list.top + scroll) / home.row;
+                    if row as usize >= self.recent_indices().len() { return None; }
+                    let bounds = home_recent_row(home, row, scroll, &layout);
+                    let visible = intersect(bounds, home.list)?;
+                    inside(visible, point).then_some((visible, home_recent_trash(home, point, &layout)))
+                }
+            }
+        };
+        let old = previous.and_then(hit);
+        let new = point.and_then(hit);
+        if old != new {
+            if let Some((rect, _)) = old { repaint_rect(hwnd, rect); }
+            if let Some((rect, _)) = new && old.is_none_or(|(old, _)| old != rect) {
+                repaint_rect(hwnd, rect);
             }
         }
     }
@@ -699,12 +753,19 @@ impl Reader {
             text(dc, RECT { top: home.open.top, bottom: home.open.bottom, ..home.left }, &self.status, MUTED, px(16));
             return;
         }
-        button(dc, home.open, tr!("Apri PDF", "Open PDF"), true, layout.scale);
-        button(dc, home.setlists, tr!("Scalette", "Setlists"), false, layout.scale);
-        if let Some(entry) = self.recent.first() {
-            button(dc, home.resume, tr!("Riprendi lettura", "Resume reading"), false, layout.scale);
+        let hot = |bounds| self.browser.hover.is_some_and(|point| inside(bounds, point));
+        browse_action(dc, home.open, tr!("Apri PDF", "Open PDF"), true, hot(home.open), layout.scale);
+        browse_action(dc, home.setlists, tr!("Scalette", "Setlists"), false, hot(home.setlists), layout.scale);
+        let count = self.home_document_count();
+        if count > 0 {
+            browse_action(dc, home.resume, tr!("Riprendi sessione", "Resume previous session"), false, hot(home.resume), layout.scale);
+            let detail = if count == 1 { tr!("1 documento", "1 document").into() }
+                else { trf!("{count} documenti", "{count} documents") };
             text(dc, RECT { top: home.resume.bottom + px(3), bottom: home.resume.bottom + px(34), ..home.resume },
-                &trf!("{} · Pagina {}", "{} · Page {}", entry_name(entry), entry.page + 1), MUTED, px(13));
+                &detail, MUTED, px(13));
+        } else {
+            rounded(dc, home.resume, PANEL, px(12));
+            text(dc, home.resume, tr!("Riprendi sessione", "Resume previous session"), DISABLED_TEXT, px(14));
         }
         rounded(dc, home.panel, PANEL, px(22));
         text_left(dc, RECT { left: home.search.left, top: home.panel.top + px(8), bottom: home.search.top, ..home.search },
@@ -720,18 +781,20 @@ impl Reader {
         let scroll = self.home_scroll(home);
         with_clip(dc, home.list, || {
             for (row, index) in hits.iter().enumerate().skip((scroll / home.row) as usize) {
-                let top = home.list.top + row as i32 * home.row - scroll;
+                let bounds = home_recent_row(home, row as i32, scroll, layout);
+                let top = bounds.top;
                 if top >= home.list.bottom { break; }
-                let bounds = RECT { top, bottom: top + home.row - px(2), ..home.list };
-                let hovered = self.browser.hover.is_some_and(|point| inside(bounds, point));
-                if hovered { rounded(dc, bounds, SURFACE, px(12)); }
+                let over_row = self.browser.hover.filter(|point| inside(home.list, *point) && inside(bounds, *point));
+                let trash_hot = over_row.is_some_and(|point| home_recent_trash(home, point, layout));
+                if over_row.is_some() && !trash_hot { rounded(dc, bounds, SURFACE, px(12)); }
                 icons::draw(dc, Glyph::FileText, RECT { right: bounds.left + px(28), ..bounds }, px(16) as f32, ACCENT);
                 let body = RECT { left: bounds.left + px(30), right: bounds.right - px(37), ..bounds };
                 let entry = &self.recent[*index];
                 text_left(dc, RECT { top: top + px(4), bottom: top + px(25), ..body }, &entry_name(entry), TEXT, px(14));
                 text_left(dc, RECT { top: top + px(24), bottom: bounds.bottom, ..body },
                     &trf!("Pagina {}", "Page {}", entry.page + 1), MUTED, px(12));
-                icon_button(dc, RECT { left: bounds.right - px(35), top: top + px(7), bottom: bounds.bottom - px(6), ..bounds }, Glyph::Trash, true, layout.scale);
+                browse_icon(dc, RECT { left: bounds.right - px(35), top: top + px(7), bottom: bounds.bottom - px(6), ..bounds },
+                    Glyph::Trash, trash_hot, ALERT, layout.scale);
                 fill(dc, RECT { top: bounds.bottom, bottom: bounds.bottom + 1, ..body }, SURFACE);
             }
         });
@@ -752,7 +815,8 @@ impl Reader {
             self.draw_search_fallback(dc, layout, grid.search, Mode::Pages);
             icons::draw(dc, Glyph::Search, RECT { right: grid.search.left + px(31), ..grid.search },
                 px(17) as f32, MUTED);
-            icon_button(dc, grid.close, Glyph::X, true, layout.scale);
+            browse_icon(dc, grid.close, Glyph::X,
+                self.browser.hover.is_some_and(|point| inside(grid.close, point)), ACCENT, layout.scale);
             text(dc, RECT { top: v.top + px(56), bottom: v.top + px(89), ..grid.list },
                 &score.title, MUTED, px(15));
             fill(dc, RECT { top: grid.list.top - px(5), bottom: grid.list.top - px(4), ..grid.list }, SURFACE);
@@ -770,7 +834,7 @@ impl Reader {
                     icons::draw(dc, glyph, glyph_bounds, px(19) as f32, if enabled { ACCENT } else { MUTED });
                     let side = RECT { left: glyph_bounds.right, right: bounds.right - px(8), ..bounds };
                     let label_bounds = if enabled { RECT { bottom: bounds.top + px(26), ..side } } else { side };
-                    text_left(dc, label_bounds, label, if enabled { TEXT } else { MUTED }, px(14));
+                    text_left(dc, label_bounds, label, if enabled { TEXT } else { DISABLED_TEXT }, px(14));
                     if let Some(neighbor) = neighbor {
                         text_left(dc, RECT { top: bounds.top + px(24), bottom: bounds.bottom - px(2), ..side },
                             &neighbor.title, MUTED, px(12));
@@ -797,7 +861,7 @@ impl Reader {
                     height: card.bottom - card.top,
                     scale: layout.scale,
                     selected: self.selected == global,
-                    hovered: self.browser.hover.is_some_and(|point| inside(card, point)),
+                    hovered: self.browser.hover.is_some_and(|point| inside(grid.list, point) && inside(card, point)),
                     ready: frame.is_some(),
                 };
                 self.browser.paint_cell(dc, layout, card, style, frame, score.pdf_page(global) + 1);
@@ -825,7 +889,13 @@ impl Browser {
         let px = |value| layout.px(value);
         let draw = |dc, card: RECT| {
             fill(dc, card, BACKGROUND);
-            rounded(dc, card, if style.selected { ACCENT } else if style.hovered { SURFACE } else { PANEL }, px(15));
+            let color = match (style.selected, style.hovered) {
+                (true, true) => blend_color(ACCENT, TEXT, 25),
+                (true, false) => ACCENT,
+                (false, true) => blend_color(SURFACE, ACCENT, 13),
+                (false, false) => PANEL,
+            };
+            rounded(dc, card, color, px(15));
             let preview = RECT { left: card.left + px(11), right: card.right - px(11),
                 top: card.top + px(10), bottom: card.bottom - px(31) };
             if let Some(frame) = frame {

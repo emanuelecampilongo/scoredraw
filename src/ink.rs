@@ -221,6 +221,7 @@ pub struct Ink {
     gesture: Option<Gesture>,
     selected: Option<usize>,
     dirty: bool,
+    hidden: bool,
     revision: data::Revision,
     layer_generation: u64,
     last_layer_edit: Option<(LayerVersion, usize, Bounds, f32)>,
@@ -283,13 +284,17 @@ impl Damage {
 
 impl Ink {
     pub fn bind(&mut self, path: Option<PathBuf>, saver: &Saver) -> io::Result<bool> {
+        self.bind_with_import(path, saver, &[])
+    }
+
+    pub fn bind_with_import(&mut self, path: Option<PathBuf>, saver: &Saver, imported: &[Mark]) -> io::Result<bool> {
         if self.path == path {
             return Ok(false);
         }
         self.save(saver)?;
         *self = Self::default();
         if let Some(path) = path {
-            let (marks, revision, recovered) = saver.load(&path)?;
+            let (marks, revision, recovered) = saver.load_with_import(&path, imported)?;
             self.marks = marks;
             self.revision = revision;
             self.path = Some(path);
@@ -329,10 +334,31 @@ impl Ink {
         self.dirty
     }
 
+    pub fn set_hidden(&mut self, hidden: bool) {
+        if self.hidden != hidden {
+            self.cancel_contact();
+            self.selected = None;
+            self.hidden = hidden;
+            self.change_layer();
+            self.damage = Damage::Full;
+        }
+    }
+
+    pub fn clear_marks(&mut self) -> bool {
+        self.cancel_contact();
+        if self.marks.is_empty() { return false; }
+        self.selected = None;
+        let before = std::mem::take(&mut self.marks);
+        self.change_layer();
+        self.damage = Damage::Full;
+        self.commit_edit(before);
+        true
+    }
+
     pub fn layer_version(&self) -> LayerVersion {
         LayerVersion {
             generation: self.layer_generation,
-            count: self.marks.len() - usize::from(self.active_mark().is_some()),
+            count: if self.hidden { 0 } else { self.marks.len() - usize::from(self.active_mark().is_some()) },
         }
     }
 
@@ -583,7 +609,7 @@ impl Ink {
     ) -> bool {
         let geometry = geometry.into();
         let area = geometry.page;
-        if self.path.is_none()
+        if self.hidden || self.path.is_none()
             || tool == Tool::Hand
             || self.gesture.is_some()
             || !(contains(area, position)
@@ -839,6 +865,7 @@ impl Ink {
     }
 
     pub fn draw_live(&self, dc: HDC, geometry: InkArea, clip: RECT, tool: Tool) {
+        if self.hidden { return; }
         let area = geometry.page;
         if let Some(mark) = self.active_mark()
             && let Some(canvas) = Canvas::new(dc)

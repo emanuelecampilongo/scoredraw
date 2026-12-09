@@ -206,6 +206,22 @@ impl Canvas {
             context.rounded(rect, diameter, color);
             return true;
         }
+        self.rounded_rectangle_path(rect, diameter, color, None)
+    }
+
+    pub fn bordered_round_rectangle(&self, rect: RECT, diameter: i32, fill: u32, border: u32, width: f32) -> bool {
+        // Keep the entire stroke in the damage rectangle; the translucent
+        // fill blends directly onto the page, not onto an opaque underlay.
+        let inset = (width / 2.0).ceil() as i32;
+        let inside = RECT { left: rect.left + inset, top: rect.top + inset,
+            right: rect.right - inset, bottom: rect.bottom - inset };
+        self.rounded_rectangle_path(inside, diameter.saturating_sub(2 * inset),
+            fill, Some((border, width)))
+    }
+
+    fn rounded_rectangle_path(&self, rect: RECT, diameter: i32, color: u32,
+        stroke: Option<(u32, f32)>) -> bool
+    {
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
         let diameter = diameter.clamp(0, width.min(height)) as f32;
@@ -224,6 +240,9 @@ impl Canvas {
         }
         path.close();
         self.fill_path(&path, color);
+        if let Some((border, width)) = stroke {
+            self.stroke_path(&path, border, width);
+        }
         true
     }
 

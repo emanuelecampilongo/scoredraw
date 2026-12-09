@@ -78,12 +78,44 @@ impl Setlist {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupBehavior {
+    #[default]
+    Home,
+    Restore,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ResumeSession {
+    pub entries: Vec<ScoreEntry>,
+    pub page: u32,
+    pub concert: bool,
+    #[serde(default)]
+    pub view: crate::view::View,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ResumeWorkspace {
+    pub tabs: Vec<ResumeSession>,
+    pub active: usize,
+    pub restore_on_launch: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SessionFile { Workspace(ResumeWorkspace), Legacy(ResumeSession) }
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
     pub language: crate::language::LanguagePreference,
     pub tap_turn: bool,
     pub pdf_default_prompt_seen: bool,
+    pub startup_behavior: StartupBehavior,
+    pub recent_open_last_page: bool,
     pub bpm: u16,
     pub beats: u8,
     pub tuning_hz: u16,
@@ -135,6 +167,8 @@ impl Default for Settings {
             language: Default::default(),
             tap_turn: false,
             pdf_default_prompt_seen: false,
+            startup_behavior: StartupBehavior::default(),
+            recent_open_last_page: true,
             bpm: 96,
             beats: 4,
             tuning_hz: 440,
@@ -154,12 +188,25 @@ impl Default for Settings {
                 width: 0.0,
             },
             staff: Style {
-                color: 0x302b28,
+                color: 0x00BA_A79A, // #9AA7BA in Win32 COLORREF order.
                 opacity: 255,
                 width: 0.0015,
             },
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn default_staff_color_is_light_blue_gray_without_overriding_saved_style() {
+    let prefs: Settings = serde_json::from_str("{}").unwrap();
+    assert_eq!(prefs.staff.color.to_le_bytes()[..3], [0x9A, 0xA7, 0xBA]);
+    let saved: Settings = serde_json::from_str(
+        r#"{"staff":{"color":3156776,"opacity":127,"width":0.0015}}"#,
+    )
+    .unwrap();
+    assert_eq!(saved.staff.color, 3156776);
+    assert_eq!(saved.staff.opacity, 127);
 }
 
 impl Store {
@@ -199,6 +246,26 @@ impl Store {
 
     pub fn save_favorites(&self, favorites: &Favorites) -> io::Result<()> {
         write_json(&self.root.join("tool-favorites.json"), favorites)
+    }
+
+    pub fn resume_workspace(&self) -> io::Result<Option<ResumeWorkspace>> {
+        let saved: Option<SessionFile> = read_or_default(&self.root.join("resume-session.json"))?;
+        Ok(saved.map(|saved| match saved {
+            SessionFile::Workspace(workspace) => workspace,
+            SessionFile::Legacy(tab) => ResumeWorkspace { tabs: vec![tab], active: 0, restore_on_launch: true },
+        }))
+    }
+
+    pub fn save_workspace(&self, workspace: Option<&ResumeWorkspace>) -> io::Result<()> {
+        write_json(&self.root.join("resume-session.json"), &workspace)
+    }
+
+    pub fn recovery_workspace(&self) -> io::Result<Option<ResumeWorkspace>> {
+        read_or_default(&self.root.join("recovery-session.json"))
+    }
+
+    pub fn save_recovery_workspace(&self, workspace: Option<&ResumeWorkspace>) -> io::Result<()> {
+        write_json(&self.root.join("recovery-session.json"), &workspace)
     }
 
     pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {
@@ -267,7 +334,7 @@ impl Store {
             .join(format!("{page}.json"))
     }
 
-    fn annotation_directory(&self, document: &ScoreFile) -> PathBuf {
+    pub(crate) fn annotation_directory(&self, document: &ScoreFile) -> PathBuf {
         let stamp = document.stamp;
         let mut digest = Sha256::new();
         digest.update(stamp.volume.to_le_bytes());
@@ -314,6 +381,10 @@ pub struct ScoreFile {
 }
 
 impl ScoreFile {
+    pub(crate) fn same_revision(&self, other: &Self) -> bool {
+        self.stamp == other.stamp
+    }
+
     pub fn open(path: &Path) -> io::Result<(Self, fs::File)> {
         let path = path.canonicalize()?;
         let file = fs::File::open(&path)?;
@@ -353,6 +424,70 @@ impl ScoreFile {
         hash.update(width.to_le_bytes());
         hash.update(height.to_le_bytes());
         hash.finalize().into()
+    }
+}
+
+/// An open document survives deletion or atomic replacement while ScoreDraw runs.
+#[derive(Clone, Debug)]
+pub(crate) struct RetainedPdf {
+    pub source: ScoreFile,
+    file: std::sync::Arc<std::sync::Mutex<fs::File>>,
+}
+
+impl RetainedPdf {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let path = path.canonicalize()?;
+        let file = OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ.0 | windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+            .open(&path)?;
+        let stamp = FileStamp::read(&file)?;
+        Ok(Self { source: ScoreFile { path, stamp }, file: std::sync::Arc::new(std::sync::Mutex::new(file)) })
+    }
+
+    pub fn matches_path(&self) -> bool { self.source.open_checked().is_ok() }
+
+    pub fn verify(&self) -> io::Result<()> { self.version().map(drop) }
+
+    pub(super) fn version(&self) -> io::Result<(i64, u64)> {
+        let file = self.file.lock().map_err(|_| io::Error::other("PDF read lock is poisoned"))?;
+        let now = FileRevision::read(&file)?;
+        let old = self.source.stamp.revision;
+        if now.created != old.created || now.written != old.written || now.bytes != old.bytes {
+            return Err(pdf_changed());
+        }
+        // Unlink/rename can change ChangeTime while leaving this handle's bytes intact.
+        Ok((now.changed, now.bytes))
+    }
+
+    pub fn reader(&self) -> RetainedPdfReader {
+        RetainedPdfReader { source: self.clone(), offset: 0 }
+    }
+}
+
+pub(crate) struct RetainedPdfReader {
+    source: RetainedPdf,
+    offset: u64,
+}
+
+impl io::Read for RetainedPdfReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        use io::Seek;
+        let mut file = self.source.file.lock().map_err(|_| io::Error::other("PDF read lock is poisoned"))?;
+        file.seek(io::SeekFrom::Start(self.offset))?;
+        let n = file.read(output)?;
+        self.offset += n as u64;
+        Ok(n)
+    }
+}
+
+impl io::Seek for RetainedPdfReader {
+    fn seek(&mut self, from: io::SeekFrom) -> io::Result<u64> {
+        self.offset = match from {
+            io::SeekFrom::Start(position) => Some(position),
+            io::SeekFrom::Current(delta) => self.offset.checked_add_signed(delta),
+            io::SeekFrom::End(delta) => self.source.source.stamp.revision.bytes.checked_add_signed(delta),
+        }.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid PDF read position"))?;
+        Ok(self.offset)
     }
 }
 
@@ -682,6 +817,45 @@ mod tests {
         assert_eq!(original.stamp.id, updated.stamp.id);
         assert!(original.verify_revision(&file).is_err());
         assert!(!store.page_path(&updated, 0).exists());
+    }
+
+    #[test]
+    fn startup_defaults_to_home_and_resume_keeps_score_ranges_and_position() {
+        let scratch = Scratch::new();
+        let store = Store::at(scratch.0.join("state"));
+        let prefs: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs.startup_behavior, StartupBehavior::Home);
+        for legacy_value in ["ask", "restore", "close_documents"] {
+            let legacy: Settings =
+                serde_json::from_value(serde_json::json!({ "close_behavior": legacy_value, "bpm": 110 })).unwrap();
+            assert_eq!(legacy.startup_behavior, StartupBehavior::Home);
+            assert_eq!(legacy.bpm, 110);
+        }
+        let restart: Settings = serde_json::from_str(r#"{"startup_behavior":"restore"}"#).unwrap();
+        assert_eq!(restart.startup_behavior, StartupBehavior::Restore);
+        assert!(prefs.recent_open_last_page);
+        assert!(store.resume_workspace().unwrap().is_none());
+        let session = ResumeSession {
+            entries: vec![ScoreEntry::new(PathBuf::from("act.pdf"), Some((5, 11)))],
+            page: 3,
+            concert: true,
+            view: crate::view::View::default(),
+            label: Some("Act I".into()),
+        };
+        let work = ResumeWorkspace { tabs: vec![session.clone(), session.clone()], active: 1, restore_on_launch: false };
+        store.save_workspace(Some(&work)).unwrap();
+        assert_eq!(store.resume_workspace().unwrap().as_ref(), Some(&work));
+        assert!(store.recovery_workspace().unwrap().is_none());
+        store.save_recovery_workspace(Some(&work)).unwrap();
+        store.save_workspace(None).unwrap();
+        assert!(store.resume_workspace().unwrap().is_none());
+        assert_eq!(store.recovery_workspace().unwrap(), Some(work));
+        store.save_recovery_workspace(None).unwrap();
+        assert!(store.recovery_workspace().unwrap().is_none());
+        write_json(&store.root.join("resume-session.json"), &session).unwrap();
+        assert_eq!(store.resume_workspace().unwrap().unwrap().tabs, vec![session]);
+        store.save_workspace(None).unwrap();
+        assert!(store.resume_workspace().unwrap().is_none());
     }
 
     #[test]

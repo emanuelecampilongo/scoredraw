@@ -17,6 +17,7 @@ pub(super) struct Renderer {
     textures: VecDeque<(u64, u64, ID2D1Bitmap)>,
     hardware: bool,
     presented: bool,
+    loading_session: Option<u64>,
 }
 
 impl Renderer {
@@ -52,6 +53,7 @@ impl Renderer {
                 textures: VecDeque::new(),
                 hardware,
                 presented: false,
+                loading_session: None,
             })
         }
     }
@@ -75,6 +77,19 @@ impl Renderer {
     }
 
     fn scene(&mut self, reader: &Reader, hwnd: HWND, window_dc: HDC, layout: &Layout, damage: RECT) -> Result<()> {
+        if reader.visible.is_none() {
+            // Keep the existing composition target while a tab's raster is pending.
+            // Switching to GDI here would refit the same radial labels differently.
+            canvas::native::with_target(window_dc, &self.canvas, || {
+                with_clip(window_dc, damage, || {
+                    if !reader.status.is_empty() {
+                        text(window_dc, layout.viewport, &reader.status, MUTED, layout.px(17));
+                    }
+                    reader.draw_chrome(hwnd, window_dc, layout, damage);
+                });
+            });
+            return Ok(());
+        }
         let page = reader.page_surface.as_ref().expect("page already prepared");
         let source = page.composite.as_ref().unwrap_or(&page.raster);
         let bounds = reader.view.bounds(fit(&page.frame, layout.viewport), layout.viewport);
@@ -121,6 +136,7 @@ impl Renderer {
                         reader.ink.draw_live(window_dc, layout.ink_area(bounds), clip, reader.tool);
                     }
                 }
+                reader.draw_scene_transition(window_dc, layout, damage);
                 reader.draw_chrome(hwnd, window_dc, layout, damage);
             });
         });
@@ -193,12 +209,14 @@ impl Renderer {
 
 impl Reader {
     pub(super) fn paint_direct2d(&mut self, hwnd: HWND, window_dc: HDC, layout: &Layout, damage: RECT) -> bool {
-        if self.page_grid_open() || self.visible.is_none() {
+        let loading_tab = self.visible.is_none() && self.radial.showing_during_load();
+        if self.page_grid_open() || (self.visible.is_none() && !loading_tab) {
             self.direct2d = None;
             return false;
         }
         if self.direct2d_unavailable
-            || self.page_surface.as_ref().is_none_or(|page| page.ink_version.is_none())
+            || (loading_tab && self.direct2d.is_none())
+            || (!loading_tab && self.page_surface.as_ref().is_none_or(|page| page.ink_version.is_none()))
             || layout.client.right <= 0 || layout.client.bottom <= 0
         {
             return false;
@@ -220,6 +238,10 @@ impl Reader {
             trace(format_args!("Direct2D presentation failed: {error}"));
             repaint(hwnd);
             return false;
+        }
+        if loading_tab && renderer.loading_session != Some(self.session) {
+            renderer.loading_session = Some(self.session);
+            trace(format_args!("Direct2D retained during tab load (session {})", self.session));
         }
         if !renderer.presented {
             trace(format_args!("Direct2D presented ({})", if renderer.hardware { "hardware" } else { "software" }));

@@ -1,0 +1,581 @@
+use super::*;
+use std::io;
+use std::fs;
+
+pub(super) const CLOSE: u32 = WM_APP + 45;
+pub(super) const BATCH_DONE: u32 = WM_APP + 46;
+
+fn documents(store: &Store, tabs: &[ResumeSession]) -> HashMap<String, ScoreFile> {
+    let mut dirty = HashMap::new();
+    let mut checked = std::collections::HashSet::new();
+    for entry in tabs.iter().flat_map(|tab| &tab.entries) {
+        let key = sessions::path_key(entry.path());
+        if !checked.insert(key.clone()) { continue; }
+        if let Ok((file, _)) = ScoreFile::open(entry.path())
+            && has_sidecar(store, &file)
+        { dirty.insert(key, file); }
+    }
+    dirty
+}
+
+fn has_sidecar(store: &Store, file: &ScoreFile) -> bool {
+    sidecars(store, file).is_ok_and(|paths| !paths.is_empty())
+}
+
+fn sidecars(store: &Store, source: &ScoreFile) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(store.annotation_directory(source)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let is_ink = path.extension().is_some_and(|ext| ext == "json")
+            && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| stem.parse::<u32>().is_ok());
+        let is_bookmarks = entry.file_name() == "bookmarks.json";
+        if (is_ink || is_bookmarks) && entry.file_type()?.is_file()
+        { paths.push(path); }
+    }
+    Ok(paths)
+}
+
+// Move drafts aside rather than deleting them. Restore moved pages if the batch fails.
+fn retire(paths: Vec<PathBuf>) -> io::Result<()> {
+    let uid = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let mut moved = Vec::new();
+    for path in paths.into_iter().flat_map(|page| {
+        let backup = page.with_extension("bak");
+        backup.is_file().then_some(backup).into_iter().chain([page])
+    }) {
+        let ext = path.extension().unwrap_or_default().to_string_lossy();
+        let target = path.with_extension(format!("{ext}.{uid}.discarded"));
+        if let Err(e) = fs::rename(&path, &target) {
+            for (original, backup) in moved.into_iter().rev() {
+                fs::rename(backup, original).map_err(|rollback|
+                    io::Error::other(format!("{e}; rollback: {rollback}")))?;
+            }
+            return Err(e);
+        }
+        moved.push((path, target));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CloseTarget { Window, StoreUpdate, Tab(usize) }
+
+impl CloseTarget {
+    pub(super) fn from_message(wp: WPARAM) -> Self {
+        match wp.0 { 0 | 1 => Self::Window, usize::MAX => Self::StoreUpdate, n => Self::Tab(n - 2) }
+    }
+
+    pub(super) fn is_window(self) -> bool { !matches!(self, Self::Tab(_)) }
+
+    pub(super) fn post(self, hwnd: HWND) {
+        let wparam = match self { Self::Window => 1, Self::StoreUpdate => usize::MAX, Self::Tab(n) => n + 2 };
+        let _ = unsafe { PostMessageW(Some(hwnd), CLOSE, WPARAM(wparam), LPARAM(0)) };
+    }
+}
+
+pub(super) struct Detached {
+    pub path: PathBuf,
+    pub retained: Option<crate::data::RetainedPdf>,
+}
+
+pub(super) fn choose_recovery_copies(hwnd: HWND, detached: &[Detached])
+    -> std::result::Result<Option<Vec<(crate::data::RetainedPdf, PathBuf)>>, String>
+{
+    let mut copies = Vec::new();
+    for item in detached {
+        let Some(retained) = &item.retained else {
+            return Err(trf!(
+                "Non è più disponibile l’originale di {}. Ripristina il PDF e riprova. La scheda non è stata chiusa.",
+                "The original for {} is no longer available. Restore the PDF and try again. The tab was not closed.",
+                item.path.display()
+            ));
+        };
+        retained.verify().map_err(|e| e.to_string())?;
+        let stem = item.path.file_stem().unwrap_or_default().to_string_lossy();
+        let name = trf!("{stem} - recuperato.pdf", "{stem} - recovered.pdf");
+        match tools::choose_destination(hwnd, Some(&name)).map_err(|e| e.to_string())? {
+            Some(destination) => copies.push((retained.clone(), destination)),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(copies))
+}
+
+pub(super) type DetachedPaths = Vec<(PathBuf, Option<PathBuf>)>;
+
+pub(super) fn replace_detached_entries(mut session: crate::data::ResumeWorkspace,
+    detached: &[(PathBuf, Option<PathBuf>)]) -> Option<crate::data::ResumeWorkspace>
+{
+    let mut next_active = session.active;
+    let mut original_index = 0;
+    session.tabs.retain_mut(|tab| {
+        let before = tab.entries.len();
+        tab.entries.retain_mut(|entry| {
+            let key = sessions::path_key(entry.path());
+            match detached.iter().find(|(old, _)| sessions::path_key(old) == key) {
+                Some((_, Some(destination))) => {
+                    *entry = ScoreEntry::new(destination.clone(), entry.range());
+                    true
+                }
+                Some((_, None)) => false,
+                None => true,
+            }
+        });
+        if before != tab.entries.len() { tab.page = 0; }
+        let keep = !tab.entries.is_empty();
+        if !keep && original_index < session.active { next_active = next_active.saturating_sub(1); }
+        original_index += 1;
+        keep
+    });
+    session.active = next_active.min(session.tabs.len().saturating_sub(1));
+    (!session.tabs.is_empty()).then_some(session)
+}
+
+pub(super) struct Batch {
+    pub target: CloseTarget,
+    pub detached: DetachedPaths,
+    pub result: mpsc::Receiver<(Vec<ScoreFile>, Vec<PathBuf>, Option<String>)>,
+}
+
+impl Reader {
+    pub(super) fn tab_is_dirty(&self, index: usize) -> bool {
+        self.workspace.tabs.get(index).is_some_and(|tab|
+            tab.entries.iter().any(|entry| self.dirty_documents.contains_key(&sessions::path_key(entry.path()))))
+    }
+
+    pub(super) fn refresh_drafts(&mut self) {
+        if let Some(store) = &self.store {
+            for (key, file) in documents(store, &self.workspace.tabs) {
+                if self.retained_pdfs.get(&key).is_none_or(|held| held.source == file) {
+                    self.dirty_documents.entry(key).or_insert(file);
+                }
+            }
+        }
+    }
+
+    pub(super) fn mark_pdf_dirty(&mut self, hwnd: HWND) {
+        if !self.ink.has_unsaved() { return; }
+        let Some(score) = self.current_score() else { return };
+        self.mark_document_dirty(hwnd, score.source.clone());
+    }
+
+    pub(super) fn mark_document_dirty(&mut self, hwnd: HWND, file: ScoreFile) {
+        let key = sessions::path_key(&file.path);
+        if self.dirty_documents.get(&key) == Some(&file) { return; }
+        for (alias, held) in &self.retained_pdfs {
+            if held.source == file { self.dirty_documents.insert(alias.clone(), file.clone()); }
+        }
+        self.dirty_documents.insert(key, file);
+        if let Some(strip) = Layout::new(hwnd, self.fullscreen.is_some()).strip { repaint_rect(hwnd, strip.rect); }
+        self.checkpoint_workspace();
+    }
+
+    pub(super) fn cleared_draft(&mut self, path: &std::path::Path) {
+        let key = sessions::path_key(path);
+        self.dirty_documents.retain(|candidate, file| candidate != &key && sessions::path_key(&file.path) != key);
+    }
+
+    pub(super) fn checkpoint_workspace(&mut self) {
+        if self.workspace.tabs.is_empty() { return; }
+        let snapshot = self.workspace_snapshot();
+        if snapshot == self.live_checkpoint { return; }
+        if let Some(store) = &self.store && store.save_recovery_workspace(snapshot.as_ref()).is_ok() {
+            self.live_checkpoint = snapshot;
+        }
+    }
+
+    pub(super) fn close_plan(&mut self, hwnd: HWND, target: CloseTarget) -> Option<Vec<ScoreFile>> {
+        let window = target.is_window();
+        let CloseTarget::Tab(at) = target else { return self.collect_close_plan(hwnd, target, window); };
+        self.workspace.tabs.get(at)?;
+        self.collect_close_plan(hwnd, target, window)
+    }
+
+    fn collect_close_plan(&mut self, hwnd: HWND, target: CloseTarget, window: bool) -> Option<Vec<ScoreFile>> {
+        if self.annotation_job.is_some() || self.exporting.is_some() || self.close_batch.is_some() {
+            if window && self.close_batch.is_none() { self.close_after_export = Some(target); }
+            return None;
+        }
+        self.ink.cancel_contact();
+        if !self.save_ink(hwnd) { return None; }
+        match self.save_status() {
+            SaveStatus::Saving => {
+                if window { self.close_after_save = Some(target); }
+                else if let CloseTarget::Tab(at) = target { self.close_document_after_save = Some(at); }
+                return None;
+            }
+            SaveStatus::Failed(error) => {
+                if crate::dialog::message(hwnd, "ScoreDraw", &error, MB_RETRYCANCEL | MB_ICONWARNING) == IDRETRY
+                    && self.retry_save(hwnd)
+                {
+                    if window { self.close_after_save = Some(target); }
+                    else if let CloseTarget::Tab(at) = target { self.close_document_after_save = Some(at); }
+                }
+                return None;
+            }
+            SaveStatus::Recovered(paths) => {
+                self.show_recovery(hwnd, &paths);
+                return None;
+            }
+            SaveStatus::Idle => {}
+        }
+        let mut files: Vec<ScoreFile> = Vec::new();
+        for (index, tab) in self.workspace.tabs.iter().enumerate() {
+            if matches!(target, CloseTarget::Tab(at) if at != index) { continue; }
+            let mut checked = std::collections::HashSet::new();
+            for entry in &tab.entries {
+                let key = sessions::path_key(entry.path());
+                if !checked.insert(key.clone()) { continue; }
+                let dirty = self.dirty_documents.get(&key);
+                let retained = self.retained_pdfs.get(&key).map(|held| &held.source);
+                let Some(file) = retained.or(dirty) else { continue; };
+                if files.iter().any(|listed| listed.same_revision(file)) { continue; }
+                // A shared draft belongs to the underlying PDF revision, even if a
+                // setlist and a separate tab refer to it through different paths.
+                let still_open = !window && self.workspace.tabs.iter().enumerate()
+                    .any(|(i, other)| i != index && other.entries.iter().any(|e| {
+                        let other_key = sessions::path_key(e.path());
+                        let other_file = self.retained_pdfs.get(&other_key).map(|held| &held.source)
+                            .or_else(|| self.dirty_documents.get(&other_key));
+                        other_file.is_some_and(|other| other.same_revision(file))
+                            || (other_file.is_none() && other_key == key)
+                    }));
+                if !still_open
+                    && (dirty.is_some_and(|d| d.same_revision(file))
+                        || retained.is_some() && self.store.as_ref().is_some_and(|store| has_sidecar(store, file)))
+                {
+                    files.push(file.clone());
+                }
+            }
+        }
+        Some(files)
+    }
+
+    pub(super) fn detached_for_close(&self, target: CloseTarget) -> Vec<Detached> {
+        let mut detached: Vec<Detached> = Vec::new();
+        for (index, tab) in self.workspace.tabs.iter().enumerate() {
+            if matches!(target, CloseTarget::Tab(at) if at != index) { continue; }
+            for entry in &tab.entries {
+                let key = sessions::path_key(entry.path());
+                let retained = self.retained_pdfs.get(&key);
+                let missing = retained.map_or_else(
+                    || std::fs::metadata(entry.path()).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+                    |retained| !retained.matches_path(),
+                );
+                if missing && !detached.iter().any(|d| sessions::path_key(&d.path) == key) {
+                    detached.push(Detached { path: entry.path().to_path_buf(), retained: retained.cloned() });
+                }
+            }
+        }
+        detached
+    }
+
+    pub(super) fn begin_close_batch(&mut self, hwnd: HWND, target: CloseTarget, files: Vec<ScoreFile>,
+            save: bool, copies: Vec<(crate::data::RetainedPdf, PathBuf)>) {
+        let Some(store) = self.store.clone() else { return };
+        let detached: DetachedPaths = self.detached_for_close(target).into_iter().map(|item| {
+            let destination = item.retained.as_ref().and_then(|retained|
+                copies.iter().find(|(held, _)| held.source == retained.source).map(|(_, path)| path.clone()));
+            (item.path, destination)
+        }).collect();
+        let (tx, rx) = mpsc::channel();
+        let window_address = hwnd.0 as isize;
+        if let Err(error) = std::thread::Builder::new().name("close-pdf-drafts".into()).spawn(move || {
+            let mut completed = Vec::new();
+            let mut published = Vec::new();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> std::result::Result<(), String> {
+                if !save {
+                    let mut paths = Vec::new();
+                    for file in &files {
+                        paths.extend(sidecars(&store, file).map_err(|e| e.to_string())?);
+                    }
+                    retire(paths).map_err(|e| e.to_string())?;
+                    completed = files;
+                } else {
+                    let has_copy = |file: &ScoreFile| copies.iter().any(|(held, _)| &held.source == file);
+                    for (retained, destination) in &copies {
+                        let file = &retained.source;
+                        let bookmarks = if store.bookmarks_path(file).is_file() {
+                            Some(crate::data::read_or_default(&store.bookmarks_path(file)).map_err(|e| e.to_string())?)
+                        } else { None };
+                        pdf_edit::save_retained_copy(retained, destination, &store, bookmarks.as_ref())
+                            .map_err(|e| format!("{}: {e}", destination.display()))?;
+
+                    }
+                    for file in files.iter().filter(|file| !has_copy(file)).cloned() {
+                        let changed = commit_close_draft(&store, &file)
+                            .map_err(|e| format!("{}: {e}", file.path.display()))?;
+                        if changed { published.push(file.path.clone()); }
+                        completed.push(file);
+                    }
+                    // Do not discard any recovered source drafts if another save in this batch failed.
+                    let mut paths = Vec::new();
+                    for file in files.iter().filter(|file| has_copy(file)) {
+                        paths.extend(sidecars(&store, file).map_err(|e| e.to_string())?);
+                    }
+                    retire(paths).map_err(|e| e.to_string())?;
+                    completed.extend(files.into_iter().filter(has_copy));
+                }
+                Ok(())
+            })).unwrap_or_else(|_| Err(tr!("Elaborazione del PDF interrotta.", "PDF processing stopped.").into()));
+            if tx.send((completed, published, result.err())).is_ok() { post(HWND(window_address as _), BATCH_DONE); }
+        }) {
+            self.show_error(hwnd, &error.to_string());
+            return;
+        }
+        self.close_batch = Some(Batch { target, detached, result: rx });
+        self.original_export = true;
+        self.notify(hwnd, if save { tr!("Salvataggio dei PDF in corso…", "Saving PDFs…") }
+            else { tr!("Chiusura delle bozze…", "Discarding drafts…") }.into());
+    }
+
+    pub(super) fn finish_close_batch(&mut self, hwnd: HWND) {
+        let Some(batch) = self.close_batch.take() else { return };
+        let (completed, published, error) = batch.result.recv().unwrap_or_else(|_|
+            (Vec::new(), Vec::new(), Some(tr!("Operazione interrotta.", "The operation stopped.").into())));
+        self.original_export = false;
+        let reload = self.scores.iter().any(|score| published.contains(&score.source.path));
+        self.forget_published_pdfs(&published);
+        for file in completed { self.cleared_draft(&file.path); }
+        if let Some(error) = error {
+            if reload {
+                let entries = self.scores.iter().map(|score| score.entry.clone()).collect();
+                self.reload_entries(hwnd, entries, self.selected);
+            }
+            self.show_error(hwnd, &error);
+        } else {
+            match batch.target {
+                CloseTarget::Window | CloseTarget::StoreUpdate => { self.finish_close_with_recovery(hwnd, batch.target, &batch.detached); return; }
+                CloseTarget::Tab(index) => self.close_clean_tab(hwnd, index),
+            }
+        }
+        self.checkpoint_workspace();
+        repaint(hwnd);
+    }
+}
+
+fn commit_close_draft(store: &Store, file: &ScoreFile) -> std::result::Result<bool, String> {
+    let paths = sidecars(store, file).map_err(|e| e.to_string())?;
+    let read_bookmarks = store.bookmarks_path(file).try_exists().map_err(|e| e.to_string())?;
+    let bookmarks = if read_bookmarks {
+        Some(Bookmarks::read(file, store).map_err(|e| e.to_string())?)
+    } else { None };
+    let changed = pdf_edit::save_editable(file, None, store, bookmarks.as_ref(), &HashMap::new())
+        .map_err(|e| e.to_string())?;
+    if !changed { retire(paths).map_err(|e| e.to_string())?; }
+    Ok(changed)
+}
+
+pub(super) fn has_interrupted_drafts(store: &Store, session: &crate::data::ResumeWorkspace) -> bool {
+    !documents(store, &session.tabs).is_empty()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_clean_tab_prompts_and_window_resume_uses_only_valid_paths() {
+        let scratch = crate::data::Scratch::new();
+        let original = scratch.0.join("original.pdf");
+        let replacement_path = scratch.0.join("replacement.pdf");
+        let recovered = scratch.0.join("recovered.pdf");
+        let other = scratch.0.join("other.pdf");
+        fs::write(&original, b"Original").unwrap();
+        fs::write(&other, b"Other").unwrap();
+        let held = crate::data::RetainedPdf::open(&original).unwrap();
+        let first = sessions::document(vec![ScoreEntry::new(original.clone(), Some((2, 4)))], false);
+        let second = sessions::document(vec![ScoreEntry::Whole(other.clone())], false);
+        let mut reader = Reader::default();
+        reader.workspace.tabs = vec![first.clone(), second.clone()];
+        reader.workspace.active = 1;
+        reader.retained_pdfs.insert(sessions::path_key(&original), held);
+        assert!(reader.detached_for_close(CloseTarget::Window).is_empty());
+        fs::rename(&original, &replacement_path).unwrap();
+        fs::write(&original, b"Replacement").unwrap();
+        assert!(reader.detached_for_close(CloseTarget::Tab(1)).is_empty());
+        let lost = reader.detached_for_close(CloseTarget::Tab(0));
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].path, original);
+        assert!(lost[0].retained.is_some());
+        assert_eq!(reader.workspace.tabs.len(), 2);
+
+        let previous = crate::data::ResumeWorkspace {
+            tabs: vec![first, second], active: 1, restore_on_launch: false,
+        };
+        let saved = replace_detached_entries(previous.clone(), &[(original.clone(), Some(recovered.clone()))]).unwrap();
+        assert_eq!((saved.tabs.len(), saved.active), (2, 1));
+        assert_eq!(saved.tabs[0].entries[0], ScoreEntry::new(recovered, Some((2, 4))));
+        let discarded = replace_detached_entries(previous, &[(original, None)]).unwrap();
+        assert_eq!((discarded.tabs.len(), discarded.active), (1, 0));
+        assert_eq!(discarded.tabs[0].entries[0].path(), &other);
+    }
+
+    #[test]
+    fn setlist_close_lists_only_dirty_sources_once_and_keeps_shared_drafts() {
+        let scratch = crate::data::Scratch::new();
+        let a = scratch.0.join("a.pdf");
+        let b = scratch.0.join("b.pdf");
+        let clean = scratch.0.join("clean.pdf");
+        for path in [&a, &b, &clean] { fs::write(path, b"synthetic score").unwrap(); }
+        let (first, _) = ScoreFile::open(&a).unwrap();
+        let (second, _) = ScoreFile::open(&b).unwrap();
+        let mut reader = Reader::default();
+        reader.workspace.tabs = vec![
+            sessions::document([a.clone(), b.clone(), a.clone(), clean]
+                .into_iter().map(ScoreEntry::Whole).collect(), true),
+            sessions::document(vec![ScoreEntry::Whole(b.clone())], false),
+        ];
+        reader.dirty_documents.insert(sessions::path_key(&a), first.clone());
+        reader.dirty_documents.insert(sessions::path_key(&b), second.clone());
+        assert_eq!(reader.close_plan(HWND::default(), CloseTarget::Tab(0)), Some(vec![first.clone()]));
+        assert_eq!(reader.close_plan(HWND::default(), CloseTarget::Window), Some(vec![first, second]));
+    }
+
+    #[test]
+    fn closing_a_pdf_alias_keeps_the_shared_revision_draft() {
+        let scratch = crate::data::Scratch::new();
+        let a = scratch.0.join("original.pdf");
+        let alias = scratch.0.join("second-path.pdf");
+        fs::write(&a, b"synthetic score").unwrap();
+        fs::hard_link(&a, &alias).unwrap();
+        let first = crate::data::RetainedPdf::open(&a).unwrap();
+        let second = crate::data::RetainedPdf::open(&alias).unwrap();
+        assert_ne!(first.source, second.source);
+        assert!(first.source.same_revision(&second.source));
+        let mut reader = Reader::default();
+        reader.workspace.tabs = vec![
+            sessions::document(vec![ScoreEntry::Whole(a.clone())], false),
+            sessions::document(vec![ScoreEntry::Whole(alias.clone())], true),
+        ];
+        for (path, held) in [(&a, &first), (&alias, &second)] {
+            reader.dirty_documents.insert(sessions::path_key(path), held.source.clone());
+            reader.retained_pdfs.insert(sessions::path_key(path), held.clone());
+        }
+        assert_eq!(reader.close_plan(HWND::default(), CloseTarget::Tab(0)), Some(vec![]));
+        assert_eq!(reader.close_plan(HWND::default(), CloseTarget::Tab(1)), Some(vec![]));
+        assert_eq!(reader.close_plan(HWND::default(), CloseTarget::Window), Some(vec![first.source]));
+    }
+
+    #[test]
+    fn same_filename_and_bytes_never_share_an_annotation_draft() {
+        let scratch = crate::data::Scratch::new();
+        let store = Store::at(scratch.0.join("data"));
+        let one = scratch.0.join("one").join("score.pdf");
+        let two = scratch.0.join("two").join("score.pdf");
+        for path in [&one, &two] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"identical source bytes").unwrap();
+        }
+        let (first, _) = ScoreFile::open(&one).unwrap();
+        let (second, _) = ScoreFile::open(&two).unwrap();
+        let first_page = store.page_path(&first, 0);
+        let second_page = store.page_path(&second, 0);
+        fs::create_dir_all(first_page.parent().unwrap()).unwrap();
+        fs::write(&first_page, "[]").unwrap();
+        let saved = crate::data::ResumeWorkspace {
+            tabs: vec![sessions::document(vec![ScoreEntry::Whole(one.clone())], false)],
+            active: 0,
+            restore_on_launch: false,
+        };
+        let merged = sessions::with_opened_pdfs(saved, &[two.clone()]);
+        assert_eq!((merged.tabs.len(), merged.active), (2, 1));
+        assert_ne!(first_page, second_page);
+        assert!(first_page.is_file());
+        assert!(!second_page.exists());
+        let dirty = documents(&store, &merged.tabs);
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty.get(&sessions::path_key(&one)), Some(&first));
+        assert!(!dirty.contains_key(&sessions::path_key(&two)));
+    }
+
+    #[test]
+    fn bookmark_only_drafts_reopen_stay_shared_and_commit_or_discard_without_ink() {
+        use lopdf::{Document, Object, dictionary};
+        let scratch = crate::data::Scratch::new();
+        let store = Store::at(scratch.0.join("data"));
+        let path = scratch.0.join("score.pdf");
+        let mut pdf = Document::with_version("1.5");
+        let pages = pdf.new_object_id();
+        let page = pdf.add_object(dictionary! { "Type" => "Page", "Parent" => Object::Reference(pages) });
+        pdf.set_object(pages, dictionary! {
+            "Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 700.into()],
+        });
+        let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => Object::Reference(pages) });
+        pdf.trailer.set("Root", Object::Reference(catalog));
+        pdf.save(&path).unwrap();
+
+        let original = ScoreFile::open(&path).unwrap().0;
+        let mut bookmark = Bookmarks::default();
+        bookmark.insert(pdf_edit::BookmarkPosition::Last, "Entrance".to_owned(), 1);
+        crate::data::write_json(&store.bookmarks_path(&original), &bookmark).unwrap();
+        assert_eq!(sidecars(&store, &original).unwrap(), [store.bookmarks_path(&original)]);
+        let tab = sessions::document(vec![ScoreEntry::Whole(path.clone())], false);
+        let shared = sessions::document(vec![ScoreEntry::Whole(path.clone())], true);
+        let mut reader = Reader { store: Some(store.clone()), ..Reader::default() };
+        reader.workspace.tabs = vec![tab.clone(), shared];
+        let earlier = crate::data::ResumeWorkspace { tabs: vec![tab.clone()], active: 0, restore_on_launch: false };
+        assert!(has_interrupted_drafts(&store, &earlier));
+        reader.refresh_drafts();
+        assert!(reader.tab_is_dirty(0) && reader.tab_is_dirty(1));
+        assert_eq!(reader.close_plan(HWND::default(), CloseTarget::Tab(0)), Some(Vec::new()));
+        assert_eq!(reader.close_plan(HWND::default(), CloseTarget::Window), Some(vec![original.clone()]));
+        // Cancelling leaves the revision-bound draft unchanged; it also remains readable on return.
+        assert_eq!(Bookmarks::read(&original, &store).unwrap(), bookmark);
+
+        assert!(commit_close_draft(&store, &original).unwrap());
+        assert!(!store.bookmarks_path(&original).exists());
+        let published = ScoreFile::open(&path).unwrap().0;
+        let native = Bookmarks::read(&published, &store).unwrap();
+        assert_eq!(native.entries[0].title, "Entrance");
+
+        let mut deleted = native.clone();
+        deleted.remove(0);
+        assert!(deleted.entries.is_empty());
+        crate::data::write_json(&store.bookmarks_path(&published), &deleted).unwrap();
+        assert!(has_interrupted_drafts(&store, &earlier));
+        assert!(Bookmarks::read(&published, &store).unwrap().entries.is_empty());
+        let before_discard = fs::read(&path).unwrap();
+        retire(sidecars(&store, &published).unwrap()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before_discard);
+        assert_eq!(Bookmarks::read(&published, &store).unwrap(), native);
+        assert!(!has_interrupted_drafts(&store, &earlier));
+
+        crate::data::write_json(&store.bookmarks_path(&published), &deleted).unwrap();
+        assert!(commit_close_draft(&store, &published).unwrap());
+        let without_bookmarks = ScoreFile::open(&path).unwrap().0;
+        assert!(Bookmarks::read(&without_bookmarks, &store).unwrap().entries.is_empty());
+        assert!(!store.bookmarks_path(&published).exists());
+    }
+
+    #[test]
+    fn discarded_drafts_no_longer_trigger_recovery_and_never_change_pdf() {
+        let scratch = crate::data::Scratch::new();
+        let store = Store::at(scratch.0.join("data"));
+        let path = scratch.0.join("score.pdf");
+        fs::write(&path, b"source bytes").unwrap();
+        let (file, _) = ScoreFile::open(&path).unwrap();
+        let page = store.page_path(&file, 0);
+        fs::create_dir_all(page.parent().unwrap()).unwrap();
+        fs::write(&page, b"[]").unwrap();
+        fs::write(store.bookmarks_path(&file), b"[]").unwrap();
+        let session = crate::data::ResumeWorkspace {
+            tabs: vec![sessions::document(vec![ScoreEntry::Whole(path.clone())], false)],
+            active: 0,
+            restore_on_launch: false,
+        };
+        assert!(has_interrupted_drafts(&store, &session));
+        retire(sidecars(&store, &file).unwrap()).unwrap();
+        assert!(!has_interrupted_drafts(&store, &session));
+        assert_eq!(fs::read(path).unwrap(), b"source bytes");
+        assert!(!store.bookmarks_path(&file).is_file());
+    }
+}

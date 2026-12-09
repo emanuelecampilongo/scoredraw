@@ -52,12 +52,16 @@ fn main() {
         }
         return;
     }
-    if let Err(error) = reader::run(
-        arguments
-            .into_iter()
-            .map(std::path::PathBuf::from)
-            .collect(),
-    ) {
+    let files: Vec<_> = arguments.into_iter().map(std::path::PathBuf::from).collect();
+    let _primary = match reader::instance::primary_or_forward(&files) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return,
+        Err(error) => {
+            reader::show_startup_error(&error);
+            return;
+        }
+    };
+    if let Err(error) = reader::run(files) {
         reader::show_startup_error(&error);
     }
 }

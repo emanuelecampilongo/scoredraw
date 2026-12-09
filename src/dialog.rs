@@ -1,5 +1,5 @@
 use crate::reader::{
-    ACCENT, BACKGROUND, MUTED, PANEL, SURFACE, TEXT, fill, inside, point_from_mouse, rounded, text,
+    ACCENT, BACKGROUND, DISABLED_TEXT, PANEL, SURFACE, TEXT, fill, inside, point_from_mouse, rounded, text,
 };
 use std::cell::RefCell;
 use windows::Win32::Foundation::{
@@ -12,7 +12,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETSEL, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON,
+    DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETSEL, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, ODT_BUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HSTRING, Result};
@@ -21,10 +21,15 @@ pub const BUTTON: u16 = 0x0080;
 pub const EDIT: u16 = 0x0081;
 pub const LABEL: u16 = 0x0082;
 pub const LIST: u16 = 0x0083;
+const FEEDBACK_ADDRESS_ID: u16 = 153;
 const FEEDBACK_COPY: u16 = 151;
-const FEEDBACK_STATUS: u16 = 152;
+pub(crate) const ABOUT_APP_SITE: u16 = 221;
+pub(crate) const ABOUT_SOURCE: u16 = 222;
+pub(crate) const ABOUT_AUTHOR_SITE: u16 = 223;
+pub(crate) const ABOUT_VERSION_LABEL: u16 = 224;
+pub(crate) const ABOUT_COPY_VERSION: u16 = 225;
 const FEEDBACK_ADDRESS: EditField = EditField {
-    id: 153,
+    id: FEEDBACK_ADDRESS_ID,
     bounds: [13, 42, 252, 27],
 };
 
@@ -102,7 +107,7 @@ pub fn show(
         .map(|pair| u32::from(pair[0]) | (u32::from(pair.get(1).copied().unwrap_or(0)) << 16))
         .collect();
     let module = unsafe { GetModuleHandleW(None)? };
-    let init = (callback, data);
+    let init = (callback, data, controls);
     let result = unsafe {
         DialogBoxIndirectParamW(
             Some(HINSTANCE(module.0)),
@@ -116,6 +121,62 @@ pub fn show(
         Err(Error::from_thread())
     } else {
         Ok(result)
+    }
+}
+
+const BUTTON_HOVER_SUBCLASS: usize = 0x5344_2211;
+
+pub(crate) fn button_hovered(hwnd: HWND) -> bool {
+    unsafe { !GetPropW(hwnd, windows::core::w!("ScoreDraw.ButtonHover")).0.is_null() }
+}
+
+pub(crate) fn track_button_hover(button: HWND) {
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+    let _ = unsafe { SetWindowSubclass(button, Some(button_hover_proc), BUTTON_HOVER_SUBCLASS, 0) };
+}
+
+unsafe extern "system" fn button_hover_proc(
+    hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM, id: usize, _: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::{IsWindowEnabled, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+        Shell::{DefSubclassProc, RemoveWindowSubclass},
+    };
+    unsafe {
+        let marker = windows::core::w!("ScoreDraw.ButtonHover");
+        let hovered = button_hovered(hwnd);
+        match message {
+            WM_ERASEBKGND => return windows::Win32::Foundation::LRESULT(1),
+            WM_MOUSEMOVE if !hovered && IsWindowEnabled(hwnd).as_bool() => {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd, dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tracking).is_ok() {
+                    let _ = SetPropW(hwnd, marker, Some(HANDLE(1usize as _)));
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            windows::Win32::UI::Controls::WM_MOUSELEAVE if hovered => {
+                let _ = RemovePropW(hwnd, marker);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            WM_ENABLE if wp.0 == 0 && hovered => {
+                let _ = RemovePropW(hwnd, marker);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            WM_NCDESTROY => {
+                let _ = RemovePropW(hwnd, marker);
+                let _ = RemoveWindowSubclass(hwnd, Some(button_hover_proc), id);
+            }
+            _ => {}
+        }
+        // Move/leave only change our hover state. Native handling is still
+        // needed for drag-out while pressed, focus, capture and actual clicks.
+        if message == WM_MOUSEMOVE && wp.0 & 1 == 0 {
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+        DefSubclassProc(hwnd, message, wp, lp)
     }
 }
 
@@ -138,13 +199,22 @@ pub(crate) fn dark_title(hwnd: HWND) {
 unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARAM) -> isize {
     let key = hwnd.0 as isize;
     if msg == WM_INITDIALOG {
-        let (callback, payload) = unsafe { *(lp.0 as *const (DLGPROC, LPARAM)) };
+        let (callback, payload, controls) = unsafe { *(lp.0 as *const (DLGPROC, LPARAM, &[Control<'_>])) };
         DIALOGS.with(|dialogs| {
             dialogs.borrow_mut().insert(key, callback);
         });
         lp = payload;
         dark_title(hwnd);
         unsafe {
+            for control in controls {
+                let kind = control.style & 15;
+                if control.class == BUTTON
+                    && (kind <= BS_DEFPUSHBUTTON as u32 || kind == BS_OWNERDRAW as u32)
+                    && let Ok(button) = GetDlgItem(Some(hwnd), i32::from(control.id))
+                {
+                    track_button_hover(button);
+                }
+            }
             if GetDlgItem(Some(hwnd), 1).is_ok() {
                 SendMessageW(hwnd, DM_SETDEFID, Some(WPARAM(1)), None);
             }
@@ -163,7 +233,7 @@ unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARA
             WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 let dc = HDC(wp.0 as _);
                 let address = msg == WM_CTLCOLORSTATIC
-                    && GetDlgCtrlID(HWND(lp.0 as _)) == i32::from(FEEDBACK_ADDRESS.id);
+                    && matches!(GetDlgCtrlID(HWND(lp.0 as _)) as u16, UNSAVED_PDFS | READING_BODY | FEEDBACK_ADDRESS_ID | ABOUT_VERSION_LABEL);
                 let color = if address || matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
                     PANEL
                 } else {
@@ -176,83 +246,88 @@ unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARA
                 return brush.0 as isize;
             }
             WM_DRAWITEM if (*(lp.0 as *const DRAWITEMSTRUCT)).CtlType == ODT_BUTTON => {
-                if let Some(callback) = callback
-                    && callback(hwnd, msg, wp, lp) != 0
-                {
-                    return 1;
-                }
                 let item = &*(lp.0 as *const DRAWITEMSTRUCT);
-                let mut title = [0; 256];
-                let count = GetWindowTextW(item.hwndItem, &mut title).max(0) as usize;
-                let title = String::from_utf16_lossy(&title[..count]);
-                let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
-                let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
-                let primary = item.CtlID == 1;
-                let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
-                SetDCBrushColor(item.hDC, BACKGROUND);
-                FillRect(item.hDC, &item.rcItem, brush);
-                let surface = if disabled {
-                    PANEL
-                } else if pressed {
-                    COLORREF(0x7b9182)
-                } else if primary {
-                    ACCENT
-                } else {
-                    SURFACE
-                };
-                let radius = ((item.rcItem.bottom - item.rcItem.top) * 3 / 4).max(4);
-                rounded(item.hDC, item.rcItem, surface, radius);
-                let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
-                let color = if disabled {
-                    MUTED
-                } else if primary {
-                    BACKGROUND
-                } else {
-                    TEXT
-                };
-                if item.CtlID == u32::from(FEEDBACK_COPY) {
-                    crate::icons::draw(
-                        item.hDC,
-                        crate::icons::Glyph::Copy,
-                        item.rcItem,
-                        18.0 * dpi as f32 / 96.0,
-                        color,
-                    );
-                } else {
-                    text(item.hDC, item.rcItem, &title, color, (14 * dpi / 96) as i32);
-                }
-                if item.itemState.0 & ODS_FOCUS.0 != 0 {
-                    let mut focus = item.rcItem;
-                    let inset = (3 * dpi / 96) as i32;
-                    let _ = InflateRect(&mut focus, -inset, -inset);
-                    let pen = CreatePen(
-                        PS_SOLID,
-                        (dpi / 96).max(1) as i32,
-                        if primary { BACKGROUND } else { ACCENT },
-                    );
-                    if !pen.is_invalid() {
-                        let prior_pen = SelectObject(item.hDC, pen.into());
-                        let prior_brush = SelectObject(item.hDC, GetStockObject(NULL_BRUSH));
-                        let _ = RoundRect(
-                            item.hDC,
-                            focus.left,
-                            focus.top,
-                            focus.right,
-                            focus.bottom,
-                            radius - inset,
-                            radius - inset,
-                        );
-                        SelectObject(item.hDC, prior_brush);
-                        SelectObject(item.hDC, prior_pen);
-                        let _ = DeleteObject(pen.into());
+                draw_control_frame(item.hDC, item.rcItem, |dc| {
+                    let item = DRAWITEMSTRUCT { hDC: dc, ..*item };
+                    if let Some(callback) = callback
+                        && callback(hwnd, msg, wp, LPARAM((&raw const item) as isize)) != 0
+                    {
+                        return;
                     }
-                }
+                    let mut title = [0; 256];
+                    let count = GetWindowTextW(item.hwndItem, &mut title).max(0) as usize;
+                    let title = String::from_utf16_lossy(&title[..count]);
+                    let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
+                    let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+                    let primary = item.CtlID == 1;
+                    let hovered = button_hovered(item.hwndItem);
+                    let keyboard_focus = item.itemState.0 & ODS_FOCUS.0 != 0
+                        && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0;
+                    let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+                    SetDCBrushColor(item.hDC, BACKGROUND);
+                    FillRect(item.hDC, &item.rcItem, brush);
+                    let surface = if disabled {
+                        PANEL
+                    } else if pressed {
+                        COLORREF(0x7b9182)
+                    } else if hovered && primary {
+                        COLORREF(0x9fdcc7)
+                    } else if primary {
+                        if keyboard_focus {
+                            COLORREF(0x91cfb8)
+                        } else {
+                            ACCENT
+                        }
+                    } else if hovered {
+                        COLORREF(0x485746)
+                    } else if keyboard_focus {
+                        COLORREF(0x3f4c3e)
+                    } else {
+                        SURFACE
+                    };
+                    let radius = ((item.rcItem.bottom - item.rcItem.top) * 3 / 4).max(4);
+                    rounded(item.hDC, item.rcItem, surface, radius);
+                    let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
+                    let color = if disabled {
+                        DISABLED_TEXT
+                    } else if primary {
+                        BACKGROUND
+                    } else {
+                        TEXT
+                    };
+                    use crate::icons::{self, Glyph};
+                    let icon_size = 18.0 * dpi as f32 / 96.0;
+                    match item.CtlID as u16 {
+                        FEEDBACK_COPY | ABOUT_COPY_VERSION => {
+                            icons::draw(item.hDC, Glyph::Copy, item.rcItem, icon_size, color);
+                        }
+                        ABOUT_APP_SITE | ABOUT_AUTHOR_SITE => {
+                            icons::draw(item.hDC, Glyph::Globe, item.rcItem, icon_size, color);
+                        }
+                        ABOUT_SOURCE => icons::draw_github_mark(item.hDC, item.rcItem, icon_size),
+                        _ => text(item.hDC, item.rcItem, &title, color, (14 * dpi / 96) as i32),
+                    }
+                });
                 return 1;
             }
             _ => {}
         }
         callback.map_or(0, |callback| callback(hwnd, msg, wp, lp))
     }
+}
+
+fn draw_control_frame(target: HDC, area: RECT, draw: impl FnOnce(HDC)) {
+    let width = area.right - area.left;
+    let height = area.bottom - area.top;
+    if width <= 0 || height <= 0 { return; }
+    let Some(frame) = crate::reader::Surface::new(target, width, height) else {
+        draw(target);
+        return;
+    };
+    unsafe { let _ = SetViewportOrgEx(frame.dc, -area.left, -area.top, None); }
+    draw(frame.dc);
+    unsafe { let _ = SetViewportOrgEx(frame.dc, 0, 0, None); }
+    frame.copy_to(target, area, 0, 0);
 }
 
 pub fn area(hwnd: HWND, [x, y, width, height]: [i32; 4]) -> RECT {
@@ -540,6 +615,355 @@ unsafe extern "system" fn bookmark_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnsavedAnnotationsChoice {
+    Save,
+    Discard,
+    Remember,
+    Cancel,
+}
+
+const UNSAVED_PDFS: u16 = 103;
+const UNSAVED_SCROLL: u16 = 106;
+const EDIT_SCROLL_SUBCLASS: usize = 0xa59;
+const SCROLL_RAIL_SUBCLASS: usize = 0xa5a;
+
+fn unsaved_pdf_labels(paths: &[std::path::PathBuf]) -> Vec<String> {
+    use std::{collections::{HashMap, HashSet}, path::Path};
+    let mut seen = HashSet::new();
+    let mut records = Vec::new();
+    let mut names = HashMap::new();
+    let mut parents = HashMap::new();
+    for path in paths {
+        if !seen.insert(path.as_path()) {
+            continue;
+        }
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let short_parent = parent.file_name().unwrap_or(parent.as_os_str()).to_string_lossy();
+        let name_key = name.to_lowercase();
+        let short_key = short_parent.to_lowercase();
+        *names.entry(name_key.clone()).or_insert(0usize) += 1;
+        *parents.entry((name_key.clone(), short_key.clone())).or_insert(0usize) += 1;
+        records.push((name, parent, short_parent, (name_key, short_key)));
+    }
+    records.into_iter().map(|(name, parent, short_parent, key)| {
+        if names[&key.0] == 1 {
+            name.into_owned()
+        } else {
+            let folder = if parents[&key] == 1 && !short_parent.is_empty() {
+                short_parent
+            } else if parent.as_os_str().is_empty() {
+                ".".into()
+            } else {
+                parent.to_string_lossy()
+            };
+            format!("{name}  ({folder})")
+        }
+    }).collect()
+}
+
+pub fn unsaved_annotations_choice(
+    owner: HWND,
+    paths: &[std::path::PathBuf],
+    window_close: bool,
+) -> Result<UnsavedAnnotationsChoice> {
+    annotation_close_choice(owner, paths, window_close, false)
+}
+
+pub(crate) fn closing_recovery_choice(
+    owner: HWND,
+    paths: &[std::path::PathBuf],
+    window_close: bool,
+) -> Result<UnsavedAnnotationsChoice> {
+    annotation_close_choice(owner, paths, window_close, true)
+}
+
+fn annotation_close_choice(
+    owner: HWND, paths: &[std::path::PathBuf], window_close: bool, recovery: bool,
+) -> Result<UnsavedAnnotationsChoice> {
+    let labels = unsaved_pdf_labels(paths);
+    let document_count = labels.len();
+    let list_text = labels.join("\r\n");
+    let list_height = (document_count.clamp(2, 8) * 13 + 4) as u16;
+    let button_y = 94 + list_height;
+    let message = if recovery {
+        tr!("Uno o più PDF non sono più disponibili nel percorso originale.",
+            "One or more PDFs are no longer available at their original location.").to_owned()
+    } else if document_count > 1 {
+        trf!(
+            "Ci sono modifiche non salvate in {document_count} PDF.",
+            "There are unsaved changes in {document_count} PDFs."
+        )
+    } else {
+        tr!("Ci sono modifiche non salvate nel PDF.",
+            "This PDF has unsaved changes.").to_owned()
+    };
+    let explanation = if recovery {
+        tr!("Prima di chiudere, puoi scegliere dove salvare una copia dei PDF mancanti.",
+            "Before closing, you can choose where to save a copy of the missing PDFs.")
+    } else if window_close {
+        tr!("Puoi salvarle nei PDF oppure tenerle in ScoreDraw per riprendere la sessione.",
+            "You can save them to the PDFs or keep them in ScoreDraw to resume later.")
+    } else if document_count > 1 {
+        tr!("Salva le modifiche nei PDF prima di chiudere la scheda, oppure scartale.",
+            "Save your edits to the PDFs before closing this tab, or discard them.")
+    } else {
+        tr!("Salva le modifiche nel PDF prima di chiuderlo, oppure scartale.",
+            "Save your edits to the PDF before closing it, or discard them.")
+    };
+    let mut controls = vec![
+        Control::label(101, [14, 14, 340, 16], &message),
+        Control::label(102, [14, 35, 340, 23], explanation),
+        Control::label(105, [14, 59, 340, 12], tr!("PDF interessati", "Affected PDFs")),
+        Control {
+            id: UNSAVED_PDFS,
+            class: EDIT,
+            rect: [14, 73, 329, list_height],
+            title: &list_text,
+            style: WS_TABSTOP.0 | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32,
+        },
+        Control { id: UNSAVED_SCROLL, class: LABEL, rect: [343, 73, 11, list_height], title: "", style: 0x0100 },
+        Control::button(1, [14, button_y, 72, 27], if recovery { tr!("Salva…", "Save…") } else if window_close || document_count > 1 { tr!("Salva tutto", "Save all") } else { tr!("Salva", "Save") }),
+        Control::button(3, [92, button_y, 72, 27], if recovery || window_close { tr!("Non salvare", "Don't save") } else { tr!("Scarta", "Discard") }),
+    ];
+    if window_close && !recovery {
+        controls.push(Control::button(4, [170, button_y, 106, 27], tr!("Memorizza sessione", "Remember session")));
+    }
+    controls.push(Control::button(2, [282, button_y, 72, 27], tr!("Annulla", "Cancel")));
+    Ok(match show(
+        owner, if recovery { tr!("PDF mancanti", "Missing PDFs") } else { tr!("Modifiche non salvate", "Unsaved changes") },
+        [368, button_y + 40], &controls, Some(unsaved_annotations_proc), LPARAM(0),
+    )? {
+        1 => UnsavedAnnotationsChoice::Save,
+        3 => UnsavedAnnotationsChoice::Discard,
+        4 if window_close && !recovery => UnsavedAnnotationsChoice::Remember,
+        _ => UnsavedAnnotationsChoice::Cancel,
+    })
+}
+
+#[cfg(test)]
+mod unsaved_pdf_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use windows::core::w;
+
+    #[test]
+    fn affected_pdf_scrollbar_only_appears_for_overflow_and_scrolls_the_list() {
+        unsafe {
+            let frame = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), w!(""),
+                WS_POPUP, 0, 0, 440, 220, None, None, None, None).unwrap();
+            struct Window(HWND);
+            impl Drop for Window {
+                fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
+            }
+            let _frame = Window(frame);
+            let edit = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("EDIT"), w!("First\r\nSecond"),
+                WS_CHILD | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32),
+                0, 0, 400, 80, Some(frame), None, None, None).unwrap();
+            let rail = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), w!(""),
+                WS_CHILD, 400, 0, 15, 80, Some(frame), None, None, None).unwrap();
+            assert!(edit_scroll_position(edit, rail).is_none());
+            let items = (0..20).map(|i| format!("Score {i:02}.pdf")).collect::<Vec<_>>().join("\r\n");
+            let _ = SetWindowTextW(edit, &HSTRING::from(items));
+            let (bar, first, max) = edit_scroll_position(edit, rail).unwrap();
+            assert_eq!(first, 0);
+            assert!(max >= 10);
+            assert!(bar.thumb.bottom < bar.track.bottom);
+            scroll_edit_lines(edit, rail, 3);
+            assert_eq!(edit_scroll_position(edit, rail).unwrap().1, 3);
+        }
+    }
+
+    #[test]
+    fn keeps_list_order_deduplicates_and_disambiguates_only_when_needed() {
+        let paths = [
+            "tour.pdf",
+            "spring/Act I/score.pdf",
+            "autumn/Act II/score.pdf",
+            "autumn/Act I/score.pdf",
+            "spring/Act I/score.pdf",
+        ].map(PathBuf::from);
+        assert_eq!(
+            unsaved_pdf_labels(&paths),
+            [
+                "tour.pdf",
+                "score.pdf  (spring/Act I)",
+                "score.pdf  (Act II)",
+                "score.pdf  (autumn/Act I)",
+            ]
+        );
+    }
+}
+
+const RECOVERY_ALERT: u16 = 104;
+
+pub fn recover_annotations_choice(owner: HWND) -> Result<bool> {
+    let controls = [
+        Control { id: RECOVERY_ALERT, class: LABEL, rect: [14, 12, 31, 32], title: "", style: 0x0d },
+        Control::label(101, [52, 14, 274, 24],
+            tr!("Sono state trovate annotazioni non salvate dopo un’interruzione.",
+                "Unsaved annotations were found after an interruption.")),
+        Control::label(102, [52, 41, 274, 22],
+            tr!("Puoi riprendere la sessione ora o dalla Home più tardi.",
+                "You can resume the session now or later from Home.")),
+        Control::button(1, [14, 72, 148, 27], tr!("Riprendi sessione", "Resume session")),
+        Control::button(2, [177, 72, 149, 27], tr!("Non ora", "Not now")),
+    ];
+    show(owner, tr!("Recupero annotazioni", "Recover annotations"),
+        [340, 112], &controls, Some(recover_annotations_proc), LPARAM(0)).map(|choice| choice == 1)
+}
+
+unsafe extern "system" fn recover_annotations_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if msg == WM_DRAWITEM && wp.0 == usize::from(RECOVERY_ALERT) {
+        let item = unsafe { &*(lp.0 as *const DRAWITEMSTRUCT) };
+        let bounds = item.rcItem;
+        fill(item.hDC, bounds, BACKGROUND);
+        let size = (bounds.right - bounds.left).min(bounds.bottom - bounds.top);
+        let badge = RECT { right: bounds.left + size, bottom: bounds.top + size, ..bounds };
+        rounded(item.hDC, badge, COLORREF(0x29383f), (size / 3).max(4));
+        crate::icons::draw(item.hDC, crate::icons::Glyph::AlertTriangle, badge, size as f32 * 0.63, crate::reader::ALERT);
+        return 1;
+    }
+    unsafe { choice_proc(hwnd, msg, wp, lp) }
+}
+
+unsafe extern "system" fn unsaved_annotations_proc(
+    hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM,
+) -> isize {
+    if msg == WM_INITDIALOG {
+        unsafe {
+            install_edit_scrollbar(hwnd, UNSAVED_PDFS, UNSAVED_SCROLL);
+        }
+    }
+    if msg == WM_COMMAND && wp.0 as u16 == 4 {
+        let _ = unsafe { EndDialog(hwnd, 4) };
+        return 1;
+    }
+    unsafe { choice_proc(hwnd, msg, wp, lp) }
+}
+
+unsafe fn install_edit_scrollbar(hwnd: HWND, edit_id: u16, rail_id: u16) {
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+    unsafe {
+        if let (Ok(edit), Ok(rail)) = (GetDlgItem(Some(hwnd), i32::from(edit_id)),
+            GetDlgItem(Some(hwnd), i32::from(rail_id)))
+        {
+            let _ = SetWindowSubclass(edit, Some(edit_scroll_proc), EDIT_SCROLL_SUBCLASS, rail.0 as usize);
+            let _ = SetWindowSubclass(rail, Some(scroll_rail_proc), SCROLL_RAIL_SUBCLASS, edit.0 as usize);
+        }
+    }
+}
+
+fn edit_scroll_position(edit: HWND, rail: HWND) -> Option<(crate::overlay::Scrollbar, i32, i32)> {
+    use windows::Win32::UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_GETRECT};
+    let (mut text, mut rail_bounds) = (RECT::default(), RECT::default());
+    unsafe {
+        let _ = GetClientRect(rail, &mut rail_bounds);
+        SendMessageW(edit, EM_GETRECT, None, Some(LPARAM((&raw mut text) as isize)));
+        let dc = GetDC(Some(edit));
+        let height = if dc.is_invalid() { 1 } else {
+            let font = HFONT(SendMessageW(edit, WM_GETFONT, None, None).0 as _);
+            let old = if font.is_invalid() { HGDIOBJ::default() } else { SelectObject(dc, font.into()) };
+            let mut metric = TEXTMETRICW::default();
+            let found = GetTextMetricsW(dc, &mut metric).as_bool();
+            if !old.is_invalid() { let _ = SelectObject(dc, old); }
+            ReleaseDC(Some(edit), dc);
+            if found { metric.tmHeight.max(1) } else { 1 }
+        };
+        let visible = ((text.bottom - text.top) / height).max(1);
+        let lines = SendMessageW(edit, EM_GETLINECOUNT, None, None).0 as i32;
+        let first = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, None, None).0 as i32;
+        let max = (lines - visible).max(0);
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(rail).max(96) as i32;
+        let padding = (4 * dpi / 96).max(1);
+        let width = (5 * dpi / 96).max(2);
+        let right = rail_bounds.right - padding;
+        let track = RECT { left: right - width, right, top: padding, bottom: rail_bounds.bottom - padding };
+        crate::overlay::Scrollbar::new(track, max as f32, first as f32, (16 * dpi / 96).max(8), height as f32)
+            .map(|bar| (bar, first, max))
+    }
+}
+
+fn scroll_edit_lines(edit: HWND, rail: HWND, delta: i32) {
+    use windows::Win32::UI::Controls::EM_LINESCROLL;
+    unsafe {
+        let _ = SendMessageW(edit, EM_LINESCROLL, Some(WPARAM(0)), Some(LPARAM(delta as isize)));
+        let _ = InvalidateRect(Some(rail), None, false);
+    }
+}
+
+unsafe extern "system" fn edit_scroll_proc(
+    edit: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    let rail = HWND(data as _);
+    unsafe {
+        if msg == WM_MOUSEWHEEL {
+            let detents = (wp.0 >> 16) as i16 as i32;
+            if detents != 0 { scroll_edit_lines(edit, rail, -detents.signum() * (detents.abs() / 120).max(1) * 3); }
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+        if msg == WM_NCDESTROY { let _ = RemoveWindowSubclass(edit, Some(edit_scroll_proc), id); }
+        let result = DefSubclassProc(edit, msg, wp, lp);
+        if matches!(msg, WM_KEYDOWN | WM_CHAR | WM_LBUTTONUP | WM_VSCROLL | WM_SIZE)
+            || msg == WM_MOUSEMOVE && wp.0 & 1 != 0
+        { let _ = InvalidateRect(Some(rail), None, false); }
+        result
+    }
+}
+
+unsafe extern "system" fn scroll_rail_proc(
+    rail: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::{Foundation::LRESULT, UI::{
+        Input::KeyboardAndMouse::{ReleaseCapture, SetCapture}, Shell::{DefSubclassProc, RemoveWindowSubclass},
+    }};
+    let edit = HWND(data as _);
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(rail, &mut paint);
+                if !dc.is_invalid() {
+                    fill(dc, paint.rcPaint, PANEL);
+                    if let Some((bar, _, _)) = edit_scroll_position(edit, rail) {
+                        rounded(dc, bar.track, BACKGROUND, 4);
+                        rounded(dc, bar.thumb, COLORREF(0x697f68), 4);
+                    }
+                }
+                let _ = EndPaint(rail, &paint);
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_LBUTTONDOWN | WM_MOUSEMOVE => {
+                let grab = GetWindowLongPtrW(rail, GWLP_USERDATA);
+                if (msg == WM_LBUTTONDOWN || grab > 0) && let Some((bar, first, max)) = edit_scroll_position(edit, rail) {
+                    let y = point_from_mouse(lp).y;
+                    let offset = if msg == WM_LBUTTONDOWN {
+                        let offset = bar.grab(y);
+                        SetWindowLongPtrW(rail, GWLP_USERDATA, offset as isize + 1);
+                        SetCapture(rail);
+                        offset
+                    } else { grab as i32 - 1 };
+                    let desired = (bar.scroll(y, offset).round() as i32).clamp(0, max);
+                    scroll_edit_lines(edit, rail, desired - first);
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                if SetWindowLongPtrW(rail, GWLP_USERDATA, 0) > 0 { let _ = ReleaseCapture(); }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => { SetWindowLongPtrW(rail, GWLP_USERDATA, 0); }
+            WM_MOUSEWHEEL => return SendMessageW(edit, msg, Some(wp), Some(lp)),
+            WM_NCDESTROY => { let _ = RemoveWindowSubclass(rail, Some(scroll_rail_proc), id); }
+            _ => {}
+        }
+        DefSubclassProc(rail, msg, wp, lp)
+    }
+}
+
 pub fn permanent_scope(owner: HWND, count: usize) -> Result<Option<bool>> {
     choose(
         owner,
@@ -626,7 +1050,6 @@ pub fn feedback(owner: HWND, address: &str) -> Result<()> {
             [271, 42, 32, 27],
             tr!("Copia indirizzo email", "Copy email address"),
         ),
-        Control::label(FEEDBACK_STATUS, [13, 84, 209, 16], ""),
         Control::button(2, [228, 77, 75, 25], tr!("Chiudi", "Close")),
     ];
     show(
@@ -650,22 +1073,14 @@ unsafe extern "system" fn feedback_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_COMMAND if wp.0 as u16 == FEEDBACK_COPY => {
             let address = value(hwnd, FEEDBACK_ADDRESS.id);
             let copied = copy_text(hwnd, &address).is_ok();
-            set_value(
-                hwnd,
-                FEEDBACK_STATUS,
-                if copied {
-                    tr!("Indirizzo copiato", "Address copied")
-                } else {
-                    tr!("Copia non riuscita. Riprova.", "Couldn’t copy. Try again.")
-                },
-            );
+            crate::reader::notify_copy(hwnd, crate::reader::CopyNotice::Address, copied);
             1
         }
         _ => unsafe { choice_proc(hwnd, msg, wp, lp) },
     }
 }
 
-fn copy_text(owner: HWND, value: &str) -> Result<()> {
+pub(crate) fn copy_text(owner: HWND, value: &str) -> Result<()> {
     const CF_UNICODETEXT: u32 = 13;
     let utf16: Vec<_> = value.encode_utf16().chain([0]).collect();
     unsafe {
@@ -746,16 +1161,19 @@ fn choose(
     }
 }
 
+const READING_BODY: u16 = 108;
+const READING_SCROLL: u16 = 109;
+
 pub fn reading(owner: HWND, title: &str, content: &str) -> Result<()> {
     let controls = [
         Control {
-            id: 101,
+            id: READING_BODY,
             class: EDIT,
-            rect: [13, 13, 315, 200],
+            rect: [13, 13, 304, 200],
             title: content,
-            style: (WS_TABSTOP | WS_VSCROLL).0
-                | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32,
+            style: WS_TABSTOP.0 | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32,
         },
+        Control { id: READING_SCROLL, class: LABEL, rect: [317, 13, 11, 200], title: "", style: 0x0100 },
         Control {
             id: 2,
             class: BUTTON,
@@ -769,10 +1187,30 @@ pub fn reading(owner: HWND, title: &str, content: &str) -> Result<()> {
         title,
         [341, 261],
         &controls,
-        Some(choice_proc),
+        Some(reading_proc),
         LPARAM(0),
     )
     .map(|_| ())
+}
+
+unsafe extern "system" fn reading_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    use windows::Win32::UI::Controls::EM_SCROLLCARET;
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    unsafe {
+        if msg == WM_INITDIALOG {
+            if let Ok(close) = GetDlgItem(Some(hwnd), 2) {
+                let _ = SetFocus(Some(close));
+            }
+            install_edit_scrollbar(hwnd, READING_BODY, READING_SCROLL);
+            if let Ok(body) = GetDlgItem(Some(hwnd), i32::from(READING_BODY)) {
+                SendMessageW(body, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(0)));
+                SendMessageW(body, EM_SCROLLCARET, None, None);
+            }
+            // Focus was set explicitly; don't give it back to the edit control.
+            return 0;
+        }
+        choice_proc(hwnd, msg, wp, lp)
+    }
 }
 
 unsafe extern "system" fn choice_proc(hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) -> isize {
@@ -862,5 +1300,334 @@ pub fn message(hwnd: HWND, title: &str, text: &str, kind: MESSAGEBOX_STYLE) -> M
             &HSTRING::from(title),
             kind,
         )
+    }
+}
+
+const SETTINGS_REFRESH_COMBOS: u32 = WM_APP + 0x103;
+const SETTINGS_LANG: u16 = 311;
+const SETTINGS_STARTUP: u16 = 313;
+const SETTINGS_TAP: u16 = 315;
+const SETTINGS_RECENT: u16 = 319;
+const SETTINGS_DEFAULT_PDF: u16 = 316;
+const SETTINGS_SHORTCUT: u16 = 317;
+const COMBOBOX: u16 = 0x0085;
+const SETTINGS_COMBOS: [u16; 4] = [SETTINGS_LANG, SETTINGS_STARTUP, SETTINGS_TAP, SETTINGS_RECENT];
+
+fn refresh_settings_combos_later(dialog: HWND) {
+    // When focus or capture moves from one popup to another, notifications
+    // are sent before the native control finishes updating its dropped state.
+    let _ = unsafe { PostMessageW(Some(dialog), SETTINGS_REFRESH_COMBOS, WPARAM(0), LPARAM(0)) };
+}
+
+pub enum SettingsAction {
+    None,
+    DefaultPdf,
+    DesktopShortcut,
+}
+
+pub struct SettingsOptions {
+    pub language: crate::language::LanguagePreference,
+    pub startup_behavior: crate::data::StartupBehavior,
+    pub tap_turn: bool,
+    pub recent_open_last_page: bool,
+}
+
+const LANGUAGE_VALUES: [crate::language::LanguagePreference; 3] = [
+    crate::language::LanguagePreference::System,
+    crate::language::LanguagePreference::Italian,
+    crate::language::LanguagePreference::English,
+];
+
+const STARTUP_VALUES: [crate::data::StartupBehavior; 2] = [
+    crate::data::StartupBehavior::Home,
+    crate::data::StartupBehavior::Restore,
+];
+
+fn settings_combo(id: u16, y: u16) -> Control<'static> {
+    Control {
+        id,
+        class: COMBOBOX,
+        // A drop-down list uses the template height for its open list.
+        rect: [14, y, 254, 94],
+        title: "",
+        style: (WS_TABSTOP | WS_CLIPSIBLINGS).0 | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
+    }
+}
+
+pub fn settings(
+    owner: HWND,
+    initial: SettingsOptions,
+) -> Result<Option<(SettingsOptions, SettingsAction)>> {
+    let controls = [
+        Control::label(310, [14, 12, 254, 12], tr!("Lingua", "Language")),
+        settings_combo(SETTINGS_LANG, 25),
+        Control::label(312, [14, 49, 254, 12],
+            tr!("Avvio del programma", "On startup")),
+        settings_combo(SETTINGS_STARTUP, 62),
+        Control::label(314, [14, 86, 254, 12], tr!("Tocco ai bordi", "Edge tap")),
+        settings_combo(SETTINGS_TAP, 99),
+        Control::label(318, [14, 123, 254, 12], tr!("Apertura dai PDF recenti", "Open from Recent PDFs")),
+        settings_combo(SETTINGS_RECENT, 136),
+        Control::button(SETTINGS_DEFAULT_PDF, [14, 164, 254, 23],
+            tr!("Imposta come app predefinita per i PDF…", "Set as default PDF app…")),
+        Control::button(SETTINGS_SHORTCUT, [14, 190, 254, 23],
+            tr!("Crea collegamento sul desktop", "Create desktop shortcut")),
+        Control::button(1, [116, 224, 74, 25], tr!("Salva", "Save")),
+        Control::button(2, [194, 224, 74, 25], tr!("Annulla", "Cancel")),
+    ];
+    let mut options = initial;
+    let result = show(owner, tr!("Preferenze", "Settings"), [282, 260], &controls,
+        Some(settings_proc), LPARAM((&raw mut options) as isize))?;
+    let action = match result as u16 {
+        1 => SettingsAction::None,
+        SETTINGS_DEFAULT_PDF => SettingsAction::DefaultPdf,
+        SETTINGS_SHORTCUT => SettingsAction::DesktopShortcut,
+        _ => return Ok(None),
+    };
+    Ok(Some((options, action)))
+}
+
+fn settings_labels(id: u16) -> [&'static str; 3] {
+    if id == SETTINGS_TAP {
+        [
+            tr!("Disattivato", "Off"),
+            tr!("Attivato", "On"),
+            "",
+        ]
+    } else if id == SETTINGS_RECENT {
+        [
+            tr!("Prima pagina", "First page"),
+            tr!("Ultima pagina letta", "Last page read"),
+            "",
+        ]
+    } else if id == SETTINGS_LANG {
+        [tr!("Automatica", "Automatic"), "Italiano", "English"]
+    } else {
+        [
+            tr!("Mostra la schermata iniziale", "Show the Home screen"),
+            tr!("Riprendi la sessione precedente", "Resume the previous session"),
+            "",
+        ]
+    }
+}
+
+fn fill_settings_combo(hwnd: HWND, id: u16, selection: usize) {
+    if let Ok(combo) = unsafe { GetDlgItem(Some(hwnd), i32::from(id)) } {
+        unsafe {
+            let item = area(hwnd, [0, 0, 0, 15]).bottom.max(1) as isize;
+            let _ = SendMessageW(combo, CB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(item)));
+            let _ = SendMessageW(combo, CB_SETITEMHEIGHT, Some(WPARAM(usize::MAX)), Some(LPARAM(item)));
+            for label in settings_labels(id).into_iter().filter(|label| !label.is_empty()) {
+                let value = HSTRING::from(label);
+                let _ = SendMessageW(combo, CB_ADDSTRING, None, Some(LPARAM(value.as_ptr() as isize)));
+            }
+            let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selection)), None);
+            // Keep the native control, menu, all input messages and UI Automation.
+            // Replace only the drawing of the collapsed field with the ScoreDraw skin.
+            use windows::Win32::UI::Shell::SetWindowSubclass;
+            if SetWindowSubclass(combo, Some(settings_combo_proc), SETTINGS_COMBO_SUBCLASS, 0).as_bool() {
+                let _ = SetWindowLongPtrW(combo, GWLP_USERDATA, 1);
+                let style = GetWindowLongPtrW(combo, GWL_STYLE) & !(WS_BORDER.0 as isize);
+                let ex_style = GetWindowLongPtrW(combo, GWL_EXSTYLE) & !(WS_EX_CLIENTEDGE.0 as isize);
+                let _ = SetWindowLongPtrW(combo, GWL_STYLE, style);
+                let _ = SetWindowLongPtrW(combo, GWL_EXSTYLE, ex_style);
+                let _ = SetWindowPos(combo, None, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+        }
+    }
+}
+
+
+const SETTINGS_COMBO_SUBCLASS: usize = 1;
+
+fn paint_settings_combo(combo: HWND, dc: HDC) {
+    use crate::icons::Glyph;
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    let mut bounds = RECT::default();
+    if unsafe { GetClientRect(combo, &mut bounds) }.is_err() {
+        return;
+    }
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(combo) }.max(96);
+    let px = |n: u32| (n * dpi / 96).max(1) as i32;
+    let opened = unsafe { SendMessageW(combo, CB_GETDROPPEDSTATE, None, None).0 != 0 };
+    let focused = unsafe { GetFocus() == combo };
+    let selected = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 };
+    let id = unsafe { GetDlgCtrlID(combo) } as u16;
+    fill(dc, bounds, BACKGROUND);
+    let surface = if opened || focused {
+        rounded(dc, bounds, ACCENT, px(16));
+        RECT { left: bounds.left + px(1), top: bounds.top + px(1),
+            right: bounds.right - px(1), bottom: bounds.bottom - px(1) }
+    } else {
+        bounds
+    };
+    rounded(dc, surface, SURFACE, px(16));
+    let arrow = RECT { left: bounds.right - px(36), right: bounds.right - px(4), ..bounds };
+    crate::icons::draw(dc, Glyph::ChevronDown, arrow, px(17) as f32, ACCENT);
+    if let Some(label) = (selected >= 0).then(|| settings_labels(id).get(selected as usize).copied()).flatten() {
+        let text_bounds = RECT { left: bounds.left + px(13), right: arrow.left, ..bounds };
+        crate::reader::text_left(dc, text_bounds, label, TEXT, px(14));
+    }
+}
+
+unsafe extern "system" fn settings_combo_proc(
+    combo: HWND, message: u32, wp: WPARAM, lp: LPARAM, id: usize, _: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    unsafe {
+        match message {
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(combo, &mut paint);
+                paint_settings_combo(combo, dc);
+                let _ = EndPaint(combo, &paint);
+                return LRESULT(0);
+            }
+            WM_PRINTCLIENT => {
+                paint_settings_combo(combo, HDC(wp.0 as _));
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND | WM_NCPAINT => return LRESULT(1),
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(combo, Some(settings_combo_proc), id);
+            }
+            _ => {}
+        }
+        let result = DefSubclassProc(combo, message, wp, lp);
+        if matches!(message,
+            WM_SETFOCUS | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_CANCELMODE
+                | CB_SETCURSEL | CB_SHOWDROPDOWN)
+            && let Ok(dialog) = GetParent(combo)
+        {
+            refresh_settings_combos_later(dialog);
+        }
+        result
+    }
+}
+
+fn settings_selection(hwnd: HWND, id: u16) -> Option<usize> {
+    let combo = unsafe { GetDlgItem(Some(hwnd), i32::from(id)).ok()? };
+    let value = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 };
+    usize::try_from(value).ok()
+}
+
+unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    unsafe {
+        match msg {
+            WM_INITDIALOG => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp.0);
+                if let Some(options) = (lp.0 as *const SettingsOptions).as_ref() {
+                    let language = LANGUAGE_VALUES.iter().position(|v| *v == options.language).unwrap_or(0);
+                    let startup = STARTUP_VALUES.iter().position(|v| *v == options.startup_behavior).unwrap_or(0);
+                    fill_settings_combo(hwnd, SETTINGS_LANG, language);
+                    fill_settings_combo(hwnd, SETTINGS_STARTUP, startup);
+                    fill_settings_combo(hwnd, SETTINGS_TAP, usize::from(options.tap_turn));
+                    fill_settings_combo(hwnd, SETTINGS_RECENT, usize::from(options.recent_open_last_page));
+                }
+                return 1;
+            }
+            SETTINGS_REFRESH_COMBOS => {
+                for id in SETTINGS_COMBOS {
+                    if let Ok(combo) = GetDlgItem(Some(hwnd), i32::from(id)) {
+                        let _ = InvalidateRect(Some(combo), None, false);
+                    }
+                }
+                return 1;
+            }
+            WM_DRAWITEM => {
+                let item = &*(lp.0 as *const DRAWITEMSTRUCT);
+                let id = item.CtlID as u16;
+                if !SETTINGS_COMBOS.contains(&id) {
+                    return 0;
+                }
+                // The native list has its own owner-drawn rows; never draw its
+                // collapsed selection over our skin as selection/focus changes.
+                use windows::Win32::UI::Controls::ODS_COMBOBOXEDIT;
+                if item.itemState.0 & ODS_COMBOBOXEDIT.0 != 0
+                    && GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) == 1
+                {
+                    refresh_settings_combos_later(hwnd);
+                    return 1;
+                }
+                let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
+                let focus = item.itemState.0 & ODS_FOCUS.0 != 0;
+                fill(item.hDC, item.rcItem, PANEL);
+                if selected || focus {
+                    let highlight = RECT { left: item.rcItem.left + 2, right: item.rcItem.right - 2,
+                        top: item.rcItem.top + 1, bottom: item.rcItem.bottom - 1 };
+                    rounded(item.hDC, highlight, if selected { ACCENT } else { SURFACE }, 11);
+                }
+                let label = settings_labels(id).get(item.itemID as usize).copied();
+                if let Some(label) = label {
+                    let mut bounds = item.rcItem;
+                    let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
+                    bounds.left += (13 * dpi / 96) as i32;
+                    crate::reader::text_left(item.hDC, bounds, label,
+                        if selected { BACKGROUND } else { TEXT }, (14 * dpi / 96) as i32);
+                }
+
+                return 1;
+            }
+            WM_COMMAND => {
+                let id = wp.0 as u16;
+                if SETTINGS_COMBOS.contains(&id) && lp.0 != 0 {
+                    refresh_settings_combos_later(hwnd);
+                    return 1;
+                }
+                if matches!(id, 1 | SETTINGS_DEFAULT_PDF | SETTINGS_SHORTCUT) {
+                    if let Some(options) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+                        as *mut SettingsOptions).as_mut()
+                    {
+                        if let Some(language) = settings_selection(hwnd, SETTINGS_LANG)
+                            .and_then(|i| LANGUAGE_VALUES.get(i).copied())
+                        {
+                            options.language = language;
+                        }
+                        if let Some(startup_behavior) = settings_selection(hwnd, SETTINGS_STARTUP)
+                            .and_then(|i| STARTUP_VALUES.get(i).copied())
+                        {
+                            options.startup_behavior = startup_behavior;
+                        }
+                        if let Some(tap) = settings_selection(hwnd, SETTINGS_TAP) {
+                            options.tap_turn = tap != 0;
+                        }
+                        if let Some(recent) = settings_selection(hwnd, SETTINGS_RECENT) {
+                            options.recent_open_last_page = recent != 0;
+                        }
+                    }
+                    let _ = EndDialog(hwnd, id as isize);
+                    return 1;
+                }
+            }
+            _ => {}
+        }
+        choice_proc(hwnd, msg, wp, lp)
+    }
+}
+
+#[cfg(test)]
+mod button_frame_tests {
+    use super::*;
+
+    #[test]
+    fn button_preserves_previous_frame_until_background_and_content_are_ready() {
+        let desktop = unsafe { GetDC(None) };
+        let target = crate::reader::Surface::new(desktop, 80, 60).unwrap();
+        let bounds = RECT { left: 10, top: 8, right: 70, bottom: 52 };
+        let old = COLORREF(0x0000ffff);
+        let final_color = COLORREF(0x00ff8030);
+        fill(target.dc, bounds, old);
+        draw_control_frame(target.dc, bounds, |dc| {
+            fill(dc, bounds, BACKGROUND);
+            assert_eq!(unsafe { GetPixel(target.dc, 13, 12) }, old);
+            fill(dc, bounds, final_color);
+            assert_eq!(unsafe { GetPixel(target.dc, 13, 12) }, old);
+        });
+        assert_eq!(unsafe { GetPixel(target.dc, 13, 12) }, final_color);
+        assert_eq!(unsafe { GetPixel(target.dc, 68, 50) }, final_color);
+        drop(target);
+        unsafe { ReleaseDC(None, desktop); }
     }
 }

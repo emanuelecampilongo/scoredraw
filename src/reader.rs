@@ -1,7 +1,7 @@
 use crate::audio::Sound;
-use crate::data::{ReadingPosition, ScoreEntry};
+use crate::data::{self, ReadingPosition, ScoreEntry};
 use crate::canvas::{self, Canvas};
-use crate::data::{Favorites, ScoreFile, Settings, Store};
+use crate::data::{StartupBehavior, Favorites, ResumeSession, ScoreFile, Settings, Store};
 use crate::icons::{self, Glyph};
 use crate::ink::{Ink, InkArea, LayerVersion, MOUSE, SAVE_RESULT, SaveStatus, Saver, Tool};
 use crate::overlay::{self, Event, Overlay, Sheet};
@@ -49,6 +49,7 @@ use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 pub(crate) const BACKGROUND: COLORREF = COLORREF(0x181e1b);
 pub(crate) const PANEL: COLORREF = COLORREF(0x232c27);
 pub(crate) const TEXT: COLORREF = COLORREF(0xeaf4f2);
+pub(crate) const DISABLED_TEXT: COLORREF = COLORREF(0x5a685b); // #5B685A
 pub(crate) const MUTED: COLORREF = COLORREF(0xb5c5be);
 pub(crate) const ACCENT: COLORREF = COLORREF(0x90cdba);
 pub(crate) const SURFACE: COLORREF = COLORREF(0x333e36);
@@ -73,6 +74,25 @@ const DEFAULT_PDF: u32 = WM_APP + 14;
 const SHOW_FEEDBACK: u32 = WM_APP + 15;
 const CHECK_STORE_UPDATE: u32 = WM_APP + 16;
 const STORE_UPDATE_AVAILABLE: u32 = WM_APP + 17;
+const OPEN_SETTINGS: u32 = WM_APP + 34;
+const COPY_NOTICE: u32 = WM_APP + 0x104;
+
+#[repr(usize)]
+pub(crate) enum CopyNotice {
+    Version = 1,
+    Address = 2,
+}
+
+pub(crate) fn notify_copy(dialog: HWND, notice: CopyNotice, copied: bool) {
+    // Keep focus in the modal and render the confirmation on its owner.
+    unsafe {
+        if let Ok(owner) = GetWindow(dialog, GW_OWNER) {
+            SendMessageW(owner, COPY_NOTICE, Some(WPARAM(notice as usize)),
+                Some(LPARAM(isize::from(copied))));
+        }
+    }
+}
+
 const INK_SAVE_TIMER: usize = 9;
 const READING_SAVE_TIMER: usize = 10;
 const THUMBNAIL_WARMUP_TIMER: usize = 11;
@@ -81,9 +101,16 @@ const PAGE_PREPARE_TIMER: usize = 13;
 const VIEW_SETTLE_MS: u32 = 130;
 const INK_SAVE_MS: u32 = 180;
 const ZOOM_TIME: Duration = Duration::from_millis(170);
+const SCENE_TRANSITION_TIME: Duration = Duration::from_millis(240);
 const WELCOME_LOGO: &[u8] = include_bytes!("../assets/scoredraw.png");
+const SPLASH_ART: &[u8] = include_bytes!("../assets/splash.png");
 
 mod animation;
+mod sessions;
+mod drafts;
+pub(crate) mod instance;
+mod startup;
+mod annotations;
 mod direct2d;
 mod shortcut;
 mod turn_probe;
@@ -117,10 +144,9 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
     let settings = store.settings().unwrap_or_default();
     crate::language::apply(settings.language);
     let state = RefCell::new(Reader {
-        welcome_logo: canvas::Bitmap::from_png(WELCOME_LOGO),
+        startup_pending: true,
         store: Some(store.clone()),
-        recent: store.recent().unwrap_or_default(),
-        favorites: store.favorites().unwrap_or_default(),
+
         tool: Tool::Pen,
         settings,
         frame_timing: std::env::var_os("SCOREDRAW_RENDER_TRACE").map(|_| animation::FrameTiming::default()),
@@ -139,7 +165,8 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
             LR_SHARED,
         )
         .map_or(HICON::default(), |handle| HICON(handle.0));
-        let class_name = w!("ScoreDraw.Reader");
+        let instance_class = instance::class_name();
+        let class_name = PCWSTR(instance_class.as_ptr());
         let class = WNDCLASSW {
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hIcon: icon,
@@ -166,7 +193,13 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
             Some((&raw const state).cast::<c_void>()),
         )?;
         crate::dialog::dark_title(hwnd);
+        let launched_with_pdf = !files.is_empty();
+        let mut splash = Some(startup::Splash::show(instance, hwnd)?);
         if let Ok(mut app) = state.try_borrow_mut() {
+            app.welcome_logo = canvas::Bitmap::from_png(WELCOME_LOGO);
+            app.recent = store.recent().unwrap_or_default();
+            app.workspace.previous = store.resume_workspace().unwrap_or_default();
+            app.favorites = store.favorites().unwrap_or_default();
             app.animation = Animation::new(hwnd).ok();
             app.trackpad = trackpad::Trackpad::register(hwnd);
             let (requests, responses) = match render_queue::spawn(hwnd, store.thumbnail_cache()) {
@@ -186,26 +219,119 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
                 }
             }
         }
-        let launched_with_pdf = !files.is_empty();
-        state.borrow_mut().open(hwnd, files, false);
-        let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-        // The launching shell can override the first ShowWindow call.
-        if !IsZoomed(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        let interrupted = store.recovery_workspace().unwrap_or_default()
+            .filter(|session| drafts::has_interrupted_drafts(&store, session));
+        if let Some(session) = &interrupted {
+            let _ = store.save_workspace(Some(session));
+            state.borrow_mut().workspace.previous = Some(session.clone());
         }
-        post(hwnd, CHECK_STORE_UPDATE);
-        if !launched_with_pdf {
-            post(hwnd, DEFAULT_PDF);
+        let restore = if interrupted.is_none() && (launched_with_pdf || settings.startup_behavior == StartupBehavior::Restore) {
+            state.borrow().workspace.previous.clone().filter(|session| !session.tabs.is_empty())
+        } else { None };
+        let mut interrupted = interrupted;
+        let restores_session = restore.is_some();
+        if let Some(session) = restore {
+            state.borrow_mut().restore_workspace(hwnd, sessions::with_opened_pdfs(session, &files));
+        } else if launched_with_pdf {
+            state.borrow_mut().open(hwnd, files.clone(), false);
         }
+        if let Some(splash) = &splash { splash.arm_deadline(hwnd); }
         let mut _store_check = None;
         let mut message = MSG::default();
         loop {
+            if let Some(waiting) = &splash {
+                let ready = {
+                    let app = state.borrow();
+                    app.visible.is_some() || app.workspace.tabs.is_empty()
+                        || app.startup_notice.borrow().is_some()
+                };
+                if waiting.can_show_main(ready) {
+                    let _ = KillTimer(Some(hwnd), startup::TIMER);
+                    let notice = {
+                        let mut app = state.borrow_mut();
+                        app.startup_pending = false;
+                        app.scene_transition = None;
+                        app.startup_notice.get_mut().take()
+                    };
+                    drop(splash.take());
+                    direct2d::trace(format_args!("Startup main window released"));
+                    let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                    // The launcher may override the first ShowWindow call.
+                    if !IsZoomed(hwnd).as_bool() { let _ = ShowWindow(hwnd, SW_MAXIMIZE); }
+                    repaint(hwnd);
+                    let _ = UpdateWindow(hwnd);
+                    post(hwnd, CHECK_STORE_UPDATE);
+                    if !launched_with_pdf && !restores_session && interrupted.is_none() { post(hwnd, DEFAULT_PDF); }
+                    if let Some(saved) = interrupted.take()
+                        && crate::dialog::recover_annotations_choice(hwnd).unwrap_or(false)
+                    {
+                        state.borrow_mut().restore_workspace(hwnd, sessions::with_opened_pdfs(saved, &files));
+                    }
+                    if let Some(notice) = notice {
+                        let title = HSTRING::from(notice);
+                        MessageBoxW(Some(hwnd), &title, w!("ScoreDraw"), MB_OK | MB_ICONWARNING);
+                    }
+                }
+            }
+            if !state.borrow().startup_pending && IsWindow(Some(hwnd)).as_bool() {
+                let mut app = state.borrow_mut();
+                if app.annotation_job.is_none() && app.exporting.is_none() && app.close_batch.is_none() {
+                    let files = instance::take_pending();
+                    if !files.is_empty() { app.open(hwnd, files, false); }
+                }
+            }
             match GetMessageW(&mut message, None, 0, 0).0 {
                 -1 => {
                     let _ = DestroyWindow(hwnd);
                     return Err(Error::from_thread());
                 }
-                0 => return Ok(()),
+                0 => {
+                    let open_store = state.borrow().open_store_on_exit;
+                    drop(state);
+                    if open_store { store_update::open_listing(HWND::default()); }
+                    return Ok(());
+                }
+                _ if message.hwnd == hwnd && message.message == WM_TIMER
+                    && message.wParam.0 == startup::TIMER => {
+                    let _ = KillTimer(Some(hwnd), startup::TIMER);
+                    if let Some(waiting) = &splash { waiting.arm_deadline(hwnd); }
+                }
+                _ if message.hwnd == hwnd && message.message == instance::OPEN_FORWARDED => {}
+                _ if message.hwnd == hwnd && message.message == drafts::CLOSE => {
+                    let target = drafts::CloseTarget::from_message(message.wParam);
+                    let window = target.is_window();
+                    let files = state.borrow_mut().close_plan(hwnd, target);
+                    if let Some(files) = files {
+                        use crate::dialog::UnsavedAnnotationsChoice as Choice;
+                        let detached = state.borrow().detached_for_close(target);
+                        let choice = if files.is_empty() && detached.is_empty() { Ok(Choice::Remember) } else {
+                            let mut affected: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
+                            for item in &detached {
+                                if !affected.iter().any(|path| sessions::path_key(path) == sessions::path_key(&item.path)) {
+                                    affected.push(item.path.clone());
+                                }
+                            }
+                            if detached.is_empty() { crate::dialog::unsaved_annotations_choice(hwnd, &affected, window) }
+                            else { crate::dialog::closing_recovery_choice(hwnd, &affected, window) }
+                        };
+                        if matches!(choice, Ok(Choice::Save)) {
+                            match drafts::choose_recovery_copies(hwnd, &detached) {
+                                Ok(Some(copies)) => state.borrow_mut().begin_close_batch(hwnd, target, files, true, copies),
+                                Ok(None) => {}
+                                Err(error) => state.borrow_mut().show_error(hwnd, &error),
+                            }
+                        } else {
+                            let mut app = state.borrow_mut();
+                            match choice {
+                                Ok(Choice::Remember) if window => app.finish_close(hwnd, target),
+                                Ok(Choice::Remember) => if let drafts::CloseTarget::Tab(index) = target { app.close_clean_tab(hwnd, index); },
+                                Ok(Choice::Discard) => app.begin_close_batch(hwnd, target, files, false, Vec::new()),
+                                Ok(Choice::Cancel | Choice::Save) => {}
+                                Err(error) => app.show_error(hwnd, &error.to_string()),
+                            }
+                        }
+                    }
+                }
                 _ if message.hwnd == hwnd && message.message == PICK_PDF => {
                     // The dialog pumps messages. Leave reader state unborrowed while it runs.
                     match choose_files(hwnd, true) {
@@ -218,9 +344,10 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
                 }
                 _ if message.hwnd == hwnd && message.message == OPEN_LIBRARY => {
                     match crate::library::show(hwnd, &store) {
-                        Ok(Some(files)) => {
-                            let mut app = state.borrow_mut();
-                            app.open_entries(hwnd, files, true);
+                        Ok(Some(list)) => {
+                            let mut tab = sessions::document(list.scores, true);
+                            tab.label = Some(list.name);
+                            state.borrow_mut().add_documents(hwnd, vec![tab]);
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -233,6 +360,14 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
                         }
                     }
                 }
+                _ if message.hwnd == hwnd && message.message == OPEN_SETTINGS => tools::settings_dialog(hwnd, &state),
+
+                _ if message.hwnd == hwnd && message.message == annotations::SAVE => {
+                    annotations::save_dialog(hwnd, &state, message.wParam.0 != 0);
+                }
+                _ if message.hwnd == hwnd && message.message == annotations::MENU => annotations::menu_dialog(hwnd, &state),
+                _ if message.hwnd == hwnd && message.message == annotations::DELETE => annotations::delete_dialog(hwnd, &state),
+                _ if message.hwnd == hwnd && message.message == annotations::FLATTEN => tools::export_annotations_dialog(hwnd, &state, &store),
                 _ if message.hwnd == hwnd && message.message == OPEN_PREFERENCES => {
                     let initial = {
                         let app = state.borrow();
@@ -266,7 +401,7 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
                     tools::bookmark_dialog(hwnd, &state);
                 }
                 _ if message.hwnd == hwnd && message.message == SHOW_ABOUT => {
-                    tools::show_licenses(hwnd);
+                    tools::show_about(hwnd);
                 }
                 _ if message.hwnd == hwnd && message.message == SHOW_FEEDBACK => {
                     tools::show_feedback(hwnd);
@@ -298,6 +433,7 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if msg == WM_COPYDATA { return instance::receive(hwnd, lp); }
         if msg == WM_NCCREATE {
             let create = &*(lp.0 as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
@@ -310,10 +446,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             PostQuitMessage(0);
             return LRESULT(0);
         }
+        let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Reader>;
         if let Some(result) = chrome::frame_message(hwnd, msg, wp, lp) {
+            if msg == WM_NCHITTEST && result.0 == HTCAPTION as isize
+                && let Some(state) = state.as_ref() && let Ok(reader) = state.try_borrow()
+            {
+                let mut point = point_from_mouse(lp);
+                let _ = ScreenToClient(hwnd, &mut point);
+                if reader.document_hit(&Layout::new(hwnd, reader.fullscreen.is_some()), point).is_some() {
+                    return LRESULT(HTCLIENT as isize);
+                }
+            }
             return result;
         }
-        let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Reader>;
         // Some Win32 APIs dispatch messages synchronously. Avoid a second mutable borrow.
         if let Some(state) = state.as_ref()
             && let Ok(mut app) = state.try_borrow_mut()
@@ -327,6 +472,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 #[derive(Default)]
 struct Reader {
+    startup_pending: bool,
+    startup_notice: RefCell<Option<String>>,
+    workspace: sessions::Workspace,
+    dirty_documents: HashMap<String, ScoreFile>,
+    retained_pdfs: HashMap<String, data::RetainedPdf>,
+    live_checkpoint: Option<crate::data::ResumeWorkspace>,
+    editing_saved_session: bool,
+    showing_workspace_home: bool,
+    close_batch: Option<drafts::Batch>,
+    annotation_job: Option<mpsc::Receiver<std::result::Result<annotations::Saved, String>>>,
+    annotations_hidden: bool,
+    annotation_marks: HashMap<u32, Arc<Vec<crate::ink::Mark>>>,
+    scene_transition: Option<SceneTransition>,
     welcome_logo: Option<canvas::Bitmap>,
     recent: Vec<ReadingPosition>,
     reading_dirty: bool,
@@ -378,8 +536,8 @@ struct Reader {
     drawer_tool: Option<Tool>,
     exporting: Option<mpsc::Receiver<std::result::Result<tools::Finalized, String>>>,
     export_report: Option<String>,
-    toast: Option<String>,
-    close_after_export: bool,
+    toast: Option<tools::Toast>,
+    close_after_export: Option<drafts::CloseTarget>,
     animation: Option<Animation>,
     frame_timing: Option<animation::FrameTiming>,
     turn_probe: Option<turn_probe::Probe>,
@@ -387,12 +545,14 @@ struct Reader {
     chrome_menu: Option<chrome::Menu>,
     chrome_visual: Option<chrome::Menu>,
     overlay_hover: Option<POINT>,
+    mouse_tracking: bool,
     chrome_hover: Option<chrome::Target>,
     chrome_press: Option<(u32, chrome::Target)>,
     saver: Option<Saver>,
     ink_save_pending: bool,
-    close_after_save: bool,
-    close_document_after_save: bool,
+    close_after_save: Option<drafts::CloseTarget>,
+    open_store_on_exit: bool,
+    close_document_after_save: Option<usize>,
     recovered_page: bool,
     paint_buffer: Option<Surface>,
     direct2d: Option<direct2d::Renderer>,
@@ -412,6 +572,12 @@ struct Reader {
 
 impl Reader {
     fn handle(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if matches!(msg, WM_POINTERDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN
+            | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_KEYDOWN | WM_SIZE)
+            && self.scene_transition.take().is_some()
+        {
+            repaint(hwnd);
+        }
         if matches!(
             msg,
             WM_MOUSEMOVE | WM_NCMOUSEMOVE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
@@ -428,10 +594,25 @@ impl Reader {
             repaint_rect(hwnd, strip.rect);
         }
         if msg == WM_MOUSEMOVE {
-            self.browse_hover(hwnd, Some(point_from_mouse(lp)));
-            self.hover_overlays(hwnd, Some(point_from_mouse(lp)));
+            if !self.mouse_tracking {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                self.mouse_tracking = unsafe { TrackMouseEvent(&mut tracking) }.is_ok();
+            }
+            let point = Some(point_from_mouse(lp));
+            self.browse_hover(hwnd, point);
+            self.hover_document_tabs(hwnd, point);
+            self.hover_radial(hwnd, point);
+            self.hover_overlays(hwnd, point);
         } else if matches!(msg, WM_MOUSELEAVE | WM_NCMOUSEMOVE) {
+            if msg == WM_MOUSELEAVE { self.mouse_tracking = false; }
             self.browse_hover(hwnd, None);
+            self.hover_document_tabs(hwnd, None);
+            self.hover_radial(hwnd, None);
             self.hover_overlays(hwnd, None);
         }
         match msg {
@@ -444,6 +625,15 @@ impl Reader {
                 SetDCBrushColor(dc, SURFACE);
                 return Some(LRESULT(GetStockObject(DC_BRUSH).0 as isize));
             },
+            COPY_NOTICE => {
+                let message = match (wp.0, lp.0 != 0) {
+                    (1, true) => tr!("Versione copiata", "Version copied"),
+                    (2, true) => tr!("Indirizzo copiato", "Address copied"),
+                    (_, false) => tr!("Copia non riuscita. Riprova.", "Couldn't copy. Try again."),
+                    _ => return None,
+                };
+                self.notify_for(hwnd, message.to_owned(), 2200);
+            }
             WM_PAINT => self.paint(hwnd),
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_SIZE => unsafe {
@@ -510,11 +700,8 @@ impl Reader {
                     let _ = unsafe { KillTimer(Some(hwnd), AUDIO_TIMER) };
                 }
             }
-            WM_TIMER if wp.0 == TOAST_TIMER => {
-                let _ = unsafe { KillTimer(Some(hwnd), TOAST_TIMER) };
-                self.toast = None;
-                repaint(hwnd);
-            }
+            WM_TIMER if wp.0 == sessions::TAB_TIMER => self.document_tab_timer(hwnd),
+            WM_TIMER if wp.0 == TOAST_TIMER => self.tick_toast(hwnd),
             WM_TIMER if wp.0 == UTILITIES_TIMER => self.check_utilities_idle(hwnd),
             WM_DPICHANGED => unsafe {
                 let rect = &*(lp.0 as *const RECT);
@@ -540,13 +727,18 @@ impl Reader {
                 }
             }
             PDF_EDIT_RESULT => self.pdf_edit_result(hwnd),
+            annotations::RESULT => self.receive_annotations(hwnd),
+            drafts::BATCH_DONE => self.finish_close_batch(hwnd),
             SAVE_RESULT => {
-                if self.close_after_save && !matches!(self.save_status(), SaveStatus::Saving) {
-                    self.close_after_save = false;
-                    post(hwnd, WM_CLOSE);
-                } else if self.close_document_after_save && !matches!(self.save_status(), SaveStatus::Saving) {
-                    self.close_document_after_save = false;
-                    self.close_document(hwnd);
+                if !matches!(self.save_status(), SaveStatus::Saving)
+                    && let Some(target) = self.close_after_save.take()
+                {
+                    self.close_document_after_save = None;
+                    target.post(hwnd);
+                } else if !matches!(self.save_status(), SaveStatus::Saving)
+                    && let Some(index) = self.close_document_after_save.take()
+                {
+                    self.close_tab(hwnd, index);
                 }
                 let layout = Layout::new(hwnd, self.fullscreen.is_some());
                 repaint_rect(hwnd, layout.save_notice());
@@ -554,50 +746,29 @@ impl Reader {
                 repaint_rect(hwnd, self.radial.hub(bounds, scale));
             }
             WM_CLOSE => {
-                self.save_reading_position(hwnd);
-                self.ink.cancel_contact();
-                if self.save_ink(hwnd) {
-                    if self.exporting.is_some() {
-                        self.close_after_export = true;
-                        return Some(LRESULT(0));
-                    }
-                    match self.save_status() {
-                        SaveStatus::Idle => return None,
-                        SaveStatus::Saving => {
-                            self.close_after_save = true;
-                            repaint(hwnd);
-                        }
-                        SaveStatus::Recovered(paths) => {
-                            self.show_recovery(hwnd, &paths);
-                            return None;
-                        }
-                        SaveStatus::Failed(error) => {
-                            let message = trf!(
-                                "Le modifiche sono ancora aperte.\n\n{error}",
-                                "Your changes are still open.\n\n{error}"
-                            );
-                            if crate::dialog::message(
-                                hwnd,
-                                tr!("Annotazioni · ScoreDraw", "Annotations · ScoreDraw"),
-                                &message,
-                                MB_RETRYCANCEL | MB_ICONWARNING,
-                            ) == IDRETRY
-                                && self.retry_save(hwnd)
-                            {
-                                self.close_after_save = true;
-                            }
-                        }
-                    }
-                }
+                let _ = unsafe { PostMessageW(Some(hwnd), drafts::CLOSE, WPARAM(1), LPARAM(0)) };
             }
             WM_KEYDOWN if wp.0 == 0x46 && unsafe { GetKeyState(VK_CONTROL.0.into()) } < 0
                 && self.focus_browse_search(hwnd) => {}
+            WM_KEYDOWN if wp.0 == 0x09 && unsafe { GetKeyState(VK_CONTROL.0.into()) } < 0 => {
+                let backwards = unsafe { GetKeyState(0x10) } < 0;
+                self.cycle_documents(hwnd, backwards);
+            }
+            WM_KEYDOWN if wp.0 == 0x53 && unsafe { GetKeyState(VK_CONTROL.0.into()) } < 0 => {
+                let save_as = unsafe { GetKeyState(0x10) } < 0;
+                let _ = unsafe { PostMessageW(Some(hwnd), annotations::SAVE, WPARAM(save_as as usize), LPARAM(0)) };
+            }
             WM_KEYDOWN if self.page_grid_open() && wp.0 != 0x1b => self.grid_key_down(hwnd, wp.0),
             WM_KEYDOWN => match wp.0 {
                 0x25 | 0x21 => self.turn(hwnd, -1),
                 0x27 | 0x22 | 0x20 => self.turn(hwnd, 1),
                 0x7a => self.toggle_fullscreen(hwnd),
                 0x2e if self.can_delete_shape() => self.delete_shape(hwnd),
+                0x1b if self.cancel_document_drag(hwnd) => {},
+                0x1b if self.chrome_menu == Some(chrome::Menu::Annotations) => {
+                    self.chrome_menu = Some(chrome::Menu::Edit);
+                    repaint(hwnd);
+                }
                 0x1b if self.chrome_menu.take().is_some() => repaint(hwnd),
                 0x1b if self.overlay.drawer => self.close_drawer(hwnd),
                 0x1b if self.radial.open => {
@@ -632,10 +803,12 @@ impl Reader {
                 0x59 if unsafe { GetKeyState(VK_CONTROL.0.into()) } < 0 => self.redo_ink(hwnd),
                 _ => return None,
             },
-            WM_MOUSEWHEEL if {
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL if {
                 let mut point = point_from_mouse(lp);
                 let _ = unsafe { ScreenToClient(hwnd, &mut point) };
-                self.browse_wheel(hwnd, point, (wp.0 >> 16) as i16 as i32)
+                let delta = (wp.0 >> 16) as i16 as i32;
+                self.document_tab_wheel(hwnd, point, delta, msg == WM_MOUSEHWHEEL)
+                    || msg == WM_MOUSEWHEEL && self.browse_wheel(hwnd, point, delta)
             } => {}
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL if !self.ink.is_drawing() && self.total > 0 => {
                 let mut point = point_from_mouse(lp);
@@ -671,6 +844,7 @@ impl Reader {
                     SetCapture(hwnd);
                 }
             }
+            WM_MOUSEMOVE if self.document_contact(hwnd, WM_POINTERUPDATE, MOUSE, point_from_mouse(lp)) => {},
             WM_MOUSEMOVE if self.mouse_pan.is_some() => {
                 let at = point_from_mouse(lp);
                 if let Some(before) = self.mouse_pan.replace(at) {
@@ -736,6 +910,7 @@ impl Reader {
             }
             WM_CAPTURECHANGED => {
                 self.browse_cancel(MOUSE);
+                self.cancel_document_contact(hwnd, MOUSE);
                 self.cancel_chrome_press(MOUSE);
                 if self.radial.cancel(MOUSE) {
                     repaint(hwnd);
@@ -758,6 +933,7 @@ impl Reader {
             WM_POINTERCAPTURECHANGED => {
                 let id = (wp.0 & 0xffff) as u32;
                 self.browse_cancel(id);
+                self.cancel_document_contact(hwnd, id);
                 self.cancel_chrome_press(id);
                 if self.ink.has_contact(id) {
                     self.ink.cancel_contact();
@@ -777,39 +953,72 @@ impl Reader {
     }
 
     fn open(&mut self, hwnd: HWND, files: Vec<PathBuf>, concert: bool) {
-        self.open_entries(
-            hwnd,
-            files.into_iter().map(ScoreEntry::Whole).collect(),
-            concert,
-        );
+        if concert {
+            self.open_entries(hwnd, files.into_iter().map(ScoreEntry::Whole).collect(), true);
+        } else {
+            self.add_documents(hwnd, files.into_iter()
+                .map(|path| sessions::document(vec![ScoreEntry::Whole(path)], false)).collect());
+        }
     }
 
     fn open_entries(&mut self, hwnd: HWND, files: Vec<ScoreEntry>, concert: bool) {
-        if files.is_empty() {
-            return;
+        if !files.is_empty() {
+            self.add_documents(hwnd, vec![sessions::document(files, concert)]);
         }
-        self.close_document_after_save = false;
-        if !self.reset_document(hwnd, concert) {
-            return;
-        }
-        self.status = tr!("Apertura degli spartiti…", "Opening scores…").into();
-        if let Some(worker) = &self.requests
-            && worker.send(Request::Open(self.session, files)).is_err()
+    }
+
+    fn forget_published_pdfs(&mut self, paths: &[PathBuf]) {
+        self.retained_pdfs.retain(|_, retained| !paths.contains(&retained.source.path));
+    }
+
+    fn reload_entries(&mut self, hwnd: HWND, entries: Vec<ScoreEntry>, page: u32) {
+        let concert = self.concert;
+        let view = self.view;
+        if self.load_entries(hwnd, entries.clone(), concert, Some(page), view)
+            && let Some(active) = self.workspace.tabs.get_mut(self.workspace.active)
         {
+            *active = ResumeSession { entries, page, concert, view, label: active.label.clone() };
+        }
+    }
+
+    fn load_entries(&mut self, hwnd: HWND, files: Vec<ScoreEntry>, concert: bool, page: Option<u32>, view: View) -> bool {
+        if files.is_empty() { return false; }
+        if !self.reset_document(hwnd, concert, true) { return false; }
+        self.resume_page = page;
+        self.view = view.checked();
+        self.status = tr!("Apertura degli spartiti…", "Opening scores…").into();
+        let retained: Vec<_> = files.iter().map(|entry|
+            self.retained_pdfs.get(&sessions::path_key(entry.path())).cloned()).collect();
+        let request = if retained.iter().any(Option::is_some) {
+            Request::Reopen(self.session, files, retained)
+        } else { Request::Open(self.session, files) };
+        if self.requests.as_ref().is_none_or(|worker| worker.send(request).is_err())
+        {
+            self.scene_transition = None;
+            self.radial.finish_document_load();
+            self.hide_utilities(hwnd);
             self.status = tr!(
                 "Il motore PDF non è disponibile.",
                 "The PDF engine is unavailable."
             )
             .into();
+            repaint(hwnd);
+            return false;
         }
         repaint(hwnd);
+        true
     }
 
-    fn reset_document(&mut self, hwnd: HWND, concert: bool) -> bool {
+    fn reset_document(&mut self, hwnd: HWND, concert: bool, switching: bool) -> bool {
         self.ink.cancel_contact();
         if !self.save_ink(hwnd) {
             return false;
         }
+        let keep_chrome = switching && self.reader_chrome_visible() && !self.page_grid_open();
+        self.radial.begin_document_load(keep_chrome);
+        self.scene_transition = None;
+        self.annotation_marks.clear();
+        self.annotations_hidden = false;
         self.session += 1;
         self.resume_page = None;
         self.concert = concert;
@@ -845,7 +1054,6 @@ impl Reader {
         self.bookmark_source = None;
         self.ink = Ink::default();
         self.recovered_page = false;
-        self.radial.open = false;
         self.overlay.dismiss_drawer();
         self.pending_drawer = None;
         self.drawer_tool = None;
@@ -855,34 +1063,107 @@ impl Reader {
         self.overlay.popup_opacity = 0.0;
         self.reset_thumbnails();
         let _ = unsafe { KillTimer(Some(hwnd), THUMBNAIL_WARMUP_TIMER) };
-        self.hide_utilities(hwnd);
+        if !keep_chrome { self.hide_utilities(hwnd); }
         self.animate(hwnd);
         self.status.clear();
         true
     }
 
+    fn resume_snapshot(&self) -> Option<ResumeSession> {
+        let entries = self.scores.iter().map(|score| score.entry.clone()).collect::<Vec<_>>();
+        if entries.is_empty() { return None; }
+        let page = self.visible.as_ref().map_or(self.selected, |(key, _)| key.index);
+        let label = self.workspace.tabs.get(self.workspace.active).and_then(|tab| tab.label.clone());
+        Some(ResumeSession { entries, page, concert: self.concert, view: self.view, label })
+    }
+
+    fn finish_close(&mut self, hwnd: HWND, target: drafts::CloseTarget) {
+        self.finish_close_with_recovery(hwnd, target, &[]);
+    }
+
+    fn finish_close_with_recovery(&mut self, hwnd: HWND, target: drafts::CloseTarget, detached: &[(PathBuf, Option<PathBuf>)]) {
+        self.save_reading_position(hwnd);
+        if let Some(store) = &self.store {
+            let session = self.workspace_snapshot().and_then(|session|
+                drafts::replace_detached_entries(session, detached));
+            if let Err(error) = store.save_workspace(session.as_ref())
+                .and_then(|_| store.save_recovery_workspace(None))
+            {
+                self.show_error(hwnd, &trf!("Impossibile memorizzare la sessione: {error}",
+                    "Couldn't remember the session: {error}"));
+                return;
+            }
+        }
+        self.open_store_on_exit = matches!(target, drafts::CloseTarget::StoreUpdate);
+        if unsafe { DestroyWindow(hwnd) }.is_err() { self.open_store_on_exit = false; }
+    }
+
+    fn go_workspace_home(&mut self, hwnd: HWND) {
+        if self.workspace.tabs.is_empty() || self.showing_workspace_home || self.tab_mutation_blocked() { return; }
+        self.remember_tab();
+        self.save_reading_position(hwnd);
+        if !self.reset_document(hwnd, false, false) { return; }
+        self.showing_workspace_home = true;
+        if let Some(worker) = &self.requests { let _ = worker.send(Request::Close(self.session)); }
+        self.stop_audio_panels();
+        if self.fullscreen.is_some() { self.toggle_fullscreen(hwnd); }
+        self.reveal_scene(hwnd);
+        repaint(hwnd);
+    }
+
+    fn can_close_current_document(&self) -> bool {
+        !self.showing_workspace_home
+            && (!self.workspace.tabs.is_empty() || self.total > 0)
+            && !self.tab_mutation_blocked()
+    }
+
     fn close_document(&mut self, hwnd: HWND) {
-        if self.total == 0 || self.exporting.is_some() {
+        if !self.can_close_current_document() { return; }
+        if self.workspace.tabs.is_empty() {
+            self.close_clean_document(hwnd);
             return;
         }
-        self.ink.cancel_contact();
-        if !self.save_ink(hwnd) {
-            return;
+        self.close_tab(hwnd, self.workspace.active);
+    }
+
+    fn tab_mutation_blocked(&self) -> bool {
+        self.exporting.is_some() || self.annotation_job.is_some() || self.close_batch.is_some()
+            || self.close_after_save.is_some() || self.close_document_after_save.is_some()
+    }
+
+    fn close_tab(&mut self, hwnd: HWND, index: usize) {
+        if index < self.workspace.tabs.len() && !self.tab_mutation_blocked() {
+            let _ = unsafe { PostMessageW(Some(hwnd), drafts::CLOSE, WPARAM(index + 2), LPARAM(0)) };
         }
-        match self.save_status() {
-            SaveStatus::Saving => {
-                self.close_document_after_save = true;
-                repaint(hwnd);
-                return;
-            }
-            SaveStatus::Failed(error) => {
-                self.show_error(hwnd, &error);
-                return;
-            }
-            SaveStatus::Recovered(paths) => self.show_recovery(hwnd, &paths),
-            SaveStatus::Idle => {}
+    }
+
+    fn close_clean_tab(&mut self, hwnd: HWND, index: usize) {
+        if index >= self.workspace.tabs.len() { return; }
+        if index == self.workspace.active && (!self.showing_workspace_home || self.workspace.tabs.len() == 1) {
+            self.close_clean_document(hwnd);
+        } else {
+            let closed = self.workspace.tabs.remove(index);
+            if index < self.workspace.active { self.workspace.active -= 1; }
+            self.workspace.active = self.workspace.active.min(self.workspace.tabs.len().saturating_sub(1));
+            self.reveal_document_tab(hwnd);
+            self.persist_closed_tab(hwnd, &closed);
+            repaint(hwnd);
         }
-        if self.reset_document(hwnd, false) {
+    }
+
+    fn close_clean_document(&mut self, hwnd: HWND) {
+        if self.discard_active_tab(hwnd) { return; }
+        if self.reset_document(hwnd, false, false) {
+            let closed = self.workspace.tabs.pop();
+            self.workspace.active = 0;
+            self.showing_workspace_home = false;
+            if let Some(closed) = closed {
+                self.persist_closed_tab(hwnd, &closed);
+            } else {
+                self.persist_tab_order(hwnd);
+            }
+            self.live_checkpoint = None;
+            if let Some(store) = &self.store { let _ = store.save_recovery_workspace(None); }
             if let Some(worker) = &self.requests {
                 let _ = worker.send(Request::Close(self.session));
             }
@@ -890,6 +1171,7 @@ impl Reader {
             if self.fullscreen.is_some() {
                 self.toggle_fullscreen(hwnd);
             }
+            self.reveal_scene(hwnd);
             repaint(hwnd);
         }
     }
@@ -907,6 +1189,11 @@ impl Reader {
         while let Some(response) = self.responses.as_ref().and_then(|rx| rx.try_recv().ok()) {
             match response {
                 Response::Opened(session, scores, total) if session == self.session => {
+                    for score in &scores {
+                        if let Some(retained) = &score.retained {
+                            self.retained_pdfs.insert(sessions::path_key(score.entry.path()), retained.clone());
+                        }
+                    }
                     self.scores = scores;
                     self.total = total;
                     self.selected = self
@@ -918,7 +1205,6 @@ impl Reader {
                     if self.concert {
                         unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED) };
                     }
-                    self.reveal_utilities(hwnd);
                     self.refresh(hwnd);
                 }
                 Response::Preview(key, frame)
@@ -928,6 +1214,9 @@ impl Reader {
                 {
                     self.present(hwnd, key, frame);
                     changed = true;
+                }
+                Response::OwnedAnnotations(key, marks) if key.session == self.session => {
+                    self.annotation_marks.insert(key.index, marks);
                 }
                 Response::Thumbnail(key, frame) => self.thumbnail(hwnd, key, frame),
                 Response::Rendered(key, frame) if self.queued.contains(&key) => {
@@ -949,12 +1238,17 @@ impl Reader {
                     }
                 }
                 Response::OpenError(session, error) if session == self.session => {
+                    self.scene_transition = None;
                     self.stop_audio_panels();
                     self.status.clear();
                     self.resume_page = None;
                     self.concert = false;
                     if self.fullscreen.is_some() {
                         self.toggle_fullscreen(hwnd);
+                    }
+                    if self.session == session {
+                        self.radial.finish_document_load();
+                        self.hide_utilities(hwnd);
                     }
                     self.show_error(hwnd, &error);
                     changed = true;
@@ -974,6 +1268,11 @@ impl Reader {
                             )
                             .into();
                         } else {
+                            self.scene_transition = None;
+                            if self.visible.is_none() {
+                                self.radial.finish_document_load();
+                                self.hide_utilities(hwnd);
+                            }
                             self.status =
                                 tr!("Pagina non disponibile.", "Page unavailable.").into();
                             self.show_error(hwnd, &error);
@@ -982,6 +1281,9 @@ impl Reader {
                     }
                 }
                 Response::Unavailable(error) => {
+                    self.scene_transition = None;
+                    self.radial.finish_document_load();
+                    if self.visible.is_none() { self.hide_utilities(hwnd); }
                     self.status = tr!(
                         "Il motore PDF non è disponibile.",
                         "The PDF engine is unavailable."
@@ -1076,6 +1378,7 @@ impl Reader {
     }
 
     fn navigate(&mut self, hwnd: HWND, next: u32, animated: bool) {
+        if self.original_export && (self.annotation_job.is_some() || self.close_batch.is_some()) { return; }
         if next < self.total && next != self.selected {
             if animated && let Some(probe) = &mut self.turn_probe {
                 probe.begin(next, self.page_drag.is_some(),
@@ -1113,6 +1416,7 @@ impl Reader {
             .visible
             .as_ref()
             .map(|(key, _)| (key.session, key.index));
+        let new_scene = document_changed(previous, key, &self.scores);
         if previous != Some((key.session, key.index)) {
             self.parked_motion_surface = None;
             self.schedule_thumbnail_warmup(hwnd);
@@ -1122,6 +1426,7 @@ impl Reader {
             }
             let drag_start = self.page_drag.take().map_or(0, |drag| drag.dx.abs());
             if std::mem::take(&mut self.animate_next_turn)
+                && !new_scene
                 && let Some((session, index)) = previous
                 && session == key.session
                 && let Some((_, frame)) = &self.visible
@@ -1168,7 +1473,7 @@ impl Reader {
                 self.ink = prepared.ink;
                 self.recovered_page = prepared.recovered;
             } else if let Some(saver) = &self.saver {
-                match self.ink.bind(path, saver) {
+                match self.ink.bind_with_import(path, saver, self.annotation_marks.get(&key.index).map_or(&[], |m| m.as_slice())) {
                     Ok(recovered) => self.recovered_page = recovered,
                     Err(error) => self.show_error(
                         hwnd,
@@ -1183,7 +1488,21 @@ impl Reader {
                 self.save_ink(hwnd);
             }
         }
+        self.ink.set_hidden(self.annotations_hidden);
         self.visible = Some((key, frame));
+        if previous.is_none() {
+            if !self.radial.showing_during_load() { self.reveal_utilities(hwnd); }
+            let layout = Layout::new(hwnd, self.fullscreen.is_some());
+            let obstacles = self.radial_obstacles(&layout);
+            self.radial.present_document(layout.viewport, layout.scale, &obstacles);
+        }
+        if new_scene {
+            self.page_animation = None;
+            if !self.startup_pending { self.reveal_scene(hwnd); }
+        }
+        if self.scene_transition.is_none() {
+            self.radial.finish_document_load();
+        }
         self.status.clear();
         if previous != Some((key.session, key.index)) {
             self.schedule_neighbor(hwnd);
@@ -1219,10 +1538,12 @@ impl Reader {
             &self.store, &self.saver,
             self.scores.iter().rev().find(|score| score.first_page <= key.index),
         ) {
-            let Ok(result) = ink.bind(Some(store.page_path(&score.source, score.pdf_page(key.index))), saver)
+            let Ok(result) = ink.bind_with_import(Some(store.page_path(&score.source, score.pdf_page(key.index))), saver,
+                self.annotation_marks.get(&key.index).map_or(&[], |m| m.as_slice()))
                 else { return };
             recovered = result;
         }
+        ink.set_hidden(self.annotations_hidden);
         let bounds = View::default().bounds(fit(&frame, layout.viewport), layout.viewport);
         let Some(clip) = intersect(bounds, layout.viewport) else { return };
         let target = unsafe { GetDC(Some(hwnd)) };
@@ -1249,6 +1570,7 @@ impl Reader {
         {
             self.reading_dirty = false;
         }
+        self.checkpoint_workspace();
     }
 
     fn invalidate_saved_ink_aliases(&mut self) -> bool {
@@ -1261,6 +1583,7 @@ impl Reader {
     }
 
     fn save_ink(&mut self, hwnd: HWND) -> bool {
+        self.mark_pdf_dirty(hwnd);
         if self.ink.has_unsaved() && self.invalidate_saved_ink_aliases() {
             self.schedule_neighbor(hwnd);
         }
@@ -1283,6 +1606,7 @@ impl Reader {
     }
 
     fn schedule_ink_save(&mut self, hwnd: HWND) {
+        self.mark_pdf_dirty(hwnd);
         if self.ink_save_pending || !self.ink.has_unsaved() {
             return;
         }
@@ -1414,6 +1738,30 @@ impl Reader {
         }
     }
 
+    fn reveal_scene(&mut self, hwnd: HWND) {
+        // Query only on a scene change, never during pointer or page rendering.
+        let mut enabled = windows::core::BOOL(0);
+        let allowed = !hwnd.0.is_null() && unsafe {
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0,
+                Some((&raw mut enabled).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+        }.is_ok() && enabled.as_bool();
+        self.scene_transition = allowed.then_some(SceneTransition { started: None });
+    }
+
+    fn draw_scene_transition(&self, dc: HDC, layout: &Layout, damage: RECT) {
+        let Some(scene) = self.scene_transition else { return };
+        let opacity = scene.opacity();
+        if opacity != 0 && let Some(clip) = intersect(layout.viewport, damage)
+            && let Some(canvas) = Canvas::new(dc)
+        {
+            // One translucent rectangle over the already-rendered scene. No readback,
+            // full-window snapshots, or second page render on either paint backend.
+            canvas.rectangle(clip.left as f32, clip.top as f32,
+                (clip.right - clip.left) as f32, (clip.bottom - clip.top) as f32,
+                canvas::argb(BACKGROUND, opacity));
+        }
+    }
+
     fn animate(&self, hwnd: HWND) {
         if let Some(clock) = &self.animation {
             clock.start();
@@ -1428,6 +1776,22 @@ impl Reader {
         }
         let layout = Layout::new(hwnd, self.fullscreen.is_some());
         let (bounds, scale) = self.radial_area(&layout);
+        // A click or resize can cancel the dissolve before its final frame.
+        // Release the pinned geometry as soon as the live page is ready again.
+        if self.visible.is_some() && self.scene_transition.is_none() {
+            self.radial.finish_document_load();
+        }
+        let scene_frame = self.scene_transition.is_some_and(|scene| scene.started.is_some());
+        if scene_frame {
+            if let Some(scene) = self.scene_transition.filter(|scene| scene.opacity() == 0) {
+                if let Some(started) = scene.started {
+                    direct2d::trace(format_args!("Scene transition completed in {:.1} ms", started.elapsed().as_secs_f64() * 1000.0));
+                }
+                self.scene_transition = None;
+                self.radial.finish_document_load();
+            }
+            repaint_rect(hwnd, layout.viewport);
+        }
         let old = self.radial.footprint(bounds, scale);
         let previous_cards = self.animated_card_bounds(&layout);
         let overlay = self.overlay.tick();
@@ -1443,8 +1807,10 @@ impl Reader {
             false
         };
         if !self.overlay.popup_open && self.overlay.popup_opacity == 0.0 { self.chrome_visual = None; }
-        let obstacles = self.radial_obstacles(&layout);
-        let radial = self.radial.tick(bounds, layout.scale, &obstacles);
+        let radial = !self.radial.showing_during_load() && {
+            let obstacles = self.radial_obstacles(&layout);
+            self.radial.tick(bounds, layout.scale, &obstacles)
+        };
         let zooming = self.zoom_animation.is_some();
         if let Some(zoom) = self.zoom_animation {
             let progress = zoom.started.elapsed().as_secs_f32() / ZOOM_TIME.as_secs_f32();
@@ -1501,7 +1867,7 @@ impl Reader {
             }
         }
         if !radial && !overlay && !switched_drawer && !zooming && !self.view_moving && !dragging_page && turn_frame.is_none()
-            && !self.ink.is_drawing() {
+            && !scene_frame && !self.ink.is_drawing() {
             if let Some(clock) = &self.animation {
                 clock.stop();
             }
@@ -1646,6 +2012,7 @@ impl Reader {
             && !self.ink.is_drawing()
             && (msg == WM_POINTERDOWN
                 || self.radial.grabbed(id)
+                || self.document_contact_active(id)
                 || self.chrome_press.is_some_and(|(contact, _)| contact == id)
                 || self.overlay.grab.is_some_and(|grab| grab.id == id))
         {
@@ -1902,7 +2269,9 @@ impl Reader {
                 && let Some(saver) = &self.saver
                 && let Some(score) = self.scores.iter().rev().find(|score| score.first_page <= index)
             {
-                let _ = drag.ink.bind(Some(store.page_path(&score.source, score.pdf_page(index))), saver);
+                let _ = drag.ink.bind_with_import(Some(store.page_path(&score.source, score.pdf_page(index))), saver,
+                    self.annotation_marks.get(&index).map_or(&[], |m| m.as_slice()));
+                drag.ink.set_hidden(self.annotations_hidden);
             }
         }
         drag.dx = dx;
@@ -2056,6 +2425,10 @@ impl Reader {
     }
 
     fn show_error(&self, hwnd: HWND, text: &str) {
+        if self.startup_pending {
+            self.startup_notice.replace(Some(text.to_owned()));
+            return;
+        }
         let text = HSTRING::from(text);
         unsafe { MessageBoxW(Some(hwnd), &text, w!("ScoreDraw"), MB_OK | MB_ICONWARNING) };
     }
@@ -2092,7 +2465,7 @@ impl Reader {
                 if self.paint_direct2d(hwnd, dc, &layout, paint.rcPaint) {
                     let _ = EndPaint(hwnd, &paint);
                     self.record_turn_paint(paint_started, true);
-                    self.start_presented_turn(hwnd);
+                    self.start_presented_animations(hwnd);
                     return;
                 }
                 let (width, height) = (layout.client.right, layout.client.bottom);
@@ -2127,7 +2500,7 @@ impl Reader {
             let _ = EndPaint(hwnd, &paint);
         }
         self.record_turn_paint(paint_started, false);
-        self.start_presented_turn(hwnd);
+        self.start_presented_animations(hwnd);
     }
 
     fn record_turn_paint(&mut self, started: Option<Instant>, direct2d: bool) {
@@ -2148,7 +2521,12 @@ impl Reader {
         }
     }
 
-    fn start_presented_turn(&mut self, hwnd: HWND) {
+    fn start_presented_animations(&mut self, hwnd: HWND) {
+        if let Some(scene) = &mut self.scene_transition && scene.started.is_none() {
+            scene.started = Some(Instant::now());
+            direct2d::trace(format_args!("Scene transition presented"));
+            self.animate(hwnd);
+        }
         if let Some(animation) = &mut self.page_animation
             && animation.started.is_none()
         {
@@ -2244,9 +2622,12 @@ impl Reader {
                         .draw_live(dc, layout.ink_area(bounds), clip, self.tool);
                 }
             }
+        } else if !self.status.is_empty() {
+            text(dc, layout.viewport, &self.status, MUTED, layout.px(17));
         } else {
             self.draw_home(dc, layout, damage);
         }
+        self.draw_scene_transition(dc, layout, damage);
         self.draw_chrome(hwnd, dc, layout, damage);
     }
 
@@ -2262,11 +2643,12 @@ impl Reader {
             };
             strip.draw(
                 dc,
-                caption,
+                if !self.workspace.tabs.is_empty() { "" } else { caption },
                 self.chrome_hover,
                 self.chrome_menu,
                 unsafe { IsZoomed(hwnd) }.as_bool(),
             );
+            self.draw_documents(dc, strip);
         }
         let save = self.save_status();
         if !self.page_grid_open() {
@@ -2287,6 +2669,7 @@ impl Reader {
             button(dc, bounds, notice, false, layout.scale);
         }
         self.draw_overlays(dc, layout, damage);
+        self.draw_document_drag(dc, layout);
     }
 
     fn radial_area(&self, layout: &Layout) -> (RECT, f32) {
@@ -2294,33 +2677,51 @@ impl Reader {
         (area, self.radial.display_scale(area, layout.scale))
     }
 
+    fn chrome_cards_for(&self, layout: &Layout, menu: Option<chrome::Menu>) -> impl Iterator<Item = overlay::Card> {
+        (menu == Some(chrome::Menu::Annotations))
+            .then(|| self.chrome_card_for(layout, chrome::Menu::Edit)).flatten().into_iter()
+            .chain(menu.and_then(|m| self.chrome_card_for(layout, m)))
+    }
+
     fn animated_card_bounds(&self, layout: &Layout) -> Vec<(RECT, f32)> {
-        let closing_popup = self.chrome_menu.is_none()
-            .then(|| self.chrome_visual.and_then(|menu| self.chrome_card_for(layout, menu)))
-            .flatten();
-        self.cards(layout).into_iter().chain(closing_popup)
+        let closing_popup = self.chrome_menu.is_none().then_some(self.chrome_visual).flatten();
+        self.cards(layout).into_iter().chain(self.chrome_cards_for(layout, closing_popup))
             .map(|card| (card.rect, card.opacity))
             .collect()
     }
 
+    fn reader_chrome_visible(&self) -> bool {
+        self.visible.is_some() || self.radial.showing_during_load()
+    }
+
     fn radial_obstacles(&self, layout: &Layout) -> Vec<RECT> {
-        if self.visible.is_none() || self.page_grid_open() {
+        if !self.reader_chrome_visible() || self.page_grid_open() {
             return Vec::new();
         }
-        let closing_popup = if self.chrome_menu.is_none() {
-            self.chrome_visual.and_then(|menu| self.chrome_card_for(layout, menu))
-        } else {
-            None
-        };
-        self.cards(layout).into_iter().chain(closing_popup)
+        let closing_popup = self.chrome_menu.is_none().then_some(self.chrome_visual).flatten();
+        self.cards(layout).into_iter().chain(self.chrome_cards_for(layout, closing_popup))
             .filter(|card| !card.drawer)
             .filter_map(|card| intersect(card.rect, layout.viewport))
             .collect()
     }
 
+    fn hover_radial(&self, hwnd: HWND, point: Option<POINT>) {
+        if self.overlay_hover == point || !self.reader_chrome_visible() || self.page_grid_open() { return; }
+        let layout = Layout::new(hwnd, self.fullscreen.is_some());
+        let (bounds, scale) = self.radial_area(&layout);
+        let hit = |p| self.radial.hover(bounds, scale, p);
+        let old = self.overlay_hover.and_then(hit);
+        let new = point.and_then(hit);
+        if old != new {
+            for (_, rect) in old.into_iter().chain(new) {
+                repaint_rect(hwnd, rect);
+            }
+        }
+    }
+
     fn draw_radial(&self, dc: HDC, layout: &Layout, damage: RECT, save: &SaveStatus) {
         let (radial_bounds, scale) = self.radial_area(&layout);
-        if (self.visible.is_some() || self.fullscreen.is_some())
+        if self.reader_chrome_visible()
             && intersect(self.radial.footprint(radial_bounds, scale), damage).is_some()
         {
             let Some(canvas) = Canvas::new(dc) else { return };
@@ -2328,6 +2729,7 @@ impl Reader {
             let disc = |rect, fill, border, width| {
                 canvas.ellipse(rect, canvas::argb(fill, 255), canvas::argb(border, 255), width);
             };
+            let hot = self.overlay_hover.and_then(|p| self.radial.hover(radial_bounds, scale, p)).map(|(target, _)| target);
             let mut labels = Vec::with_capacity(12);
             let hub = self.radial.hub(radial_bounds, scale);
             for (command, rect) in self.radial.items(radial_bounds, scale) {
@@ -2335,8 +2737,10 @@ impl Reader {
                 let tone = radial_tint(command);
                 disc(
                     rect,
-                    blend_color(PANEL, tone, if selected { 28 } else { 9 }),
-                    if selected {
+                    blend_color(PANEL, tone, match (selected, hot == Some(crate::radial::Target::Item(command))) {
+                        (true, true) => 40, (true, false) => 28, (false, true) => 23, (false, false) => 9,
+                    }),
+                    if selected || hot == Some(crate::radial::Target::Item(command)) {
                         tone
                     } else {
                         blend_color(MENU_BORDER, tone, 32)
@@ -2362,8 +2766,9 @@ impl Reader {
                 icons::draw_on(&canvas, command.icon(), icon_box, radius * 0.72, tone);
                 labels.push((label_box, command.label(), (radius * 0.36).round() as i32));
             }
-            for (_, rect) in self.radial.options(radial_bounds, scale) {
-                disc(rect, SURFACE, ACCENT, 1.1 * scale);
+            for (command, rect) in self.radial.options(radial_bounds, scale) {
+                let fill = if hot == Some(crate::radial::Target::Item(command)) { blend_color(SURFACE, ACCENT, 25) } else { SURFACE };
+                disc(rect, fill, ACCENT, 1.1 * scale);
                 labels.push((rect, "⋯", (15.0 * scale).round() as i32));
             }
             let glyph = if self.radial.open {
@@ -2375,7 +2780,7 @@ impl Reader {
             };
             disc(
                 hub,
-                ACCENT,
+                if hot == Some(crate::radial::Target::Hub) { blend_color(ACCENT, TEXT, 25) } else { ACCENT },
                 if matches!(save, SaveStatus::Failed(_) | SaveStatus::Recovered(_)) {
                     ALERT
                 } else {
@@ -2566,7 +2971,18 @@ impl PageSurface {
             // readback and extra full-page allocation on its first GPU upload.
             None => (Surface::new_pixels(target, w, h)?, None),
         };
-        draw_bitmap(raster.dc, offset(bounds, -clip.left, -clip.top), &frame);
+        if bounds == clip
+            && raster.fits(frame.width, frame.height)
+            && let Some(pixels) = raster.pixels
+            && frame.pixels.len() == w as usize * h as usize * 4
+            && unsafe { GdiFlush() }.as_bool()
+        {
+            // PDFium and the mapped DIB are both top-down, tightly packed BGRA.
+            // Scaling and clipping still use the normal high-quality GDI path.
+            unsafe { std::ptr::copy_nonoverlapping(frame.pixels.as_ptr(), pixels.as_ptr(), frame.pixels.len()) };
+        } else {
+            draw_bitmap(raster.dc, offset(bounds, -clip.left, -clip.top), &frame);
+        }
         raster.revision += 1;
         Some(Self { frame, bounds, clip, raster, composite, ink_version: None, pan_raster: None })
     }
@@ -2850,6 +3266,47 @@ fn viewport_center(viewport: RECT) -> (f32, f32) {
     )
 }
 
+#[derive(Clone, Copy)]
+struct SceneTransition {
+    started: Option<Instant>,
+}
+
+impl SceneTransition {
+    fn opacity(self) -> u8 {
+        let progress = self.started.map_or(0.0, |start|
+            start.elapsed().as_secs_f32() / SCENE_TRANSITION_TIME.as_secs_f32());
+        Self::opacity_at(progress)
+    }
+
+    fn opacity_at(progress: f32) -> u8 {
+        let t = progress.clamp(0.0, 1.0);
+        // Keep the dissolve visible through the middle instead of revealing most
+        // of the page in the first few frames. Keep one compositing pass.
+        let eased = t * t * (3.0 - 2.0 * t);
+        ((1.0 - eased) * 235.0).round() as u8
+    }
+}
+
+fn document_changed(previous: Option<(u64, u32)>, next: PageKey, scores: &[ScoreInfo]) -> bool {
+    let Some((session, index)) = previous else { return true };
+    if session != next.session { return true; }
+    if index == next.index { return false; }
+    let source_for = |page| scores.iter().rev().find(|score| score.first_page <= page)
+        .map(|score| &score.source);
+    source_for(index) != source_for(next.index)
+}
+
+// Preserve the 1600 × 760 artwork ratio, including on narrow portrait screens.
+fn splash_bounds(viewport: RECT, max_width: i32) -> RECT {
+    let width = (viewport.right - viewport.left).max(0);
+    let height = (viewport.bottom - viewport.top).max(0);
+    let w = (width * 9 / 10).min(height * 9 / 10 * 40 / 19).min(max_width);
+    let h = w * 19 / 40;
+    let x = viewport.left + (width - w) / 2;
+    let y = viewport.top + (height - h) / 2;
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
+}
+
 fn fit(frame: &Frame, bounds: RECT) -> RECT {
     let width = bounds.right - bounds.left;
     let height = bounds.bottom - bounds.top;
@@ -3029,6 +3486,18 @@ thread_local! {
     static TEXT_FONTS: RefCell<TextFonts> = RefCell::default();
 }
 
+fn text_font(height: i32) -> HFONT {
+    TEXT_FONTS.with(|fonts| {
+        *fonts.borrow_mut().0.entry(height).or_insert_with(|| unsafe {
+            CreateFontW(
+                -height, 0, 0, 0, FW_MEDIUM.0 as i32, 0, 0, 0, DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                DEFAULT_PITCH.0 as u32, w!("Segoe UI"),
+            )
+        })
+    })
+}
+
 fn draw_text(
     dc: HDC,
     mut rect: RECT,
@@ -3048,26 +3517,8 @@ fn draw_text(
     }
     let mut utf16: Vec<u16> = label.encode_utf16().collect();
     unsafe {
-        let font_at = |height: i32| TEXT_FONTS.with(|fonts| {
-            *fonts.borrow_mut().0.entry(height).or_insert_with(|| CreateFontW(
-                -height,
-                0,
-                0,
-                0,
-                FW_MEDIUM.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                DEFAULT_PITCH.0 as u32,
-                w!("Segoe UI"),
-            ))
-        });
         let mut font_size = size;
-        let prior = SelectObject(dc, font_at(font_size).into());
+        let prior = SelectObject(dc, text_font(font_size).into());
         if fit {
             let mut extent = SIZE::default();
             let width = (rect.right - rect.left - 3).max(1);
@@ -3076,7 +3527,7 @@ fn draw_text(
                 && extent.cx > width
             {
                 font_size = (font_size * width / extent.cx).clamp(1, font_size - 1);
-                SelectObject(dc, font_at(font_size).into());
+                SelectObject(dc, text_font(font_size).into());
             }
         }
         SetTextColor(dc, color);
@@ -3429,6 +3880,25 @@ mod tests {
     }
 
     #[test]
+    fn full_page_copy_keeps_top_down_rgb_and_replaces_reused_pixels() {
+        let _drawing = canvas::Startup::new().unwrap();
+        let dc = unsafe { GetDC(None) };
+        let rect = RECT { right: 2, bottom: 2, ..Default::default() };
+        let make_frame = |pixels| Arc::new(Frame { width: 2, height: 2, pixels });
+        let page = PageSurface::new(dc, make_frame(vec![
+            1, 2, 3, 255, 4, 5, 6, 255,
+            7, 8, 9, 255, 10, 11, 12, 255,
+        ]), rect, rect, None).unwrap();
+        assert_eq!(rgb(&page.raster), [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]);
+        let bitmap = page.raster.bitmap;
+        let next = PageSurface::new(dc, make_frame(vec![88; 16]), rect, rect, Some(page)).unwrap();
+        assert_eq!(next.raster.bitmap, bitmap);
+        assert_eq!(rgb(&next.raster), [[88; 3]; 4]);
+        drop(next);
+        assert_ne!(unsafe { ReleaseDC(None, dc) }, 0);
+    }
+
+    #[test]
     fn offscreen_appends_keep_the_visible_texture_unchanged() {
         let _drawing = canvas::Startup::new().unwrap();
         let screen = unsafe { GetDC(None) };
@@ -3668,9 +4138,9 @@ mod tests {
             cache: HashMap::from([(fit_key, frame.clone()), (next, frame.clone()), (alias, frame.clone())]),
             store: Some(store), saver: Some(saver),
             scores: vec![
-                ScoreInfo { title: "Test".into(), source: source.clone(), first_page: 0, count: 2,
+                ScoreInfo { title: "Test".into(), retained: None, source: source.clone(), first_page: 0, count: 2,
                     pdf_start: 1, pdf_count: 2, entry: ScoreEntry::new(file.clone(), None) },
-                ScoreInfo { title: "Alias".into(), source, first_page: 2, count: 1,
+                ScoreInfo { title: "Alias".into(), retained: None, source, first_page: 2, count: 1,
                     pdf_start: 1, pdf_count: 2, entry: ScoreEntry::new(file, Some((1, 1))) },
             ],
             ..Reader::default()
@@ -3731,6 +4201,38 @@ mod tests {
         };
         text(dc, bounds, "", TEXT, 16);
         assert!(unsafe { DeleteDC(dc) }.as_bool());
+    }
+
+    #[test]
+    fn scene_transition_finishes_without_a_minimum_wait_for_the_content() {
+        let waiting = SceneTransition { started: None };
+        assert_eq!(waiting.opacity(), 235);
+        assert_eq!(SceneTransition::opacity_at(0.5), 118);
+        assert!(SceneTransition::opacity_at(0.25) > SceneTransition::opacity_at(0.75));
+        let elapsed = SceneTransition { started: Some(Instant::now() - SCENE_TRANSITION_TIME) };
+        assert_eq!(elapsed.opacity(), 0);
+        let key = PageKey { session: 8, index: 4, width: 800, height: 900 };
+        assert!(document_changed(None, key, &[]));
+        assert!(document_changed(Some((7, 4)), key, &[]));
+        assert!(!document_changed(Some((8, 4)), key, &[]));
+        assert!(!document_changed(Some((8, 3)), key, &[]));
+    }
+
+    #[test]
+    fn splash_art_fits_landscape_and_portrait_without_stretching() {
+        let _drawing = canvas::Startup::new().unwrap();
+        assert!(canvas::Bitmap::from_png(SPLASH_ART).is_some());
+        for (width, height) in [(1600, 900), (800, 1280), (600, 220), (1, 1)] {
+            let v = RECT { left: 10, top: 40, right: 10 + width, bottom: 40 + height };
+            let r = splash_bounds(v, 800);
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            assert!(r.left >= v.left && r.right <= v.right);
+            assert!(r.top >= v.top && r.bottom <= v.bottom);
+            assert!(w <= 800 && h == w * 19 / 40);
+            assert!((r.left - v.left - (v.right - r.right)).abs() <= 1);
+            assert!((r.top - v.top - (v.bottom - r.bottom)).abs() <= 1);
+        }
     }
 
     #[test]
@@ -3843,6 +4345,7 @@ mod tests {
         std::fs::write(&path, b"sample").unwrap();
         let (source, _) = ScoreFile::open(&path).unwrap();
         let score = |first_page, count, pdf_start| ScoreInfo {
+            retained: None,
             title: String::new(),
             source: source.clone(),
             first_page,

@@ -7,21 +7,24 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::fs::File;
-use std::io::{self, Seek};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows::Win32::Foundation::RECT;
+
+mod editable;
+pub(crate) use editable::read_owned_from;
 
 type EditResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 pub type Snapshots = HashMap<PathBuf, Arc<Vec<Mark>>>;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Bookmarks {
     pub entries: Vec<Bookmark>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Bookmark {
     pub title: String,
     pub page: Option<u32>,
@@ -414,12 +417,75 @@ pub fn finalize_original(
     let (_input, mut doc, changed) = prepare_export(source, store, bookmarks, Some(snapshots))?;
     if changed {
         store.publish_pdf(source, |file| save(&mut doc, file))?;
+        if bookmarks.is_some() {
+            let _ = std::fs::remove_file(store.bookmarks_path(source));
+        }
     }
     Ok(changed)
 }
 
+pub fn save_editable(
+    source: &ScoreFile,
+    destination: Option<&Path>,
+    store: &Store,
+    bookmarks: Option<&Bookmarks>,
+    snapshots: &Snapshots,
+) -> EditResult<bool> {
+    let (mut input, mut doc) = load_writable(source)?;
+    let changed = editable::write_pages(&mut doc, source, store, snapshots, false)? | bookmarks.is_some();
+    if let Some(bookmarks) = bookmarks {
+        bookmarks.write_pdf(&mut doc)?;
+    }
+    if changed { ensure_transparency(&mut doc); }
+    if let Some(destination) = destination {
+        if destination.canonicalize().ok().as_deref() == Some(&source.path) {
+            return Err(tr!("Scegli un nome diverso per la copia PDF.",
+                "Choose a different filename for the PDF copy.").into());
+        }
+        data::atomic_write(destination, |file| write_copy(&mut input, &mut doc, changed, file))?;
+    } else if changed {
+        store.publish_pdf(source, |file| save(&mut doc, file))?;
+        if bookmarks.is_some() {
+            let _ = std::fs::remove_file(store.bookmarks_path(source));
+        }
+    }
+    Ok(changed)
+}
+
+/// Save from the exact PDF instance opened in this session, never from a fresh path lookup.
+pub(crate) fn save_retained_copy(
+    retained: &data::RetainedPdf,
+    destination: &Path,
+    store: &Store,
+    bookmarks: Option<&Bookmarks>,
+) -> EditResult<()> {
+    let source = &retained.source;
+    let parent = destination.parent().ok_or("Missing destination folder")?.canonicalize()?;
+    let name = destination.file_name().ok_or("Missing destination filename")?;
+    let destination = parent.join(name);
+    if destination.to_string_lossy().eq_ignore_ascii_case(&source.path.to_string_lossy()) {
+        return Err(tr!("Scegli un nome diverso per la copia PDF.",
+            "Choose a different filename for the PDF copy.").into());
+    }
+    let version = retained.version()?;
+    let mut input = retained.reader();
+    let mut doc = Document::load_from(&mut input)?;
+    check_writable(&doc)?;
+    let changed = editable::write_pages(&mut doc, source, store, &Snapshots::new(), false)? | bookmarks.is_some();
+    if let Some(bookmarks) = bookmarks { bookmarks.write_pdf(&mut doc)?; }
+    if changed { ensure_transparency(&mut doc); }
+    data::atomic_write_new(&destination, |file| {
+        write_copy(&mut input, &mut doc, changed, file)?;
+        if retained.version()? != version {
+            return Err(io::Error::other("The PDF changed while saving the copy."));
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 fn write_copy(
-    input: &mut File,
+    input: &mut (impl io::Read + io::Seek),
     doc: &mut Document,
     changed: bool,
     file: &mut std::fs::File,
@@ -436,44 +502,47 @@ fn save(doc: &mut Document, file: &mut std::fs::File) -> io::Result<()> {
     doc.save_to(file).map(|_| ()).map_err(io::Error::other)
 }
 
+fn load_writable(source: &ScoreFile) -> EditResult<(File, Document)> {
+    let mut input = source.open_checked()?;
+    let doc = Document::load_from(&mut input)?;
+    check_writable(&doc)?;
+    Ok((input, doc))
+}
+
+fn check_writable(doc: &Document) -> EditResult<()> {
+    if doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
+        return Err(tr!("La scrittura dei PDF protetti non è disponibile.",
+            "Protected PDFs can't be updated.").into());
+    }
+    if doc.objects.values().filter_map(|obj| obj.as_dict().ok())
+        .any(|dict| dict.has(b"ByteRange") && dict.has(b"Contents"))
+    {
+        return Err(tr!("Non è possibile modificare un PDF con firma digitale.",
+            "Digitally signed PDFs can't be updated.").into());
+    }
+    Ok(())
+}
+
+fn ensure_transparency(doc: &mut Document) {
+    if doc.version.parse::<f32>().is_ok_and(|version| version < 1.4) {
+        doc.version = "1.4".into();
+    }
+}
+
 fn prepare_export(
     source: &ScoreFile,
     store: &Store,
     bookmarks: Option<&Bookmarks>,
     snapshots: Option<&Snapshots>,
 ) -> EditResult<(File, Document, bool)> {
-    let mut input = source.open_checked()?;
-    let mut doc = Document::load_from(&mut input)?;
-    if doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
-        return Err(tr!(
-            "La scrittura dei PDF protetti non è disponibile.",
-            "Protected PDFs can’t be updated."
-        )
-        .into());
-    }
+    let (input, mut doc) = load_writable(source)?;
     let mut changed = bookmarks.is_some();
     if let Some(bookmarks) = bookmarks {
         bookmarks.write_pdf(&mut doc)?;
     }
     if let Some(snapshots) = snapshots {
-        for (page, id) in doc.get_pages() {
-            let path = store.page_path(source, page - 1);
-            if let Some(marks) = snapshots.get(&path) {
-                changed |= !marks.is_empty();
-                append_layer(&mut doc, id, marks)?;
-            } else {
-                let (marks, _, _) = data::read_page::<Vec<Mark>>(&path)?;
-                changed |= !marks.is_empty();
-                append_layer(&mut doc, id, &marks)?;
-            }
-        }
-        if doc
-            .version
-            .parse::<f32>()
-            .is_ok_and(|version| version < 1.4)
-        {
-            doc.version = "1.4".into();
-        }
+        changed |= editable::write_pages(&mut doc, source, store, snapshots, true)?;
+        ensure_transparency(&mut doc);
     }
     Ok((input, doc, changed))
 }
@@ -506,40 +575,61 @@ fn page_box(doc: &Document, id: ObjectId, key: &[u8]) -> Option<[f32; 4]> {
         .then_some([a.min(c), b.min(d), a.max(c), b.max(d)])
 }
 
-fn append_layer(doc: &mut Document, id: ObjectId, marks: &[Mark]) -> EditResult<()> {
-    if marks.is_empty() {
-        return Ok(());
+struct PageGeometry {
+    limits: [f32; 4],
+    area: RECT,
+    matrix: [f32; 6],
+}
+
+impl PageGeometry {
+    fn new(doc: &Document, id: ObjectId) -> EditResult<Self> {
+        let [mut x0, mut y0, mut x1, mut y1] = page_box(doc, id, b"MediaBox").ok_or(tr!(
+            "Le dimensioni della pagina PDF non sono valide.",
+            "The PDF has invalid page dimensions."
+        ))?;
+        if let Some([a, b, c, d]) = page_box(doc, id, b"CropBox") {
+            (x0, y0, x1, y1) = (x0.max(a), y0.max(b), x1.min(c), y1.min(d));
+        }
+        let (w, h) = (x1 - x0, y1 - y0);
+        if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
+            return Err(tr!("L'area visibile del PDF è vuota.", "The PDF has an empty visible area.").into());
+        }
+        let rotation = inherited(doc, id, b"Rotate")
+            .and_then(|v| v.as_i64().ok()).unwrap_or(0).rem_euclid(360);
+        let (vw, vh) = if rotation % 180 == 0 { (w, h) } else { (h, w) };
+        let right = (vw / vw.max(vh) * 2600.0).round().max(1.0) as i32;
+        let bottom = (vh / vw.max(vh) * 2600.0).round().max(1.0) as i32;
+        let (rw, rh) = (right as f32, bottom as f32);
+        let matrix = match rotation {
+            90 => [0.0, h / rw, w / rh, 0.0, x0, y0],
+            180 => [-w / rw, 0.0, 0.0, h / rh, x1, y0],
+            270 => [0.0, -h / rw, -w / rh, 0.0, x1, y1],
+            _ => [w / rw, 0.0, 0.0, -h / rh, x0, y1],
+        };
+        Ok(Self {
+            limits: [x0, y0, x1, y1],
+            area: RECT { left: 0, top: 0, right, bottom },
+            matrix,
+        })
     }
-    let [mut x0, mut y0, mut x1, mut y1] = page_box(doc, id, b"MediaBox").ok_or(tr!(
-        "Le dimensioni della pagina PDF non sono valide.",
-        "The PDF has invalid page dimensions."
-    ))?;
-    if let Some([a, b, c, d]) = page_box(doc, id, b"CropBox") {
-        (x0, y0, x1, y1) = (x0.max(a), y0.max(b), x1.min(c), y1.min(d));
+
+    fn project(&self, x: f32, y: f32) -> [f32; 2] {
+        let x = x * self.area.right as f32;
+        let y = y * self.area.bottom as f32;
+        let [a, b, c, d, e, f] = self.matrix;
+        [a * x + c * y + e, b * x + d * y + f]
     }
-    let (w, h) = (x1 - x0, y1 - y0);
-    if w <= 0.0 || h <= 0.0 {
-        return Err(tr!(
-            "L’area visibile del PDF è vuota.",
-            "The PDF has an empty visible area."
-        )
-        .into());
+
+    fn clip(&self, [a, b, c, d]: [f32; 4]) -> [f32; 4] {
+        [a.max(self.limits[0]), b.max(self.limits[1]),
+            c.min(self.limits[2]), d.min(self.limits[3])]
     }
-    let rotation = inherited(doc, id, b"Rotate")
-        .and_then(|v| v.as_i64().ok())
-        .unwrap_or(0)
-        .rem_euclid(360);
-    let (vw, vh) = if rotation % 180 == 0 { (w, h) } else { (h, w) };
-    let right = (vw * 2600.0 / vw.max(vh)).round().max(1.0) as i32;
-    let bottom = (vh * 2600.0 / vw.max(vh)).round().max(1.0) as i32;
-    let (rw, rh) = (right as f32, bottom as f32);
-    let (a, b, c, d, e, f) = match rotation {
-        90 => (0.0, h / rw, w / rh, 0.0, x0, y0),
-        180 => (-w / rw, 0.0, 0.0, h / rh, x1, y0),
-        270 => (0.0, -h / rw, -w / rh, 0.0, x1, y1),
-        _ => (w / rw, 0.0, 0.0, -h / rh, x0, y1),
-    };
-    let mut content = format!("{a:.9} {b:.9} {c:.9} {d:.9} {e:.6} {f:.6} cm\n");
+}
+
+fn mark_form(page: &PageGeometry, bbox: Vec<Object>, marks: &[Mark]) -> EditResult<Stream> {
+    let [a, b, c, d, e, f] = page.matrix;
+    let mut content = format!("{a:.9} {b:.9} {c:.9} {d:.9} {e:.6} {f:.6} cm
+");
     let mut states = Dictionary::new();
     for mark in marks {
         let opacity = mark.opacity();
@@ -547,20 +637,8 @@ fn append_layer(doc: &mut Document, id: ObjectId, marks: &[Mark]) -> EditResult<
             format!("SD{opacity}"),
             dictionary! { "Type" => "ExtGState", "ca" => f32::from(opacity) / 255.0 },
         );
-        mark.append_pdf(
-            &mut content,
-            RECT {
-                left: 0,
-                top: 0,
-                right,
-                bottom,
-            },
-        )?;
+        mark.append_pdf(&mut content, page.area)?;
     }
-    let bbox = [x0, y0, x1, y1]
-        .into_iter()
-        .map(Object::Real)
-        .collect::<Vec<_>>();
     let mut form = Stream::new(
         dictionary! {
             "Type" => "XObject", "Subtype" => "Form",
@@ -569,6 +647,16 @@ fn append_layer(doc: &mut Document, id: ObjectId, marks: &[Mark]) -> EditResult<
         content.into_bytes(),
     );
     form.compress()?;
+    Ok(form)
+}
+
+fn append_layer(doc: &mut Document, id: ObjectId, marks: &[Mark]) -> EditResult<()> {
+    if marks.is_empty() {
+        return Ok(());
+    }
+    let page = PageGeometry::new(doc, id)?;
+    let bbox = page.limits.into_iter().map(Object::Real).collect();
+    let form = mark_form(&page, bbox, marks)?;
     let form_id = doc.add_object(form);
     let mut resources = inherited(doc, id, b"Resources")
         .and_then(|obj| obj.as_dict().ok())

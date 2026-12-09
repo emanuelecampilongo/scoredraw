@@ -125,7 +125,7 @@ impl Reader {
     }
 
     pub(super) fn reveal_utilities(&mut self, hwnd: HWND) {
-        if self.total == 0 || self.page_grid_open() {
+        if self.visible.is_none() || self.page_grid_open() {
             return;
         }
         self.utilities_activity = Some(Instant::now());
@@ -180,12 +180,24 @@ impl Reader {
                 let cards = self.cards(&layout);
                 let Some(card) = cards.iter().rev().find(|card| (!card.dock || self.overlay.utilities) && card.opacity > 0.04 && inside(card.rect, at)) else {
                     if self.chrome_menu.take().is_some() {
-                        self.overlay.grab = Some(overlay::Grab::dismiss(id, at));
+                        // Give the radial menu this same contact, but do not pass it
+                        // through to the score (which could leave an accidental mark).
+                        if self.page_grid_open() || !self.radial_input(hwnd, msg, id, at) {
+                            self.overlay.grab = Some(overlay::Grab::dismiss(id, at));
+                        }
                         repaint(hwnd);
                         return true;
                     }
                     return false;
                 };
+                if self.chrome_menu.is_some()
+                    && self.chrome_cards_for(&layout, self.chrome_menu).all(|menu| !inside(menu.rect, at))
+                {
+                    // The click belongs to the underlying toolbar or panel. Keep its
+                    // normal grab so release executes the command without a second click.
+                    self.chrome_menu = None;
+                    repaint(hwnd);
+                }
                 if !card.interactive {
                     self.overlay.grab = Some(overlay::Grab::dismiss(id, at));
                     return true;
@@ -201,14 +213,7 @@ impl Reader {
                 } else if card.favorite_clip.is_some_and(|clip| inside(clip, at)) {
                     grab.favorite_scroll = Some((self.overlay.favorite_scroll, card.scale));
                 }
-                if self.chrome_menu.is_some()
-                    && self
-                        .chrome_card(&layout)
-                        .is_some_and(|menu| !inside(menu.rect, at))
-                {
-                    self.chrome_menu = None;
-                    grab = overlay::Grab::dismiss(id, at);
-                }
+
                 self.overlay.grab = Some(grab);
                 if let Some(slider) = grab.slider {
                     self.slider_original =
@@ -281,7 +286,7 @@ impl Reader {
     }
 
     pub(super) fn cards(&self, layout: &Layout) -> Vec<overlay::Card> {
-        if self.page_grid_open() { return self.chrome_card(layout).into_iter().collect(); }
+        if self.page_grid_open() { return self.chrome_cards_for(layout, self.chrome_menu).collect(); }
         let page_indicator = self.current_score().map_or_else(String::new, |s| {
             format!("{} / {}", s.pdf_page(self.selected) + 1, s.pdf_count)
         });
@@ -329,7 +334,8 @@ impl Reader {
                 zoom: self.view.zoom(),
                 tap: self.settings.tap_turn,
                 language: self.settings.language,
-                page_loaded: self.total > 0,
+                startup_behavior: self.settings.startup_behavior,
+                page_loaded: self.reader_chrome_visible(),
                 page_indicator,
                 undo: self.can_undo(),
                 redo: self.can_redo(),
@@ -358,15 +364,19 @@ impl Reader {
                     .is_some_and(|entry| entry.depth < 127),
             },
         );
+        // The dock remains visible during a switch, but its old-page targets don't act.
+        if self.visible.is_none() {
+            for card in &mut cards {
+                if card.dock { card.interactive = false; }
+            }
+        }
         if self.store_update_available
             && !self.performing()
             && let Some(banner) = overlay::Card::store_update(layout.viewport, layout.scale)
         {
             cards.insert(0, banner);
         }
-        if let Some(card) = chrome {
-            cards.push(card);
-        }
+        cards.extend(self.chrome_cards_for(layout, self.chrome_menu));
         cards
     }
 
@@ -374,7 +384,22 @@ impl Reader {
         match event {
             Event::Command(command) => self.command(hwnd, command),
             Event::Sheet(sheet) => self.open_sheet(hwnd, sheet),
+            Event::Annotations => {
+                self.chrome_menu = Some(chrome::Menu::Annotations);
+                repaint(hwnd);
+            },
+            Event::SavePdf(copy) => {
+                let _ = unsafe { PostMessageW(Some(hwnd), annotations::SAVE, WPARAM(usize::from(copy)), LPARAM(0)) };
+            }
+            Event::ToggleAnnotations => self.toggle_annotations(hwnd),
+            Event::FlattenAnnotations => post(hwnd, annotations::FLATTEN),
+            Event::DeleteAnnotations => post(hwnd, annotations::DELETE),
             Event::CloseDrawer => self.close_drawer(hwnd),
+            Event::SelectDocument(index) => self.select_document(hwnd, index),
+            Event::DocumentMenuStep(offset) => {
+                self.workspace.menu_start = self.workspace.menu_start.saturating_add_signed(offset);
+                self.chrome_menu = Some(chrome::Menu::Documents);
+            }
             Event::ResetZoom => {
                 self.overlay.zoom_slider = false;
                 self.close_drawer(hwnd);
@@ -388,7 +413,7 @@ impl Reader {
                     self.go_to(hwnd, page);
                 }
             }
-            Event::About => self.open_sheet(hwnd, Sheet::About),
+            Event::About => post(hwnd, SHOW_ABOUT),
             Event::DeleteShape => self.delete_shape(hwnd),
             Event::ToggleTap => {
                 let settings = Settings {
@@ -396,6 +421,11 @@ impl Reader {
                     ..self.settings
                 };
                 self.commit_settings(hwnd, settings);
+            }
+            Event::StartupBehavior(startup_behavior) => {
+                if startup_behavior != self.settings.startup_behavior {
+                    self.commit_settings(hwnd, Settings { startup_behavior, ..self.settings });
+                }
             }
             Event::Language(language) => {
                 if self.settings.language != language {
@@ -446,7 +476,7 @@ impl Reader {
                     "Couldn’t create the shortcut · {error}"
                 )),
             },
-            Event::OpenStore => store_update::open_listing(hwnd),
+            Event::OpenStore => drafts::CloseTarget::StoreUpdate.post(hwnd),
             Event::DismissStoreUpdate => self.store_update_available = false,
             Event::AddFavorite => self.save_favorite(hwnd, None),
             Event::DeleteFavorite(index) => self.save_favorite(hwnd, Some(index)),
@@ -461,20 +491,10 @@ impl Reader {
                     }
                 }
             }
+            Event::ShowHome => self.go_workspace_home(hwnd),
             Event::CloseDocument => self.close_document(hwnd),
             Event::CustomColor => post(hwnd, OPEN_PREFERENCES),
-            Event::Licenses => post(hwnd, SHOW_ABOUT),
             Event::Feedback => post(hwnd, SHOW_FEEDBACK),
-            Event::Website(url) => unsafe {
-                windows::Win32::UI::Shell::ShellExecuteW(
-                    Some(hwnd),
-                    w!("open"),
-                    &HSTRING::from(url),
-                    None,
-                    None,
-                    SW_SHOWNORMAL,
-                );
-            },
             Event::AudioToggle(slot) => {
                 self.sound.toggle(slot, self.settings);
                 unsafe { SetTimer(Some(hwnd), AUDIO_TIMER, 33, None) };
@@ -515,7 +535,7 @@ impl Reader {
                 );
             }
             Event::Color(_) | Event::Width(_) | Event::Opacity(_) => self.update_style(hwnd, event),
-            Event::Advanced => self.open_sheet(hwnd, Sheet::Preferences),
+            Event::Advanced => post(hwnd, OPEN_SETTINGS),
         }
         repaint(hwnd);
     }
@@ -810,17 +830,22 @@ impl Reader {
             );
             return false;
         }
-        let Some((store, source)) = self.store.as_ref().zip(self.bookmark_source.as_ref()) else {
+        if self.bookmarks.as_ref() == Some(&bookmarks) { return true; }
+        let Some((store, source)) = self.store.as_ref().zip(self.bookmark_source.clone()) else {
             return false;
         };
-        match crate::data::write_json(&store.bookmarks_path(source), &bookmarks) {
+        let current = self.current_score().filter(|score| score.source == source);
+        let valid = current.and_then(|score| score.retained.as_ref())
+            .map_or_else(|| source.open_checked().map(drop), |held| held.verify());
+        match valid.and_then(|_| crate::data::write_json(&store.bookmarks_path(&source), &bookmarks)) {
             Ok(()) => {
                 self.bookmark_status = trf!(
-                    "{} · modifiche salvate",
-                    "{} · changes saved",
+                    "{} · bozza salvata",
+                    "{} · draft saved",
                     bookmark_count(bookmarks.entries.len())
                 );
                 self.bookmarks = Some(bookmarks);
+                self.mark_document_dirty(hwnd, source);
                 true
             }
             Err(error) => {
@@ -862,9 +887,13 @@ impl Reader {
             self.original_export = false;
             match result {
                 Ok(result) => {
-                    let close = self.close_after_export && result.failed.is_empty();
+                    let close = self.close_after_export.filter(|_| result.failed.is_empty());
+                    if result.target.is_original() {
+                        for path in &result.written { self.cleared_draft(path); }
+                        self.forget_published_pdfs(&result.written);
+                    }
                     if result.target.is_original()
-                        && !close
+                        && close.is_none()
                         && self
                             .scores
                             .iter()
@@ -875,20 +904,13 @@ impl Reader {
                             .iter()
                             .map(|score| score.entry.clone())
                             .collect();
-                        let selected = self.selected;
-                        let concert = self.concert;
-                        let session = self.session;
-                        self.open_entries(hwnd, files, false);
-                        if self.session != session {
-                            self.concert = concert;
-                            self.resume_page = Some(selected);
-                        }
+                        self.reload_entries(hwnd, files, self.selected);
                     }
                     if !result.failed.is_empty() {
                         self.export_report = Some(result.failure_report());
                         post(hwnd, SHOW_EXPORT_REPORT);
-                    } else if close {
-                        post(hwnd, WM_CLOSE);
+                    } else if let Some(target) = close {
+                        target.post(hwnd);
                     } else {
                         self.notify(hwnd, result.success_message());
                     }
@@ -901,15 +923,58 @@ impl Reader {
                     ),
                 ),
             }
-            self.close_after_export = false;
+            self.close_after_export = None;
         }
         repaint(hwnd);
     }
 
     pub(super) fn notify(&mut self, hwnd: HWND, message: String) {
-        self.toast = Some(message);
-        unsafe { SetTimer(Some(hwnd), TOAST_TIMER, 6500, None) };
-        repaint(hwnd);
+        self.notify_for(hwnd, message, 6500);
+    }
+
+    pub(super) fn notify_for(&mut self, hwnd: HWND, message: String, milliseconds: u32) {
+        let now = Instant::now();
+        let duration = Duration::from_millis(milliseconds.into());
+        if let Some(toast) = self.toast.as_mut().filter(|toast| toast.opacity(now) > 0) {
+            if toast.interrupted.is_none() {
+                toast.interrupted = Some((now, toast.opacity(now)));
+            }
+            toast.queued = Some((message, duration));
+        } else {
+            self.toast = Some(Toast::new(message, duration, now));
+        }
+        let _ = unsafe { SetTimer(Some(hwnd), TOAST_TIMER, 16, None) };
+        self.repaint_toast(hwnd);
+    }
+
+    pub(super) fn tick_toast(&mut self, hwnd: HWND) {
+        let now = Instant::now();
+        let mut next = None;
+        if let Some(toast) = self.toast.as_mut() {
+            if let Some(delay) = toast.next_tick(now) {
+                let _ = unsafe { SetTimer(Some(hwnd), TOAST_TIMER, delay, None) };
+                self.repaint_toast(hwnd);
+                return;
+            }
+            next = toast.queued.take().map(|(message, duration)| Toast::new(message, duration, now));
+        }
+        self.toast = next;
+        if self.toast.is_some() {
+            let _ = unsafe { SetTimer(Some(hwnd), TOAST_TIMER, 16, None) };
+        } else {
+            let _ = unsafe { KillTimer(Some(hwnd), TOAST_TIMER) };
+        }
+        self.repaint_toast(hwnd);
+    }
+
+    fn repaint_toast(&self, hwnd: HWND) {
+        let layout = Layout::new(hwnd, self.fullscreen.is_some());
+        let v = layout.viewport;
+        let bottom = v.bottom - layout.px(148);
+        let half_width = layout.px(262);
+        let mid = v.left + (v.right - v.left) / 2;
+        repaint_rect(hwnd, RECT { left: v.left.max(mid - half_width), right: v.right.min(mid + half_width),
+            top: v.top.max(bottom - layout.px(124)), bottom: bottom + 1 });
     }
 
     pub(super) fn repaint_audio(&self, hwnd: HWND, layout: &Layout) {
@@ -938,12 +1003,7 @@ impl Reader {
 
     pub(super) fn draw_overlays(&self, dc: HDC, layout: &Layout, damage: RECT) {
         let mut cards = self.cards(layout);
-        if self.chrome_menu.is_none()
-            && let Some(menu) = self.chrome_visual
-            && let Some(card) = self.chrome_card_for(layout, menu)
-        {
-            cards.push(card);
-        }
+        if self.chrome_menu.is_none() { cards.extend(self.chrome_cards_for(layout, self.chrome_visual)); }
         for card in cards {
             let damage = if card.drawer {
                 let Some(clip) = intersect(layout.viewport, damage) else { continue };
@@ -995,7 +1055,7 @@ impl Reader {
                 with_clip(dc, clip, || {
                 if matches!(control.event, Event::BookmarkSelect(_)) {
                     if hot || control.active {
-                        rounded(dc, control.rect, if control.active { blend_color(PANEL, ACCENT, 17) } else { SURFACE }, px(8.0));
+                        rounded(dc, control.rect, if control.active { blend_color(PANEL, ACCENT, if hot { 28 } else { 17 }) } else { SURFACE }, px(8.0));
                     }
                     text_left(dc, RECT { left: control.rect.left + px(7.0), right: card.rect.right - px(60.0), ..control.rect },
                         &control.text, if control.active { ACCENT } else { TEXT }, px(14.0));
@@ -1004,10 +1064,10 @@ impl Reader {
                         icons::draw(dc, icon, control.rect, 16.0 * card.scale, if hot { ACCENT } else { MUTED });
                     }
                 } else if let Some(color) = control.color {
-                    if control.active {
-                        rounded(dc, control.rect, ACCENT, px(19.0));
+                    if control.active || hot {
+                        rounded(dc, control.rect, if hot { TEXT } else { ACCENT }, px(19.0));
                     }
-                    let margin = if control.active { 4 } else { 2 };
+                    let margin = if control.active || hot { px(3.0).max(2) } else { px(2.0).max(1) };
                     let rect = RECT {
                         left: control.rect.left + margin,
                         top: control.rect.top + margin,
@@ -1024,8 +1084,13 @@ impl Reader {
                             icon_button(dc, control.rect, icon, control.enabled, card.scale);
                         }
                     } else {
-                        let foreground = if control.enabled { TEXT } else { MUTED };
-                        if control.enabled {
+                        let current_document = control.active && matches!(control.event, Event::SelectDocument(_));
+                        let foreground = if current_document { BACKGROUND } else if control.enabled { TEXT } else { MUTED };
+                        if current_document {
+                            rounded(dc, control.rect, if hot { blend_color(ACCENT, TEXT, 25) } else { ACCENT }, px(16.0));
+                            icons::draw(dc, Glyph::Check, RECT { left: control.rect.right - px(32.0),
+                                right: control.rect.right - px(8.0), ..control.rect }, 16.0 * card.scale, foreground);
+                        } else if control.enabled {
                             rounded(dc, control.rect, if hot { blend_color(SURFACE, ACCENT, 15) } else { SURFACE }, px(16.0));
                         }
                         let glyph = RECT {
@@ -1038,19 +1103,21 @@ impl Reader {
                             dc,
                             RECT {
                                 left: control.rect.left + px(46.0),
-                                right: control.rect.right - px(8.0),
+                                right: control.rect.right - px(if current_document { 38.0 } else { 8.0 }),
                                 ..control.rect
                             },
                             &control.text,
-                            foreground,
+                            if control.enabled { foreground } else { DISABLED_TEXT },
                             px(14.0),
                         );
                     }
                 } else if !control.enabled {
-                    text(dc, control.rect, &control.text, MENU_BORDER, px(14.0));
-                } else if hot && !control.active {
-                    rounded(dc, control.rect, blend_color(SURFACE, ACCENT, 15), px(19.0));
-                    text(dc, control.rect, &control.text, TEXT, px(14.0));
+                    text(dc, control.rect, &control.text, DISABLED_TEXT, px(14.0));
+                } else if hot {
+                    let (fill, ink) = if control.active { (blend_color(ACCENT, TEXT, 25), BACKGROUND) }
+                        else { (blend_color(SURFACE, ACCENT, 15), TEXT) };
+                    rounded(dc, control.rect, fill, px(19.0));
+                    text(dc, control.rect, &control.text, ink, px(14.0));
                 } else {
                     button(dc, control.rect, &control.text, control.active, card.scale);
                 }
@@ -1107,17 +1174,152 @@ impl Reader {
             }
             });
         }
-        if let Some(message) = &self.toast {
-            let area = RECT {
-                left: layout.viewport.left + layout.px(16),
-                right: layout.viewport.right - layout.px(66),
-                top: layout.viewport.bottom - layout.px(188),
-                bottom: layout.viewport.bottom - layout.px(148),
-            };
-            rounded(dc, area, PANEL, layout.px(18));
-            text(dc, area, message, TEXT, layout.px(14));
+        if let Some(toast) = &self.toast {
+            draw_toast(dc, layout, damage, &toast.message, toast.opacity(Instant::now()));
         }
     }
+}
+
+const TOAST_FADE_IN: Duration = Duration::from_millis(180);
+const TOAST_FADE_OUT: Duration = Duration::from_millis(260);
+const TOAST_REPLACE: Duration = Duration::from_millis(140);
+
+pub(super) struct Toast {
+    message: String,
+    started: Instant,
+    hold: Duration,
+    interrupted: Option<(Instant, u8)>,
+    queued: Option<(String, Duration)>,
+}
+
+impl Toast {
+    fn new(message: String, hold: Duration, started: Instant) -> Self {
+        Self { message, started, hold, interrupted: None, queued: None }
+    }
+
+    fn opacity(&self, now: Instant) -> u8 {
+        let ease = |elapsed: Duration, duration: Duration| {
+            let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let elapsed = now.saturating_duration_since(self.started);
+        let opacity = if let Some((at, from)) = self.interrupted {
+            f32::from(from) * (1.0 - ease(now.saturating_duration_since(at), TOAST_REPLACE))
+        } else if elapsed < TOAST_FADE_IN {
+            255.0 * ease(elapsed, TOAST_FADE_IN)
+        } else {
+            255.0 * (1.0 - ease(elapsed.saturating_sub(TOAST_FADE_IN + self.hold), TOAST_FADE_OUT))
+        };
+        opacity.round() as u8
+    }
+
+    fn next_tick(&self, now: Instant) -> Option<u32> {
+        if let Some((at, _)) = self.interrupted {
+            return (now.saturating_duration_since(at) < TOAST_REPLACE).then_some(16);
+        }
+        let elapsed = now.saturating_duration_since(self.started);
+        let fade_out = TOAST_FADE_IN + self.hold;
+        if elapsed < TOAST_FADE_IN { Some(16) }
+        else if elapsed < fade_out { Some((fade_out - elapsed).as_millis().max(1) as u32) }
+        else if elapsed < fade_out + TOAST_FADE_OUT { Some(16) }
+        else { None }
+    }
+}
+
+const TOAST_FILL: COLORREF = COLORREF(0x00E1E7E4); // #E4E7E1
+const TOAST_BORDER: COLORREF = COLORREF(0x00707972); // #727970
+const TOAST_TEXT: COLORREF = COLORREF(0x00202823); // #232820
+const TOAST_OPACITY: u8 = 224;
+
+fn draw_toast(dc: HDC, layout: &Layout, damage: RECT, message: &str, opacity: u8) {
+    if opacity == 0 { return; }
+    let v = layout.viewport;
+    let size = layout.px(14).max(1);
+    let padx = layout.px(18);
+    let pady = layout.px(10);
+    let line_height = layout.px(20).max(1);
+    let limit = layout.px(520).min(v.right - v.left - layout.px(28)) - 2 * padx;
+    let bottom = v.bottom - layout.px(148);
+    let max_lines = ((bottom - v.top - layout.px(12) - 2 * pady) / line_height).min(5);
+    if limit <= 0 || max_lines <= 0 { return; }
+    let native = canvas::native::current(dc);
+    let prior = native.is_none().then(|| unsafe { SelectObject(dc, text_font(size).into()) });
+    let measure = |line: &str| {
+        if let Some(width) = native.as_ref().and_then(|context| context.text_width(line, size)) {
+            return width + layout.px(3).max(1);
+        }
+        let wide = line.encode_utf16().collect::<Vec<_>>();
+        let mut extent = SIZE::default();
+        if unsafe { GetTextExtentPoint32W(dc, &wide, &mut extent) }.as_bool() { extent.cx }
+        else { wide.len() as i32 * size }
+    };
+    let mut lines = Vec::new();
+    for paragraph in message.lines() {
+        if measure(paragraph) <= limit {
+            lines.push(paragraph.to_owned());
+            continue;
+        }
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let next = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
+            if !line.is_empty() && measure(&next) > limit {
+                lines.push(std::mem::take(&mut line));
+                line.push_str(word);
+            } else {
+                line = next;
+            }
+        }
+        lines.push(line);
+    }
+    if lines.len() > max_lines as usize {
+        let tail = lines.drain(max_lines as usize - 1..).collect::<Vec<_>>().join(" ");
+        lines.push(tail);
+    }
+    let width = lines.iter().map(|line| measure(line)).max().unwrap_or(0).min(limit) + 2 * padx;
+    if let Some(prior) = prior { unsafe { SelectObject(dc, prior); } }
+    if lines.is_empty() { return; }
+    let left = v.left + (v.right - v.left - width) / 2;
+    let top = bottom - line_height * lines.len() as i32 - 2 * pady;
+    let area = RECT { left, top, right: left + width, bottom };
+    let Some(clip) = intersect(area, damage) else { return };
+    with_clip(dc, clip, || {
+        let layer = native.as_ref().filter(|_| opacity < 255);
+        if let Some(context) = layer {
+            context.push_opacity(clip, f32::from(opacity) / 255.0);
+        }
+        let w = clip.right - clip.left;
+        let h = clip.bottom - clip.top;
+        let background = if opacity < 255 && layer.is_none() {
+            let Some(surface) = Surface::new(dc, w, h) else { return };
+            if unsafe { BitBlt(surface.dc, 0, 0, w, h, Some(dc), clip.left, clip.top, SRCCOPY) }.is_err() { return; }
+            Some(surface)
+        } else { None };
+        let radius = layout.px(18);
+        let edge = (1.4 * layout.scale).max(1.0);
+        let painted = Canvas::new(dc).is_some_and(|canvas|
+            canvas.bordered_round_rectangle(area, radius, canvas::argb(TOAST_FILL, TOAST_OPACITY),
+                canvas::argb(TOAST_BORDER, 255), edge));
+        if !painted {
+            let inset = edge.ceil() as i32;
+            rounded(dc, area, TOAST_BORDER, radius);
+            rounded(dc, RECT { left: area.left + inset, top: area.top + inset,
+                right: area.right - inset, bottom: area.bottom - inset },
+                TOAST_FILL, radius.saturating_sub(2 * inset));
+        }
+        for (i, line) in lines.iter().enumerate() {
+            let top = area.top + pady + line_height * i as i32;
+            text(dc, RECT { left: area.left + padx, top, right: area.right - padx,
+                bottom: top + line_height }, line, TOAST_TEXT, size);
+        }
+        if let Some(context) = layer {
+            context.pop_opacity();
+        } else if let Some(background) = background {
+            unsafe {
+                let _ = AlphaBlend(dc, clip.left, clip.top, w, h, background.dc, 0, 0, w, h,
+                    BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255 - opacity, ..Default::default() });
+            }
+        }
+    });
 }
 
 fn draw_slider(dc: HDC, slider: Slider, scale: f32) {
@@ -1239,7 +1441,72 @@ fn draw_meter(dc: HDC, rect: RECT, meter: overlay::Meter, scale: f32) {
     }
 }
 
-pub(super) fn show_licenses(hwnd: HWND) {
+pub(super) fn show_about(owner: HWND) {
+    use crate::dialog::{
+        ABOUT_APP_SITE, ABOUT_AUTHOR_SITE, ABOUT_COPY_VERSION, ABOUT_SOURCE, ABOUT_VERSION_LABEL, Control, EditField,
+    };
+    const VERSION_FIELD: EditField = EditField { id: ABOUT_VERSION_LABEL, bounds: [16, 28, 104, 22] };
+    unsafe extern "system" fn command(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+        if msg == WM_ERASEBKGND {
+            crate::dialog::field_background(hwnd, HDC(wp.0 as _), &[VERSION_FIELD]);
+            return 1;
+        }
+        if msg == WM_LBUTTONDOWN && crate::dialog::field_focus(hwnd, lp, &[VERSION_FIELD]) {
+            return 1;
+        }
+        if msg == WM_INITDIALOG {
+            if let Ok(close) = unsafe { GetDlgItem(Some(hwnd), 1) } {
+                let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(close)) };
+                return 0; // Initial focus belongs to Close, not to the small Copy action.
+            }
+            return 1;
+        }
+        if msg == WM_CLOSE || msg == WM_COMMAND && matches!(wp.0 as u16, 1 | 2) {
+            let _ = unsafe { EndDialog(hwnd, 0) };
+            return 1;
+        }
+        if msg != WM_COMMAND { return 0; }
+        let url = match wp.0 as u16 {
+            ABOUT_APP_SITE => tr!(
+                "https://emanuelecampilongo.com/software/scoredraw/",
+                "https://emanuelecampilongo.com/en/software/scoredraw/"
+            ),
+            ABOUT_SOURCE => "https://github.com/emanuelecampilongo/scoredraw",
+            ABOUT_AUTHOR_SITE => "https://emanuelecampilongo.com",
+            ABOUT_COPY_VERSION => {
+                let version = startup::version_label().trim_start_matches('v');
+                let copied = crate::dialog::copy_text(hwnd, version).is_ok();
+                notify_copy(hwnd, CopyNotice::Version, copied);
+                return 1;
+            }
+            13 => { show_licenses(hwnd); return 1; }
+            _ => return 0,
+        };
+        unsafe {
+            windows::Win32::UI::Shell::ShellExecuteW(Some(hwnd), w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);
+        }
+        1
+    }
+    let version = format!("{} {}", tr!("Versione", "Version"), startup::version_label().trim_start_matches('v'));
+    let controls = [
+        Control::label(101, [16, 14, 150, 13], "ScoreDraw"),
+        VERSION_FIELD.control(&version, ES_READONLY as u32),
+        Control::button(ABOUT_COPY_VERSION, [124, 29, 22, 20], tr!("Copia numero di versione", "Copy version number")),
+        Control::button(ABOUT_APP_SITE, [172, 14, 31, 25], tr!("Sito di ScoreDraw", "ScoreDraw website")),
+        Control::button(ABOUT_SOURCE, [208, 14, 31, 25], tr!("Codice sorgente su GitHub", "Source code on GitHub")),
+        Control::label(102, [16, 65, 150, 14], tr!("Sviluppato da Emanuele Campilongo", "Developed by Emanuele Campilongo")),
+        Control::button(ABOUT_AUTHOR_SITE, [172, 57, 31, 25], tr!("Sito dell’autore", "Author's website")),
+        Control::button(13, [16, 103, 117, 25], tr!("Crediti e licenze", "Credits and licenses")),
+        Control::button(1, [168, 103, 71, 25], tr!("Chiudi", "Close")),
+    ];
+    if let Err(error) = crate::dialog::show(owner, tr!("Informazioni su ScoreDraw", "About ScoreDraw"),
+        [255, 143], &controls, Some(command), LPARAM(0))
+    {
+        show_startup_error(&error);
+    }
+}
+
+fn show_licenses(hwnd: HWND) {
     let license = include_str!("../../LICENSE")
         .lines()
         .collect::<Vec<_>>()
@@ -1409,9 +1676,17 @@ impl Finalized {
 }
 
 pub(super) fn export_dialog(hwnd: HWND, state: &RefCell<Reader>, store: &Store) {
+    export_scope_dialog(hwnd, state, store, true);
+}
+
+pub(super) fn export_annotations_dialog(hwnd: HWND, state: &RefCell<Reader>, store: &Store) {
+    export_scope_dialog(hwnd, state, store, false);
+}
+
+fn export_scope_dialog(hwnd: HWND, state: &RefCell<Reader>, store: &Store, allow_setlist: bool) {
     let (source, setlist) = {
         let mut app = state.borrow_mut();
-        if app.exporting.is_some() {
+        if app.exporting.is_some() || app.annotation_job.is_some() {
             app.notify(
                 hwnd,
                 tr!(
@@ -1432,7 +1707,7 @@ pub(super) fn export_dialog(hwnd: HWND, state: &RefCell<Reader>, store: &Store) 
         if !app.save_ink(hwnd) {
             return;
         }
-        let setlist: Vec<_> = if app.concert {
+        let setlist: Vec<_> = if allow_setlist && app.concert {
             let mut seen = std::collections::HashSet::new();
             app.scores
                 .iter()
@@ -1530,7 +1805,7 @@ pub(super) fn export_dialog(hwnd: HWND, state: &RefCell<Reader>, store: &Store) 
     }
 }
 
-fn choose_destination(hwnd: HWND, file: Option<&str>) -> Result<Option<PathBuf>> {
+pub(super) fn choose_destination(hwnd: HWND, file: Option<&str>) -> Result<Option<PathBuf>> {
     use windows::Win32::UI::Shell::{FOS_PICKFOLDERS, IFileDialog};
 
     unsafe {
@@ -1648,5 +1923,109 @@ pub(super) fn bookmark_dialog(hwnd: HWND, state: &RefCell<Reader>) {
         }
         Ok(None) => {}
         Err(error) => show_startup_error(&error),
+    }
+}
+
+pub(super) fn settings_dialog(hwnd: HWND, state: &RefCell<Reader>) {
+    let initial = state.borrow().settings;
+    let result = crate::dialog::settings(hwnd, crate::dialog::SettingsOptions {
+        language: initial.language,
+        startup_behavior: initial.startup_behavior,
+        tap_turn: initial.tap_turn,
+        recent_open_last_page: initial.recent_open_last_page,
+    });
+    let mut app = state.borrow_mut();
+    let (choice, action) = match result {
+        Ok(Some(choices)) => choices,
+        Ok(None) => return,
+        Err(error) => {
+            app.notify(hwnd, trf!("Impossibile aprire le preferenze: {error}",
+                "Couldn't open settings: {error}"));
+            // Preserve a usable settings UI if the native dialog cannot be created.
+            app.open_sheet(hwnd, Sheet::Preferences);
+            repaint(hwnd);
+            return;
+        }
+    };
+    let changed = choice.language != initial.language
+        || choice.startup_behavior != initial.startup_behavior
+        || choice.tap_turn != initial.tap_turn
+        || choice.recent_open_last_page != initial.recent_open_last_page;
+    let updated = Settings {
+        language: choice.language,
+        startup_behavior: choice.startup_behavior,
+        tap_turn: choice.tap_turn,
+        recent_open_last_page: choice.recent_open_last_page,
+        ..app.settings
+    };
+    if changed && !app.commit_settings(hwnd, updated) {
+        return;
+    }
+    if choice.language != initial.language {
+        crate::language::apply(choice.language);
+    }
+    match action {
+        crate::dialog::SettingsAction::None => {}
+        crate::dialog::SettingsAction::DefaultPdf => app.event(hwnd, Event::DefaultPdf),
+        crate::dialog::SettingsAction::DesktopShortcut => app.event(hwnd, Event::DesktopShortcut),
+    }
+    repaint(hwnd);
+}
+
+
+#[cfg(test)]
+mod toast_tests {
+    use super::*;
+
+    #[test]
+    fn toast_fades_in_holds_fades_out_and_fades_before_replacement() {
+        let now = Instant::now();
+        let mut toast = Toast::new("Saved".into(), Duration::from_secs(2), now);
+        let at = |ms| now + Duration::from_millis(ms);
+        assert_eq!(toast.opacity(now), 0);
+        assert_eq!(toast.opacity(at(90)), 128);
+        assert_eq!(toast.opacity(at(180)), 255);
+        assert_eq!(toast.next_tick(at(180)), Some(2000));
+        assert_eq!(toast.opacity(at(2310)), 128);
+        assert_eq!(toast.opacity(at(2440)), 0);
+        assert_eq!(toast.next_tick(at(2440)), None);
+        toast.interrupted = Some((at(90), toast.opacity(at(90))));
+        assert_eq!(toast.opacity(at(160)), 64);
+        assert_eq!(toast.opacity(at(230)), 0);
+        assert_eq!(toast.next_tick(at(230)), None);
+    }
+
+    #[test]
+    fn short_toast_is_compact_and_tints_the_page_without_hiding_it() {
+        let _canvas = canvas::Startup::new().unwrap();
+        let screen = unsafe { GetDC(None) };
+        let surface = Surface::new(screen, 800, 500).unwrap();
+        let bounds = RECT { right: 800, bottom: 500, ..RECT::default() };
+        let white = COLORREF(0x00ff_ffff);
+        fill(surface.dc, bounds, white);
+        let layout = Layout { client: bounds, viewport: bounds, strip: None, scale: 1.0, dpi: 1.0 };
+        draw_toast(surface.dc, &layout, bounds, "Saved", 255);
+        assert_eq!(unsafe { GetPixel(surface.dc, 40, 319) }, white);
+        let tinted = unsafe { GetPixel(surface.dc, 400, 318) };
+        assert_ne!(tinted, white);
+        assert_ne!(tinted, TOAST_FILL);
+        let red = |pixel: COLORREF| pixel.0 & 255;
+        assert!(red(tinted) > red(TOAST_FILL), "white paper must show through");
+        let edge = unsafe { GetPixel(surface.dc, 400, 313) };
+        assert!(red(edge) < red(tinted) - 25, "thin perimeter must stand out on the page");
+        fill(surface.dc, bounds, BACKGROUND);
+        draw_toast(surface.dc, &layout, bounds, "Saved", 255);
+        let on_dark = unsafe { GetPixel(surface.dc, 400, 318) };
+        assert!(red(on_dark) < red(TOAST_FILL) && red(on_dark) > 160,
+            "the home background must show through without compromising contrast");
+        fill(surface.dc, bounds, BACKGROUND);
+        draw_toast(surface.dc, &layout, bounds, "Saved", 128);
+        let half = unsafe { GetPixel(surface.dc, 400, 318) };
+        assert!(red(BACKGROUND) < red(half) && red(half) < red(on_dark));
+        fill(surface.dc, bounds, BACKGROUND);
+        draw_toast(surface.dc, &layout, bounds, "Saved", 0);
+        assert_eq!(unsafe { GetPixel(surface.dc, 400, 318) }, BACKGROUND);
+        drop(surface);
+        unsafe { ReleaseDC(None, screen); }
     }
 }

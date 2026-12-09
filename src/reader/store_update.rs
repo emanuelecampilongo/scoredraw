@@ -59,7 +59,7 @@ impl Drop for Apartment {
 pub(super) fn open_listing(hwnd: HWND) {
     unsafe {
         ShellExecuteW(
-            Some(hwnd),
+            (!hwnd.0.is_null()).then_some(hwnd),
             w!("open"),
             w!("ms-windows-store://pdp/?ProductId=9N5Q5Q5N916X"),
             PCWSTR::null(),
@@ -81,6 +81,36 @@ mod tests {
             Check::start(HWND::default()),
             Err(error) if error.code() == APPMODEL_ERROR_NO_PACKAGE.to_hresult()
         ));
+    }
+
+    #[test]
+    fn narrow_update_banner_has_room_for_both_languages() {
+        let _graphics = canvas::Startup::new().unwrap();
+        let screen = unsafe { GetDC(None) };
+        let surface = Surface::new(screen, 305, 230).unwrap();
+        let viewport = RECT { right: 305, bottom: 230, ..RECT::default() };
+        for language in [crate::language::LanguagePreference::Italian, crate::language::LanguagePreference::English] {
+            crate::language::apply(language);
+            let banner = overlay::Card::store_update(viewport, 1.0).unwrap();
+            assert_eq!(banner.labels.len(), 3);
+            let first_button = banner.buttons[0].rect;
+            assert!(banner.labels.last().unwrap().rect.bottom < first_button.top);
+            assert!(first_button.right < banner.buttons[1].rect.left);
+            for label in &banner.labels {
+                let mut extent = SIZE::default();
+                let label_text: Vec<_> = label.text.encode_utf16().collect();
+                unsafe {
+                    let old = SelectObject(surface.dc, text_font(label.size).into());
+                    assert!(GetTextExtentPoint32W(surface.dc, &label_text, &mut extent).as_bool());
+                    SelectObject(surface.dc, old);
+                }
+                assert!(extent.cx + 4 <= label.rect.right - label.rect.left, "{}", label.text);
+                assert!(extent.cy <= label.rect.bottom - label.rect.top, "{}", label.text);
+            }
+        }
+        crate::language::apply(crate::language::LanguagePreference::default());
+        drop(surface);
+        let _ = unsafe { ReleaseDC(None, screen) };
     }
 
     #[test]
@@ -139,6 +169,13 @@ mod tests {
         assert_eq!(banner.buttons[0].event, Event::OpenStore);
         let outside = POINT { x: 200, y: 300 };
         assert!(!reader.overlay_input(hwnd, WM_POINTERDOWN, MOUSE, outside));
+
+        reader.event(hwnd, Event::OpenStore);
+        let mut queued = MSG::default();
+        assert!(unsafe { PeekMessageW(&mut queued, Some(hwnd), drafts::CLOSE, drafts::CLOSE, PM_REMOVE) }.as_bool());
+        assert!(matches!(drafts::CloseTarget::from_message(queued.wParam), drafts::CloseTarget::StoreUpdate));
+        assert!(!reader.open_store_on_exit);
+        assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
 
         let later = banner.buttons[1].rect;
         let point = POINT {

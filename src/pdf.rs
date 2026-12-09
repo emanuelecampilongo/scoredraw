@@ -68,12 +68,10 @@ impl<'a> Score<'a> {
     }
 
     pub(crate) fn open_retained(engine: &'a Pdfium, retained: RetainedPdf, first_page: u32) -> PdfResult<Self> {
-        let version = retained.version()?;
+        retained.verify()?;
         let document = engine.load_pdf_from_reader(std::io::BufReader::new(retained.reader()), None)?;
         let count = document.pages().len().try_into()?;
-        if retained.version()? != version {
-            return Err("The PDF changed while opening it.".into());
-        }
+        retained.verify()?;
         let source = retained.source.clone();
         Ok(Self {
             source,

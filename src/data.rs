@@ -2,10 +2,11 @@ use crate::overlay::SWATCHES;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
@@ -335,6 +336,32 @@ impl Store {
     }
 
     pub(crate) fn annotation_directory(&self, document: &ScoreFile) -> PathBuf {
+        let legacy = self.legacy_annotation_directory(document);
+        let Some(content) = &document.content else { return legacy; };
+        let current = self.draft_identity_directory(document).join(hex_digest(content.digest));
+        // Older drafts are associated only when their original stamp still matches.
+        if !current.exists() && legacy.exists() { legacy } else { current }
+    }
+
+    fn draft_identity_directory(&self, document: &ScoreFile) -> PathBuf {
+        let stamp = document.stamp;
+        let mut digest = Sha256::new();
+        digest.update(stamp.volume.to_le_bytes());
+        digest.update(stamp.id);
+        digest.update(stamp.revision.created.to_le_bytes());
+        self.root.join("markup-by-content").join(format!("{:x}", digest.finalize()))
+    }
+
+    pub(crate) fn open_draft_source(&self, path: &Path) -> io::Result<ScoreFile> {
+        let (source, mut file) = ScoreFile::open_metadata(path)?;
+        if self.draft_identity_directory(&source).exists() {
+            source.with_content(&mut file)
+        } else {
+            Ok(source)
+        }
+    }
+
+    fn legacy_annotation_directory(&self, document: &ScoreFile) -> PathBuf {
         let stamp = document.stamp;
         let mut digest = Sha256::new();
         digest.update(stamp.volume.to_le_bytes());
@@ -374,42 +401,107 @@ impl Store {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ScoreFile {
     pub path: PathBuf,
     stamp: FileStamp,
+    content: Option<Arc<VerifiedContent>>,
 }
+
+#[derive(Debug)]
+struct VerifiedContent {
+    digest: [u8; 32],
+    // Shared by active tabs, the renderer and save operations for this open file.
+    verified: Mutex<FileRevision>,
+}
+
+impl PartialEq for ScoreFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.stamp == other.stamp
+    }
+}
+impl Eq for ScoreFile {}
 
 impl ScoreFile {
     pub(crate) fn same_revision(&self, other: &Self) -> bool {
-        self.stamp == other.stamp
+        if !self.stamp.same_file(other.stamp) { return false; }
+        match (&self.content, &other.content) {
+            (Some(left), Some(right)) => left.digest == right.digest,
+            _ => self.stamp == other.stamp,
+        }
     }
 
-    pub fn open(path: &Path) -> io::Result<(Self, fs::File)> {
+    fn open_metadata(path: &Path) -> io::Result<(Self, fs::File)> {
         let path = path.canonicalize()?;
         let file = fs::File::open(&path)?;
         let stamp = FileStamp::read(&file)?;
-        Ok((Self { path, stamp }, file))
+        Ok((Self { path, stamp, content: None }, file))
+    }
+
+    #[cfg(test)]
+    pub fn open(path: &Path) -> io::Result<(Self, fs::File)> {
+        let (source, mut file) = Self::open_metadata(path)?;
+        Ok((source.with_content(&mut file)?, file))
+    }
+
+    fn with_content(mut self, file: &mut fs::File) -> io::Result<Self> {
+        // This runs once on the render worker, before PDFium reads the document.
+        // Retry if metadata changes while reading; do not keep an unverified digest.
+        for _ in 0..2 {
+            let before = FileStamp::read(file)?;
+            let digest = hash_pdf(file)?;
+            let after = FileStamp::read(file)?;
+            if before == after {
+                self.stamp = after;
+                self.content = Some(Arc::new(VerifiedContent {
+                    digest,
+                    verified: Mutex::new(after.revision),
+                }));
+                return Ok(self);
+            }
+        }
+        Err(pdf_changed())
     }
 
     pub fn open_checked(&self) -> io::Result<fs::File> {
         // Keep the bytes stable while reading for bookmarks or export. Atomic replacements
         // may still occur, so publishing also checks that the path still points to this file.
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
             .open(&self.path)?;
-        if FileStamp::read(&file)? != self.stamp {
+        let now = FileStamp::read(&file)?;
+        if !self.stamp.same_file(now) {
             return Err(pdf_changed());
         }
+        self.verify_observed(&mut file, now.revision)?;
         Ok(file)
     }
 
-    pub fn verify_revision(&self, file: &fs::File) -> io::Result<()> {
-        if FileRevision::read(file)? != self.stamp.revision {
+    fn verify_observed(&self, file: &mut fs::File, now: FileRevision) -> io::Result<()> {
+        let Some(content) = &self.content else {
+            return if self.stamp.revision == now { Ok(()) } else { Err(pdf_changed()) };
+        };
+        let mut verified = content.verified.lock().map_err(|_| io::Error::other("PDF revision lock is poisoned"))?;
+        if *verified == now { return Ok(()); }
+        if now.created != self.stamp.revision.created || now.bytes != self.stamp.revision.bytes {
             return Err(pdf_changed());
         }
+        // ChangeTime can also change when the PDF bytes do not. A same-size edit
+        // with its old write date restored must still fail.
+        if hash_pdf(file)? != content.digest || FileRevision::read(file)? != now {
+            return Err(pdf_changed());
+        }
+        *verified = now;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn verify_revision(&self, file: &fs::File) -> io::Result<()> {
+        let mut file = file.try_clone()?;
+        let now = FileStamp::read(&file)?;
+        if !self.stamp.same_file(now) { return Err(pdf_changed()); }
+        self.verify_observed(&mut file, now.revision)
     }
 
     pub(crate) fn thumbnail_key(&self, page: u32, width: u32, height: u32) -> [u8; 32] {
@@ -431,17 +523,18 @@ impl ScoreFile {
 #[derive(Clone, Debug)]
 pub(crate) struct RetainedPdf {
     pub source: ScoreFile,
-    file: std::sync::Arc<std::sync::Mutex<fs::File>>,
+    file: Arc<Mutex<fs::File>>,
 }
 
 impl RetainedPdf {
     pub fn open(path: &Path) -> io::Result<Self> {
         let path = path.canonicalize()?;
-        let file = OpenOptions::new().read(true)
+        let mut file = OpenOptions::new().read(true)
             .share_mode(FILE_SHARE_READ.0 | windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
             .open(&path)?;
         let stamp = FileStamp::read(&file)?;
-        Ok(Self { source: ScoreFile { path, stamp }, file: std::sync::Arc::new(std::sync::Mutex::new(file)) })
+        let source = ScoreFile { path, stamp, content: None }.with_content(&mut file)?;
+        Ok(Self { source, file: Arc::new(Mutex::new(file)) })
     }
 
     pub fn matches_path(&self) -> bool { self.source.open_checked().is_ok() }
@@ -449,13 +542,9 @@ impl RetainedPdf {
     pub fn verify(&self) -> io::Result<()> { self.version().map(drop) }
 
     pub(super) fn version(&self) -> io::Result<(i64, u64)> {
-        let file = self.file.lock().map_err(|_| io::Error::other("PDF read lock is poisoned"))?;
+        let mut file = self.file.lock().map_err(|_| io::Error::other("PDF read lock is poisoned"))?;
         let now = FileRevision::read(&file)?;
-        let old = self.source.stamp.revision;
-        if now.created != old.created || now.written != old.written || now.bytes != old.bytes {
-            return Err(pdf_changed());
-        }
-        // Unlink/rename can change ChangeTime while leaving this handle's bytes intact.
+        self.source.verify_observed(&mut file, now)?;
         Ok((now.changed, now.bytes))
     }
 
@@ -471,7 +560,6 @@ pub(crate) struct RetainedPdfReader {
 
 impl io::Read for RetainedPdfReader {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        use io::Seek;
         let mut file = self.source.file.lock().map_err(|_| io::Error::other("PDF read lock is poisoned"))?;
         file.seek(io::SeekFrom::Start(self.offset))?;
         let n = file.read(output)?;
@@ -491,6 +579,30 @@ impl io::Seek for RetainedPdfReader {
     }
 }
 
+fn hash_pdf(file: &mut fs::File) -> io::Result<[u8; 32]> {
+    let old_position = file.stream_position()?;
+    file.rewind()?;
+    let result = (|| {
+        let mut digest = Sha256::new();
+        let mut buffer = vec![0_u8; 256 * 1024];
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 { break; }
+            digest.update(&buffer[..count]);
+        }
+        Ok(digest.finalize().into())
+    })();
+    let reset = file.seek(io::SeekFrom::Start(old_position));
+    result.and_then(|digest| reset.map(|_| digest))
+}
+
+fn hex_digest(digest: [u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut name = String::with_capacity(digest.len() * 2);
+    for byte in digest { let _ = write!(name, "{byte:02x}"); }
+    name
+}
+
 fn pdf_changed() -> io::Error {
     io::Error::other(tr!(
         "Il PDF è cambiato. Riaprilo prima di continuare.",
@@ -506,6 +618,11 @@ struct FileStamp {
 }
 
 impl FileStamp {
+    fn same_file(self, other: Self) -> bool {
+        self.volume == other.volume && self.id == other.id
+            && self.revision.created == other.revision.created
+    }
+
     fn read(file: &fs::File) -> io::Result<Self> {
         let handle = HANDLE(file.as_raw_handle());
         let mut info = FILE_ID_INFO::default();
@@ -812,11 +929,56 @@ mod tests {
         fs::write(&path, b"first").unwrap();
         let (original, file) = ScoreFile::open(&path).unwrap();
         write_json(&store.page_path(&original, 0), &[1]).unwrap();
-        fs::write(&path, b"other").unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        let editor = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+        (&editor).write_all(b"other").unwrap();
+        editor.set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+        drop(editor);
         let (updated, _) = ScoreFile::open(&path).unwrap();
         assert_eq!(original.stamp.id, updated.stamp.id);
+        assert_eq!(original.stamp.revision.written, updated.stamp.revision.written);
+        assert_eq!(original.stamp.revision.bytes, updated.stamp.revision.bytes);
         assert!(original.verify_revision(&file).is_err());
+        assert!(original.open_checked().is_err());
+        assert!(!original.same_revision(&updated));
         assert!(!store.page_path(&updated, 0).exists());
+    }
+
+    #[test]
+    fn metadata_only_change_keeps_pdf_access_and_drafts_after_restart() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("score.pdf");
+        let store = Store::at(scratch.0.join("store"));
+        fs::write(&path, b"unchanged").unwrap();
+        let held = RetainedPdf::open(&path).unwrap();
+        write_json(&store.page_path(&held.source, 0), &[1]).unwrap();
+        write_json(&store.bookmarks_path(&held.source), &["Cue"]).unwrap();
+
+        // NTFS updates ChangeTime when an application changes access metadata.
+        let yesterday = SystemTime::now() - std::time::Duration::from_secs(86_400);
+        let editor = OpenOptions::new().write(true).open(&path).unwrap();
+        editor.set_times(fs::FileTimes::new().set_accessed(yesterday)).unwrap();
+        drop(editor);
+        let (observed, _) = ScoreFile::open_metadata(&path).unwrap();
+        assert_ne!(observed.stamp.revision.changed, held.source.stamp.revision.changed);
+        assert_eq!(observed.stamp.revision.written, held.source.stamp.revision.written);
+
+        let mut checked = held.source.open_checked().unwrap();
+        let mut bytes = Vec::new();
+        checked.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"unchanged");
+        held.verify().unwrap();
+        assert!(held.matches_path());
+
+        let reopened = store.open_draft_source(&path).unwrap();
+        assert!(held.source.same_revision(&reopened));
+        assert_eq!(read_or_default::<Vec<u8>>(&store.page_path(&reopened, 0)).unwrap(), vec![1]);
+        assert_eq!(read_or_default::<Vec<String>>(&store.bookmarks_path(&reopened)).unwrap(), vec!["Cue"]);
+
+        drop(checked);
+        fs::remove_file(&path).unwrap();
+        assert!(!held.matches_path());
+        held.verify().unwrap(); // The retained original can still be recovered as a copy.
     }
 
     #[test]

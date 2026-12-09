@@ -5,15 +5,24 @@ use std::fs;
 pub(super) const CLOSE: u32 = WM_APP + 45;
 pub(super) const BATCH_DONE: u32 = WM_APP + 46;
 
-fn documents(store: &Store, tabs: &[ResumeSession]) -> HashMap<String, ScoreFile> {
+fn documents(store: &Store, tabs: &[ResumeSession],
+    retained: Option<&HashMap<String, data::RetainedPdf>>) -> HashMap<String, ScoreFile>
+{
     let mut dirty = HashMap::new();
     let mut checked = std::collections::HashSet::new();
     for entry in tabs.iter().flat_map(|tab| &tab.entries) {
         let key = sessions::path_key(entry.path());
         if !checked.insert(key.clone()) { continue; }
-        if let Ok((file, _)) = ScoreFile::open(entry.path())
-            && has_sidecar(store, &file)
-        { dirty.insert(key, file); }
+        let file = match retained.and_then(|files| files.get(&key)) {
+            // The open tab already knows its revision. In particular, never
+            // rehash all open PDFs on every tab insertion.
+            Some(held) => held.source.clone(),
+            None => match store.open_draft_source(entry.path()) {
+                Ok(file) => file,
+                Err(_) => continue,
+            },
+        };
+        if has_sidecar(store, &file) { dirty.insert(key, file); }
     }
     dirty
 }
@@ -151,8 +160,8 @@ impl Reader {
 
     pub(super) fn refresh_drafts(&mut self) {
         if let Some(store) = &self.store {
-            for (key, file) in documents(store, &self.workspace.tabs) {
-                if self.retained_pdfs.get(&key).is_none_or(|held| held.source == file) {
+            for (key, file) in documents(store, &self.workspace.tabs, Some(&self.retained_pdfs)) {
+                if self.retained_pdfs.get(&key).is_none_or(|held| held.source.same_revision(&file)) {
                     self.dirty_documents.entry(key).or_insert(file);
                 }
             }
@@ -169,7 +178,7 @@ impl Reader {
         let key = sessions::path_key(&file.path);
         if self.dirty_documents.get(&key) == Some(&file) { return; }
         for (alias, held) in &self.retained_pdfs {
-            if held.source == file { self.dirty_documents.insert(alias.clone(), file.clone()); }
+            if held.source.same_revision(&file) { self.dirty_documents.insert(alias.clone(), file.clone()); }
         }
         self.dirty_documents.insert(key, file);
         if let Some(strip) = Layout::new(hwnd, self.fullscreen.is_some()).strip { repaint_rect(hwnd, strip.rect); }
@@ -298,7 +307,7 @@ impl Reader {
                     retire(paths).map_err(|e| e.to_string())?;
                     completed = files;
                 } else {
-                    let has_copy = |file: &ScoreFile| copies.iter().any(|(held, _)| &held.source == file);
+                    let has_copy = |file: &ScoreFile| copies.iter().any(|(held, _)| held.source.same_revision(file));
                     for (retained, destination) in &copies {
                         let file = &retained.source;
                         let bookmarks = if store.bookmarks_path(file).is_file() {
@@ -373,7 +382,7 @@ fn commit_close_draft(store: &Store, file: &ScoreFile) -> std::result::Result<bo
 }
 
 pub(super) fn has_interrupted_drafts(store: &Store, session: &crate::data::ResumeWorkspace) -> bool {
-    !documents(store, &session.tabs).is_empty()
+    !documents(store, &session.tabs, None).is_empty()
 }
 
 
@@ -490,7 +499,7 @@ mod tests {
         assert_ne!(first_page, second_page);
         assert!(first_page.is_file());
         assert!(!second_page.exists());
-        let dirty = documents(&store, &merged.tabs);
+        let dirty = documents(&store, &merged.tabs, None);
         assert_eq!(dirty.len(), 1);
         assert_eq!(dirty.get(&sessions::path_key(&one)), Some(&first));
         assert!(!dirty.contains_key(&sessions::path_key(&two)));

@@ -1692,8 +1692,16 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 if item.itemState.0 & ODS_COMBOBOXEDIT.0 != 0
                     && GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) == 1
                 {
-                    let _ = InvalidateRect(Some(item.hwndItem), None, false);
-                    return 1;
+                    // Win32 also paints the collapsed selection synchronously while
+                    // handing capture to another dropdown. The native field has
+                    // already cleared its content, so postponing the draw produces
+                    // an empty frame, even when WM_PAINT itself is buffered.
+                    let mut bounds = RECT::default();
+                    if !item.hDC.is_invalid() && GetClientRect(item.hwndItem, &mut bounds).is_ok() {
+                        draw_control_frame(item.hDC, bounds, |dc| paint_settings_combo(item.hwndItem, dc, bounds));
+                        return 1;
+                    }
+                    return 0;
                 }
                 let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
                 let focus = item.itemState.0 & ODS_FOCUS.0 != 0;

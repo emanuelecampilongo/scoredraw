@@ -413,6 +413,21 @@ impl Reader {
                     self.go_to(hwnd, page);
                 }
             }
+            Event::UserManual => {
+                let result = unsafe {
+                    windows::Win32::UI::Shell::ShellExecuteW(
+                        Some(hwnd),
+                        w!("open"),
+                        w!("https://github.com/emanuelecampilongo/scoredraw/blob/main/docs/user-guide/README.md"),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    )
+                };
+                if result.0 as isize <= 32 {
+                    self.notify(hwnd, trf!("Impossibile aprire il manuale utente.", "Couldn't open the user manual."));
+                }
+            }
             Event::About => post(hwnd, SHOW_ABOUT),
             Event::DeleteShape => self.delete_shape(hwnd),
             Event::ToggleTap => {

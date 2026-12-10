@@ -96,6 +96,7 @@ pub enum Event {
     ZoomStep(i32),
     Turn(i32),
     ScoreTurn(i32),
+    UserManual,
     About,
     Feedback,
     DeleteShape,

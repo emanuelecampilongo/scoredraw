@@ -513,6 +513,7 @@ impl Reader {
                 ),
             ],
             Menu::Help => &[
+                (tr!("Manuale utente", "User manual"), Glyph::BookOpen, E::UserManual, true),
                 (tr!("Informazioni", "About"), Glyph::Info, E::About, true),
                 (
                     tr!("Segnalazioni…", "Feedback…"),

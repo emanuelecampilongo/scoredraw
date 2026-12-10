@@ -1561,15 +1561,13 @@ const SETTINGS_COMBO_SUBCLASS: usize = 1;
 
 fn paint_settings_combo(combo: HWND, dc: HDC, bounds: RECT) {
     use crate::icons::Glyph;
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
     let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(combo) }.max(96);
     let px = |n: u32| (n * dpi / 96).max(1) as i32;
     let opened = unsafe { SendMessageW(combo, CB_GETDROPPEDSTATE, None, None).0 != 0 };
-    let focused = unsafe { GetFocus() == combo };
     let selected = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 };
     let id = unsafe { GetDlgCtrlID(combo) } as u16;
     fill(dc, bounds, BACKGROUND);
-    let surface = if opened || focused {
+    let surface = if opened {
         rounded(dc, bounds, ACCENT, px(16));
         RECT { left: bounds.left + px(1), top: bounds.top + px(1),
             right: bounds.right - px(1), bottom: bounds.bottom - px(1) }

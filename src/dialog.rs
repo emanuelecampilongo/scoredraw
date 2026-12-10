@@ -860,10 +860,10 @@ pub(crate) fn close_session_choice(owner: HWND) -> Result<Option<(bool, bool)>> 
 unsafe extern "system" fn close_session_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     let id = wp.0 as u16;
     if msg == WM_COMMAND && matches!(id, 1 | 3) {
-        use windows::Win32::UI::Controls::{BM_GETCHECK, BST_CHECKED};
+        use windows::Win32::UI::Controls::BST_CHECKED;
         let checked = unsafe { GetDlgItem(Some(hwnd), i32::from(REMEMBER_CLOSE_SESSION)) }
             .is_ok_and(|button| unsafe { SendMessageW(button, BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize });
-        let _ = unsafe { EndDialog(hwnd, isize::from(id) + if checked { 10 } else { 0 }) };
+        let _ = unsafe { EndDialog(hwnd, id as isize + if checked { 10 } else { 0 }) };
         return 1;
     }
     unsafe { choice_proc(hwnd, msg, wp, lp) }

@@ -1405,7 +1405,6 @@ pub fn message(hwnd: HWND, title: &str, text: &str, kind: MESSAGEBOX_STYLE) -> M
     }
 }
 
-const SETTINGS_REFRESH_COMBOS: u32 = WM_APP + 0x103;
 const SETTINGS_LANG: u16 = 311;
 const SETTINGS_STARTUP: u16 = 313;
 const SETTINGS_TAP: u16 = 315;
@@ -1415,12 +1414,6 @@ const SETTINGS_DEFAULT_PDF: u16 = 316;
 const SETTINGS_SHORTCUT: u16 = 317;
 const COMBOBOX: u16 = 0x0085;
 const SETTINGS_COMBOS: [u16; 5] = [SETTINGS_LANG, SETTINGS_STARTUP, SETTINGS_TAP, SETTINGS_RECENT, SETTINGS_CLOSE_SESSION];
-
-fn refresh_settings_combos_later(dialog: HWND) {
-    // When focus or capture moves from one popup to another, notifications
-    // are sent before the native control finishes updating its dropped state.
-    let _ = unsafe { PostMessageW(Some(dialog), SETTINGS_REFRESH_COMBOS, WPARAM(0), LPARAM(0)) };
-}
 
 pub enum SettingsAction {
     None,
@@ -1551,6 +1544,11 @@ fn fill_settings_combo(hwnd: HWND, id: u16, selection: usize) {
                 let _ = SetWindowLongPtrW(combo, GWL_EXSTYLE, ex_style);
                 let _ = SetWindowPos(combo, None, 0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                use windows::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo};
+                let mut info = COMBOBOXINFO { cbSize: size_of::<COMBOBOXINFO>() as u32, ..Default::default() };
+                if GetComboBoxInfo(combo, &mut info).is_ok() && !info.hwndList.0.is_null() {
+                    let _ = SetWindowSubclass(info.hwndList, Some(settings_list_proc), SETTINGS_COMBO_SUBCLASS, 0);
+                }
             }
         }
     }
@@ -1559,13 +1557,9 @@ fn fill_settings_combo(hwnd: HWND, id: u16, selection: usize) {
 
 const SETTINGS_COMBO_SUBCLASS: usize = 1;
 
-fn paint_settings_combo(combo: HWND, dc: HDC) {
+fn paint_settings_combo(combo: HWND, dc: HDC, bounds: RECT) {
     use crate::icons::Glyph;
     use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-    let mut bounds = RECT::default();
-    if unsafe { GetClientRect(combo, &mut bounds) }.is_err() {
-        return;
-    }
     let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(combo) }.max(96);
     let px = |n: u32| (n * dpi / 96).max(1) as i32;
     let opened = unsafe { SendMessageW(combo, CB_GETDROPPEDSTATE, None, None).0 != 0 };
@@ -1599,12 +1593,18 @@ unsafe extern "system" fn settings_combo_proc(
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(combo, &mut paint);
-                paint_settings_combo(combo, dc);
+                let mut bounds = RECT::default();
+                if !dc.is_invalid() && GetClientRect(combo, &mut bounds).is_ok() {
+                    draw_control_frame(dc, bounds, |dc| paint_settings_combo(combo, dc, bounds));
+                }
                 let _ = EndPaint(combo, &paint);
                 return LRESULT(0);
             }
             WM_PRINTCLIENT => {
-                paint_settings_combo(combo, HDC(wp.0 as _));
+                let mut bounds = RECT::default();
+                if GetClientRect(combo, &mut bounds).is_ok() {
+                    paint_settings_combo(combo, HDC(wp.0 as _), bounds);
+                }
                 return LRESULT(0);
             }
             WM_ERASEBKGND | WM_NCPAINT => return LRESULT(1),
@@ -1617,11 +1617,43 @@ unsafe extern "system" fn settings_combo_proc(
         if matches!(message,
             WM_SETFOCUS | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_CANCELMODE
                 | CB_SETCURSEL | CB_SHOWDROPDOWN)
-            && let Ok(dialog) = GetParent(combo)
         {
-            refresh_settings_combos_later(dialog);
+            // WM_PAINT is dispatched after the native focus/drop state settles.
+            let _ = InvalidateRect(Some(combo), None, false);
         }
         result
+    }
+}
+
+unsafe extern "system" fn settings_list_proc(
+    list: HWND, message: u32, wp: WPARAM, lp: LPARAM, id: usize, _: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    unsafe {
+        match message {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(list, &mut paint);
+                let mut bounds = RECT::default();
+                if !dc.is_invalid() && GetClientRect(list, &mut bounds).is_ok() {
+                    // Let the native list lay out the popup and issue owner-draw
+                    // notifications, but make the entire client frame visible at once.
+                    draw_control_frame(dc, bounds, |dc| {
+                        fill(dc, bounds, PANEL);
+                        let _ = DefSubclassProc(list, WM_PRINTCLIENT, WPARAM(dc.0 as usize), LPARAM(PRF_CLIENT as isize));
+                    });
+                }
+                let _ = EndPaint(list, &paint);
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(list, Some(settings_list_proc), id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(list, message, wp, lp)
     }
 }
 
@@ -1648,14 +1680,6 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 }
                 return 1;
             }
-            SETTINGS_REFRESH_COMBOS => {
-                for id in SETTINGS_COMBOS {
-                    if let Ok(combo) = GetDlgItem(Some(hwnd), i32::from(id)) {
-                        let _ = InvalidateRect(Some(combo), None, false);
-                    }
-                }
-                return 1;
-            }
             WM_DRAWITEM => {
                 let item = &*(lp.0 as *const DRAWITEMSTRUCT);
                 let id = item.CtlID as u16;
@@ -1668,32 +1692,35 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 if item.itemState.0 & ODS_COMBOBOXEDIT.0 != 0
                     && GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) == 1
                 {
-                    refresh_settings_combos_later(hwnd);
+                    let _ = InvalidateRect(Some(item.hwndItem), None, false);
                     return 1;
                 }
                 let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
                 let focus = item.itemState.0 & ODS_FOCUS.0 != 0;
-                fill(item.hDC, item.rcItem, PANEL);
-                if selected || focus {
-                    let highlight = RECT { left: item.rcItem.left + 2, right: item.rcItem.right - 2,
-                        top: item.rcItem.top + 1, bottom: item.rcItem.bottom - 1 };
-                    rounded(item.hDC, highlight, if selected { ACCENT } else { SURFACE }, 11);
-                }
-                let label = settings_labels(id).get(item.itemID as usize).copied();
-                if let Some(label) = label {
-                    let mut bounds = item.rcItem;
-                    let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
-                    bounds.left += (13 * dpi / 96) as i32;
-                    crate::reader::text_left(item.hDC, bounds, label,
-                        if selected { BACKGROUND } else { TEXT }, (14 * dpi / 96) as i32);
-                }
-
+                draw_control_frame(item.hDC, item.rcItem, |dc| {
+                    fill(dc, item.rcItem, PANEL);
+                    if selected || focus {
+                        let highlight = RECT { left: item.rcItem.left + 2, right: item.rcItem.right - 2,
+                            top: item.rcItem.top + 1, bottom: item.rcItem.bottom - 1 };
+                        rounded(dc, highlight, if selected { ACCENT } else { SURFACE }, 11);
+                    }
+                    if let Some(label) = settings_labels(id).get(item.itemID as usize).copied() {
+                        let mut bounds = item.rcItem;
+                        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
+                        bounds.left += (13 * dpi / 96) as i32;
+                        crate::reader::text_left(dc, bounds, label,
+                            if selected { BACKGROUND } else { TEXT }, (14 * dpi / 96) as i32);
+                    }
+                });
                 return 1;
             }
             WM_COMMAND => {
                 let id = wp.0 as u16;
                 if SETTINGS_COMBOS.contains(&id) && lp.0 != 0 {
-                    refresh_settings_combos_later(hwnd);
+                    let code = (wp.0 >> 16) as u32 & 0xffff;
+                    if matches!(code, CBN_DROPDOWN | CBN_CLOSEUP | CBN_SELCHANGE | CBN_SELENDOK | CBN_SELENDCANCEL) {
+                        let _ = InvalidateRect(Some(HWND(lp.0 as _)), None, false);
+                    }
                     return 1;
                 }
                 if matches!(id, 1 | SETTINGS_DEFAULT_PDF | SETTINGS_SHORTCUT) {

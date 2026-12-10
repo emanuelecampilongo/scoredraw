@@ -10,6 +10,7 @@ Open **Edit → Settings**. Select **Save** after changing the options.
 | --- | --- |
 | **Language** | Follow Windows with **Automatic**, or choose **Italiano** or **English**. |
 | **On startup** | **Show the Home screen** is the default when you start the app normally. **Resume the previous session** lets ScoreDraw restore one if available. Opening a PDF from File Explorer is a separate startup path. |
+| **Session on exit** | Choose **Ask every time**, **Keep session**, or **Don't keep the session**. Set it back to **Ask every time** to restore the prompt. This does not change the separate prompt for unsaved PDF edits. |
 | **Edge tap** | Turn edge-tap page navigation on or off. |
 | **Open from Recent PDFs** | Choose **First page** or **Last page read** for documents opened from the recent list. This does not reset a resumed session. |
 | **Set as default PDF app** | Invokes Windows to manage the PDF association. Windows may require you to select ScoreDraw yourself. |
@@ -22,7 +23,7 @@ Open **Edit → Settings**. Select **Save** after changing the options.
 
 **My pen moves the page instead of writing.** Check the active tool. Use **Pen**, not **Browse**. Conversely, choose **Browse** to move around a magnified score without making marks.
 
-**I don't see my marks in another PDF reader.** First check that you opened the same file you saved, not the original after **Save as**. **Remember session** does not write annotations into the PDF. If the reader still does not display saved marks, use **Make permanent → Create a copy** and verify that copy.
+**I don't see my marks in another PDF reader.** First check that you opened the same file you saved, not the original after **Save as**. **Keep session** does not write annotations into the PDF. If the reader still does not display saved marks, use **Make permanent → Create a copy** and verify that copy.
 
 **My bookmarks are missing on another computer.** Save the bookmarks with **File → Save** or create a copy using **Save as** before moving the file. Unsaved bookmarks are local drafts, just like unsaved markings.
 
@@ -34,4 +35,4 @@ Open **Edit → Settings**. Select **Save** after changing the options.
 
 ## Report a problem
 
-Use **? → About** to copy the ScoreDraw version and **? → Feedback** for the contact address. Include the Windows version, whether you used a mouse, touch or pen, the steps to reproduce the issue, and what you expected. For a slow interaction, mention the starting zoom and the sequence, for example: pen stroke → pan → zoom → page turn. Share a small example PDF only if you are allowed to share it.
+Open this guide from the app with **? → User manual**. Use **? → About** to copy the ScoreDraw version and **? → Feedback** for the contact address. Include the Windows version, whether you used a mouse, touch or pen, the steps to reproduce the issue, and what you expected. For a slow interaction, mention the starting zoom and the sequence, for example: pen stroke → pan → zoom → page turn. Share a small example PDF only if you are allowed to share it.

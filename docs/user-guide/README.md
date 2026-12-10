@@ -1,6 +1,6 @@
 # ScoreDraw user guide
 
-This guide covers ScoreDraw 0.4.26 on Windows. The instructions use the English interface labels.
+This guide covers ScoreDraw 0.4.27 on Windows. The instructions use the English interface labels. To open this guide from ScoreDraw, choose **? → User manual**.
 
 ## Contents
 

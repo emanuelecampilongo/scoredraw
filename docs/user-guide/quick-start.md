@@ -47,6 +47,6 @@ Use Rossini’s *Il barbiere di Siviglia* if you have a copy, or follow the exer
 3. Check that the marks are still there and that the bookmark still jumps to the right place.
 
 > [!IMPORTANT]
-> **Save** writes annotations and bookmarks into the PDF. **Remember session** preserves the unfinished work only in ScoreDraw on this device. If you're about to send the score, check the [sharing choices](saving.md) first.
+> **Save** writes annotations and bookmarks into the PDF. **Keep session** remembers your open scores on this device, not the edits you chose to discard. If you're about to send the score, check the [sharing choices](saving.md) first.
 
 Next: [Read and navigate](reading.md) · [Annotate a score](annotations.md) · [Save, share, and recover](saving.md)

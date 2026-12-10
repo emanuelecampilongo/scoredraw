@@ -842,7 +842,7 @@ pub(crate) fn close_session_choice(owner: HWND) -> Result<Option<(bool, bool)>> 
         Control::label(102, [14, 35, 316, 28],
             tr!("Potrai riaprire queste schede, comprese le scalette, dal pulsante «Riprendi sessione».",
                 "You can reopen these tabs, including setlists, using Resume session.")),
-        Control { id: REMEMBER_CLOSE_SESSION, class: BUTTON, rect: [14, 66, 316, 19],
+        Control { id: REMEMBER_CLOSE_SESSION, class: BUTTON, rect: [14, 65, 316, 24],
             title: tr!("Ricorda la scelta (modificabile nelle Preferenze)", "Remember my choice (change it in Settings)"),
             style: WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32 },
         Control::button(1, [14, 99, 102, 27], tr!("Conserva sessione", "Keep session")),
@@ -891,24 +891,26 @@ unsafe extern "system" fn checkbox_paint_proc(
                 draw_control_frame(dc, area, |dc| {
                     use crate::icons::{self, Glyph};
                     fill(dc, area, BACKGROUND);
-                    let top = (area.bottom - px(18)) / 2;
-                    let mark = RECT { left: px(1), top, right: px(19), bottom: top + px(18) };
+                    let size = px(34).min(area.bottom - area.top);
+                    let top = area.top + (area.bottom - area.top - size) / 2;
+                    let left = area.left + px(1);
+                    let mark = RECT { left, top, right: left + size, bottom: top + size };
                     let border = if pressed || focused || (enabled && checked) { ACCENT }
                         else if hovered { COLORREF(0x9fdcc7) } else if enabled { COLORREF(0x6b796b) }
                         else { DISABLED_TEXT };
-                    rounded(dc, mark, border, px(6));
+                    rounded(dc, mark, border, px(10));
                     let inset = px(1);
                     let interior = RECT { left: mark.left + inset, top: mark.top + inset,
                         right: mark.right - inset, bottom: mark.bottom - inset };
                     let shade = if enabled && checked {
                         if hovered { COLORREF(0x9fdcc7) } else { ACCENT }
                     } else if hovered || pressed { COLORREF(0x485746) } else { SURFACE };
-                    rounded(dc, interior, shade, px(5));
+                    rounded(dc, interior, shade, px(9));
                     if checked {
-                        icons::draw(dc, Glyph::Check, mark, px(15) as f32,
+                        icons::draw(dc, Glyph::Check, mark, px(25) as f32,
                             if enabled { BACKGROUND } else { DISABLED_TEXT });
                     }
-                    let bounds = RECT { left: px(28), ..area };
+                    let bounds = RECT { left: mark.right + px(11), ..area };
                     crate::reader::text_left(dc, bounds, &title,
                         if !enabled { DISABLED_TEXT } else if hovered { ACCENT } else { TEXT }, px(14));
                 });

@@ -36,6 +36,12 @@ fn draw_version(dc: HDC, area: RECT) {
     draw_text(dc, bounds, version_label(), COLORREF(0xa6bea9), size, false, DT_RIGHT);
 }
 
+/// The 1600px PNG already has 32px corner radii. GDI expects the diameter of
+/// each corner ellipse, scaled to the actual drawn width, not just the DPI.
+fn splash_corner_diameter(width: i32) -> i32 {
+    ((width * 64 + 800) / 1600).max(1)
+}
+
 pub(super) struct Splash {
     window: HWND,
     _image: Box<canvas::Bitmap>,
@@ -67,8 +73,8 @@ impl Splash {
                 bounds.left, bounds.top, width, height, None, None, Some(instance),
                 Some((&*image as *const canvas::Bitmap).cast()),
             )?;
-            let radius = (14 * dpi / 96).max(1);
-            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
+            let diameter = splash_corner_diameter(width);
+            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
             if !region.is_invalid() && SetWindowRgn(window, Some(region), true) == 0 {
                 let _ = DeleteObject(region.into());
             }
@@ -138,6 +144,14 @@ unsafe extern "system" fn paint_window(hwnd: HWND, message: u32, wp: WPARAM, lp:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn window_rounding_matches_the_artwork_at_each_scale() {
+        assert_eq!(splash_corner_diameter(400), 16);
+        assert_eq!(splash_corner_diameter(800), 32);
+        assert_eq!(splash_corner_diameter(1200), 48);
+        assert_eq!(splash_corner_diameter(1600), 64);
+    }
+
     #[test]
     fn installed_splash_uses_the_package_version_when_available() {
         assert_eq!(package_version("ScoreDraw.Development_0.4.24.0_x64__abcdef"), Some("0.4.24.0"));

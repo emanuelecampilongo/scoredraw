@@ -1790,3 +1790,48 @@ mod button_frame_tests {
         unsafe { ReleaseDC(None, desktop); }
     }
 }
+
+#[cfg(test)]
+mod combo_handoff_regression {
+    use super::*;
+    use windows::Win32::UI::Controls::{ODA_DRAWENTIRE, ODS_COMBOBOXEDIT, ODT_COMBOBOX};
+    use windows::core::w;
+
+    #[test]
+    fn native_collapsed_combo_handoff_paints_the_selected_label() {
+        let _canvas = crate::canvas::Startup::new().unwrap();
+        unsafe {
+            let frame = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP,
+                0, 0, 360, 140, None, None, None, None,
+            ).unwrap();
+            let combo = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("COMBOBOX"), None,
+                WS_CHILD | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32),
+                0, 0, 270, 110, Some(frame), Some(HMENU(SETTINGS_LANG as usize as _)), None, None,
+            ).unwrap();
+            fill_settings_combo(frame, SETTINGS_LANG, 2);
+            let mut bounds = RECT::default();
+            GetClientRect(combo, &mut bounds).unwrap();
+            let dc = GetDC(None);
+            let raster = crate::reader::Surface::new(dc, bounds.right, bounds.bottom).unwrap();
+            fill(raster.dc, bounds, COLORREF(0x00ff00ff));
+            let item = DRAWITEMSTRUCT {
+                CtlType: ODT_COMBOBOX, CtlID: SETTINGS_LANG.into(), itemID: 2,
+                itemAction: ODA_DRAWENTIRE, itemState: ODS_COMBOBOXEDIT,
+                hwndItem: combo, hDC: raster.dc, rcItem: bounds, itemData: 0,
+            };
+            assert_eq!(settings_proc(
+                frame, WM_DRAWITEM, WPARAM(SETTINGS_LANG.into()), LPARAM((&raw const item) as isize),
+            ), 1);
+            let has_label = (3..bounds.bottom - 3).any(|y| (12..100).any(|x| {
+                let rgb = GetPixel(raster.dc, x, y).0;
+                rgb != u32::MAX && rgb & 0xff > 150 && (rgb >> 8) & 0xff > 150 && (rgb >> 16) & 0xff > 130
+            }));
+            drop(raster);
+            ReleaseDC(None, dc);
+            DestroyWindow(frame).unwrap();
+            assert!(has_label, "native combo selection repaint erased its label");
+        }
+    }
+}

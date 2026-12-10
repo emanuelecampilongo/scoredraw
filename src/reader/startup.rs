@@ -29,11 +29,12 @@ fn draw_version(dc: HDC, area: RECT) {
     let width = area.right - area.left;
     let height = area.bottom - area.top;
     if width <= 0 || height <= 0 { return; }
-    let right = area.right - width * 4 / 100;
-    let bottom = area.bottom - height * 6 / 100;
-    let size = (width * 16 / 800).max(1);
-    let bounds = RECT { left: area.left + width / 2, right, top: bottom - size * 2, bottom };
-    draw_text(dc, bounds, version_label(), COLORREF(0xa6bea9), size, false, DT_RIGHT);
+    let right = area.right - width * 49 / 800;
+    let center = area.top + height * 341 / 380;
+    let size = (width * 14 / 800).max(1);
+    let bounds = RECT { left: area.left + width / 2, right, top: center - size, bottom: center + size };
+    let label = format!("{} {}", tr!("Versione", "Version"), version_label().trim_start_matches('v'));
+    draw_text(dc, bounds, &label, COLORREF(0xa6bea9), size, false, DT_RIGHT);
 }
 
 /// The 1600px PNG already has 32px corner radii. GDI expects the diameter of
@@ -168,7 +169,7 @@ mod tests {
         fill(surface.dc, area, BACKGROUND);
         draw_version(surface.dc, area);
         assert!(PORTABLE_VERSION_LABEL.ends_with(env!("CARGO_PKG_VERSION")));
-        assert!((163..180).any(|y| (345..385).any(|x| unsafe { GetPixel(surface.dc, x, y) } != BACKGROUND)));
+        assert!((163..180).any(|y| (320..377).any(|x| unsafe { GetPixel(surface.dc, x, y) } != BACKGROUND)));
         assert_eq!(unsafe { GetPixel(surface.dc, 120, 172) }, BACKGROUND);
         drop(surface);
         unsafe { ReleaseDC(None, screen); }

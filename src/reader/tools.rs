@@ -1931,6 +1931,7 @@ pub(super) fn settings_dialog(hwnd: HWND, state: &RefCell<Reader>) {
     let result = crate::dialog::settings(hwnd, crate::dialog::SettingsOptions {
         language: initial.language,
         startup_behavior: initial.startup_behavior,
+        close_session_behavior: initial.close_session_behavior,
         tap_turn: initial.tap_turn,
         recent_open_last_page: initial.recent_open_last_page,
     });
@@ -1949,11 +1950,13 @@ pub(super) fn settings_dialog(hwnd: HWND, state: &RefCell<Reader>) {
     };
     let changed = choice.language != initial.language
         || choice.startup_behavior != initial.startup_behavior
+        || choice.close_session_behavior != initial.close_session_behavior
         || choice.tap_turn != initial.tap_turn
         || choice.recent_open_last_page != initial.recent_open_last_page;
     let updated = Settings {
         language: choice.language,
         startup_behavior: choice.startup_behavior,
+        close_session_behavior: choice.close_session_behavior,
         tap_turn: choice.tap_turn,
         recent_open_last_page: choice.recent_open_last_page,
         ..app.settings

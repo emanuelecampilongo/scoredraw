@@ -619,7 +619,6 @@ unsafe extern "system" fn bookmark_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 pub enum UnsavedAnnotationsChoice {
     Save,
     Discard,
-    Remember,
     Cancel,
 }
 
@@ -703,8 +702,8 @@ fn annotation_close_choice(
         tr!("Prima di chiudere, puoi scegliere dove salvare una copia dei PDF mancanti.",
             "Before closing, you can choose where to save a copy of the missing PDFs.")
     } else if window_close {
-        tr!("Puoi salvarle nei PDF oppure tenerle in ScoreDraw per riprendere la sessione.",
-            "You can save them to the PDFs or keep them in ScoreDraw to resume later.")
+        tr!("Salva le modifiche nei PDF oppure scartale. Le schede aperte sono una scelta separata.",
+            "Save your edits to the PDFs or discard them. Open tabs are a separate choice.")
     } else if document_count > 1 {
         tr!("Salva le modifiche nei PDF prima di chiudere la scheda, oppure scartale.",
             "Save your edits to the PDFs before closing this tab, or discard them.")
@@ -727,9 +726,6 @@ fn annotation_close_choice(
         Control::button(1, [14, button_y, 72, 27], if recovery { tr!("Salva…", "Save…") } else if window_close || document_count > 1 { tr!("Salva tutto", "Save all") } else { tr!("Salva", "Save") }),
         Control::button(3, [92, button_y, 72, 27], if recovery || window_close { tr!("Non salvare", "Don't save") } else { tr!("Scarta", "Discard") }),
     ];
-    if window_close && !recovery {
-        controls.push(Control::button(4, [170, button_y, 106, 27], tr!("Memorizza sessione", "Remember session")));
-    }
     controls.push(Control::button(2, [282, button_y, 72, 27], tr!("Annulla", "Cancel")));
     Ok(match show(
         owner, if recovery { tr!("PDF mancanti", "Missing PDFs") } else { tr!("Modifiche non salvate", "Unsaved changes") },
@@ -737,7 +733,6 @@ fn annotation_close_choice(
     )? {
         1 => UnsavedAnnotationsChoice::Save,
         3 => UnsavedAnnotationsChoice::Discard,
-        4 if window_close && !recovery => UnsavedAnnotationsChoice::Remember,
         _ => UnsavedAnnotationsChoice::Cancel,
     })
 }
@@ -836,8 +831,39 @@ unsafe extern "system" fn unsaved_annotations_proc(
             install_edit_scrollbar(hwnd, UNSAVED_PDFS, UNSAVED_SCROLL);
         }
     }
-    if msg == WM_COMMAND && wp.0 as u16 == 4 {
-        let _ = unsafe { EndDialog(hwnd, 4) };
+    unsafe { choice_proc(hwnd, msg, wp, lp) }
+}
+
+const REMEMBER_CLOSE_SESSION: u16 = 109;
+
+pub(crate) fn close_session_choice(owner: HWND) -> Result<Option<(bool, bool)>> {
+    let controls = [
+        Control::label(101, [14, 14, 316, 17], tr!("Vuoi conservare questa sessione?", "Keep this session?")),
+        Control::label(102, [14, 35, 316, 28],
+            tr!("Potrai riaprire queste schede, comprese le scalette, dal pulsante «Riprendi sessione».",
+                "You can reopen these tabs, including setlists, using Resume session.")),
+        Control { id: REMEMBER_CLOSE_SESSION, class: BUTTON, rect: [14, 66, 316, 19],
+            title: tr!("Ricorda la scelta (modificabile nelle Preferenze)", "Remember my choice (change it in Settings)"),
+            style: WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32 },
+        Control::button(1, [14, 99, 102, 27], tr!("Conserva sessione", "Keep session")),
+        Control::button(3, [122, 99, 108, 27], tr!("Non conservare", "Don't keep")),
+        Control::button(2, [252, 99, 78, 27], tr!("Annulla", "Cancel")),
+    ];
+    let result = show(owner, tr!("Sessione", "Session"), [344, 140], &controls,
+        Some(close_session_proc), LPARAM(0))?;
+    Ok(match result {
+        1 | 3 | 11 | 13 => Some((result % 10 == 1, result >= 10)),
+        _ => None,
+    })
+}
+
+unsafe extern "system" fn close_session_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    let id = wp.0 as u16;
+    if msg == WM_COMMAND && matches!(id, 1 | 3) {
+        use windows::Win32::UI::Controls::{BM_GETCHECK, BST_CHECKED};
+        let checked = unsafe { GetDlgItem(Some(hwnd), i32::from(REMEMBER_CLOSE_SESSION)) }
+            .is_ok_and(|button| unsafe { SendMessageW(button, BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize });
+        let _ = unsafe { EndDialog(hwnd, isize::from(id) + if checked { 10 } else { 0 }) };
         return 1;
     }
     unsafe { choice_proc(hwnd, msg, wp, lp) }
@@ -1308,10 +1334,11 @@ const SETTINGS_LANG: u16 = 311;
 const SETTINGS_STARTUP: u16 = 313;
 const SETTINGS_TAP: u16 = 315;
 const SETTINGS_RECENT: u16 = 319;
+const SETTINGS_CLOSE_SESSION: u16 = 321;
 const SETTINGS_DEFAULT_PDF: u16 = 316;
 const SETTINGS_SHORTCUT: u16 = 317;
 const COMBOBOX: u16 = 0x0085;
-const SETTINGS_COMBOS: [u16; 4] = [SETTINGS_LANG, SETTINGS_STARTUP, SETTINGS_TAP, SETTINGS_RECENT];
+const SETTINGS_COMBOS: [u16; 5] = [SETTINGS_LANG, SETTINGS_STARTUP, SETTINGS_TAP, SETTINGS_RECENT, SETTINGS_CLOSE_SESSION];
 
 fn refresh_settings_combos_later(dialog: HWND) {
     // When focus or capture moves from one popup to another, notifications
@@ -1328,6 +1355,7 @@ pub enum SettingsAction {
 pub struct SettingsOptions {
     pub language: crate::language::LanguagePreference,
     pub startup_behavior: crate::data::StartupBehavior,
+    pub close_session_behavior: crate::data::CloseSessionBehavior,
     pub tap_turn: bool,
     pub recent_open_last_page: bool,
 }
@@ -1341,6 +1369,12 @@ const LANGUAGE_VALUES: [crate::language::LanguagePreference; 3] = [
 const STARTUP_VALUES: [crate::data::StartupBehavior; 2] = [
     crate::data::StartupBehavior::Home,
     crate::data::StartupBehavior::Restore,
+];
+
+const CLOSE_SESSION_VALUES: [crate::data::CloseSessionBehavior; 3] = [
+    crate::data::CloseSessionBehavior::Ask,
+    crate::data::CloseSessionBehavior::Keep,
+    crate::data::CloseSessionBehavior::Forget,
 ];
 
 fn settings_combo(id: u16, y: u16) -> Control<'static> {
@@ -1368,15 +1402,17 @@ pub fn settings(
         settings_combo(SETTINGS_TAP, 99),
         Control::label(318, [14, 123, 254, 12], tr!("Apertura dai PDF recenti", "Open from Recent PDFs")),
         settings_combo(SETTINGS_RECENT, 136),
-        Control::button(SETTINGS_DEFAULT_PDF, [14, 164, 254, 23],
+        Control::label(320, [14, 160, 254, 12], tr!("Sessione alla chiusura", "Session on exit")),
+        settings_combo(SETTINGS_CLOSE_SESSION, 173),
+        Control::button(SETTINGS_DEFAULT_PDF, [14, 201, 254, 23],
             tr!("Imposta come app predefinita per i PDF…", "Set as default PDF app…")),
-        Control::button(SETTINGS_SHORTCUT, [14, 190, 254, 23],
+        Control::button(SETTINGS_SHORTCUT, [14, 227, 254, 23],
             tr!("Crea collegamento sul desktop", "Create desktop shortcut")),
-        Control::button(1, [116, 224, 74, 25], tr!("Salva", "Save")),
-        Control::button(2, [194, 224, 74, 25], tr!("Annulla", "Cancel")),
+        Control::button(1, [116, 261, 74, 25], tr!("Salva", "Save")),
+        Control::button(2, [194, 261, 74, 25], tr!("Annulla", "Cancel")),
     ];
     let mut options = initial;
-    let result = show(owner, tr!("Preferenze", "Settings"), [282, 260], &controls,
+    let result = show(owner, tr!("Preferenze", "Settings"), [282, 297], &controls,
         Some(settings_proc), LPARAM((&raw mut options) as isize))?;
     let action = match result as u16 {
         1 => SettingsAction::None,
@@ -1399,6 +1435,12 @@ fn settings_labels(id: u16) -> [&'static str; 3] {
             tr!("Prima pagina", "First page"),
             tr!("Ultima pagina letta", "Last page read"),
             "",
+        ]
+    } else if id == SETTINGS_CLOSE_SESSION {
+        [
+            tr!("Chiedi ogni volta", "Ask every time"),
+            tr!("Conserva la sessione", "Keep the session"),
+            tr!("Non conservare la sessione", "Don't keep the session"),
         ]
     } else if id == SETTINGS_LANG {
         [tr!("Automatica", "Automatic"), "Italiano", "English"]
@@ -1525,6 +1567,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     fill_settings_combo(hwnd, SETTINGS_STARTUP, startup);
                     fill_settings_combo(hwnd, SETTINGS_TAP, usize::from(options.tap_turn));
                     fill_settings_combo(hwnd, SETTINGS_RECENT, usize::from(options.recent_open_last_page));
+                    let close = CLOSE_SESSION_VALUES.iter().position(|v| *v == options.close_session_behavior).unwrap_or(0);
+                    fill_settings_combo(hwnd, SETTINGS_CLOSE_SESSION, close);
                 }
                 return 1;
             }
@@ -1589,6 +1633,10 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                             .and_then(|i| STARTUP_VALUES.get(i).copied())
                         {
                             options.startup_behavior = startup_behavior;
+                        }
+                        if let Some(close) = settings_selection(hwnd, SETTINGS_CLOSE_SESSION)
+                            .and_then(|i| CLOSE_SESSION_VALUES.get(i).copied()) {
+                            options.close_session_behavior = close;
                         }
                         if let Some(tap) = settings_selection(hwnd, SETTINGS_TAP) {
                             options.tap_turn = tap != 0;

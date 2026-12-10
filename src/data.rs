@@ -87,6 +87,15 @@ pub enum StartupBehavior {
     Restore,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseSessionBehavior {
+    #[default]
+    Ask,
+    Keep,
+    Forget,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ResumeSession {
     pub entries: Vec<ScoreEntry>,
@@ -116,6 +125,7 @@ pub struct Settings {
     pub tap_turn: bool,
     pub pdf_default_prompt_seen: bool,
     pub startup_behavior: StartupBehavior,
+    pub close_session_behavior: CloseSessionBehavior,
     pub recent_open_last_page: bool,
     pub bpm: u16,
     pub beats: u8,
@@ -169,6 +179,7 @@ impl Default for Settings {
             tap_turn: false,
             pdf_default_prompt_seen: false,
             startup_behavior: StartupBehavior::default(),
+            close_session_behavior: CloseSessionBehavior::default(),
             recent_open_last_page: true,
             bpm: 96,
             beats: 4,
@@ -987,6 +998,9 @@ mod tests {
         let store = Store::at(scratch.0.join("state"));
         let prefs: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(prefs.startup_behavior, StartupBehavior::Home);
+        assert_eq!(prefs.close_session_behavior, CloseSessionBehavior::Ask);
+        let explicit: Settings = serde_json::from_str(r#"{"close_session_behavior":"forget"}"#).unwrap();
+        assert_eq!(explicit.close_session_behavior, CloseSessionBehavior::Forget);
         for legacy_value in ["ask", "restore", "close_documents"] {
             let legacy: Settings =
                 serde_json::from_value(serde_json::json!({ "close_behavior": legacy_value, "bpm": 110 })).unwrap();

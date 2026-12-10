@@ -304,7 +304,8 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
                     if let Some(files) = files {
                         use crate::dialog::UnsavedAnnotationsChoice as Choice;
                         let detached = state.borrow().detached_for_close(target);
-                        let choice = if files.is_empty() && detached.is_empty() { Ok(Choice::Remember) } else {
+                        let clean = files.is_empty() && detached.is_empty();
+                        let choice = if clean { Ok(Choice::Discard) } else {
                             let mut affected: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
                             for item in &detached {
                                 if !affected.iter().any(|path| sessions::path_key(path) == sessions::path_key(&item.path)) {
@@ -314,21 +315,40 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
                             if detached.is_empty() { crate::dialog::unsaved_annotations_choice(hwnd, &affected, window) }
                             else { crate::dialog::closing_recovery_choice(hwnd, &affected, window) }
                         };
-                        if matches!(choice, Ok(Choice::Save)) {
+                        let save = match choice {
+                            Ok(Choice::Save) => true,
+                            Ok(Choice::Discard) => false,
+                            Ok(Choice::Cancel) => continue,
+                            Err(error) => { state.borrow_mut().show_error(hwnd, &error.to_string()); continue; }
+                        };
+                        // Collect both decisions before committing or retiring any PDF drafts.
+                        // A cancellation in the second dialog leaves the PDFs and session intact.
+                        let (has_tabs, behavior) = {
+                            let app = state.borrow();
+                            (!app.workspace.tabs.is_empty(), app.settings.close_session_behavior)
+                        };
+                        use crate::data::CloseSessionBehavior as Behavior;
+                        let session = match (window && has_tabs, behavior) {
+                            (true, Behavior::Ask) => match crate::dialog::close_session_choice(hwnd) {
+                                Ok(Some((keep, remember))) => drafts::SessionOnClose { keep, remember },
+                                Ok(None) => continue,
+                                Err(error) => { state.borrow_mut().show_error(hwnd, &error.to_string()); continue; }
+                            },
+                            (true, Behavior::Forget) => drafts::SessionOnClose { keep: false, remember: false },
+                            _ => drafts::SessionOnClose { keep: true, remember: false },
+                        };
+                        if clean {
+                            let mut app = state.borrow_mut();
+                            if let drafts::CloseTarget::Tab(index) = target { app.close_clean_tab(hwnd, index); }
+                            else { app.finish_close_with_recovery(hwnd, target, &[], session); }
+                        } else if save {
                             match drafts::choose_recovery_copies(hwnd, &detached) {
-                                Ok(Some(copies)) => state.borrow_mut().begin_close_batch(hwnd, target, files, true, copies),
+                                Ok(Some(copies)) => state.borrow_mut().begin_close_batch(hwnd, target, files, true, copies, session),
                                 Ok(None) => {}
                                 Err(error) => state.borrow_mut().show_error(hwnd, &error),
                             }
                         } else {
-                            let mut app = state.borrow_mut();
-                            match choice {
-                                Ok(Choice::Remember) if window => app.finish_close(hwnd, target),
-                                Ok(Choice::Remember) => if let drafts::CloseTarget::Tab(index) = target { app.close_clean_tab(hwnd, index); },
-                                Ok(Choice::Discard) => app.begin_close_batch(hwnd, target, files, false, Vec::new()),
-                                Ok(Choice::Cancel | Choice::Save) => {}
-                                Err(error) => app.show_error(hwnd, &error.to_string()),
-                            }
+                            state.borrow_mut().begin_close_batch(hwnd, target, files, false, Vec::new(), session);
                         }
                     }
                 }
@@ -1077,21 +1097,37 @@ impl Reader {
         Some(ResumeSession { entries, page, concert: self.concert, view: self.view, label })
     }
 
-    fn finish_close(&mut self, hwnd: HWND, target: drafts::CloseTarget) {
-        self.finish_close_with_recovery(hwnd, target, &[]);
-    }
-
-    fn finish_close_with_recovery(&mut self, hwnd: HWND, target: drafts::CloseTarget, detached: &[(PathBuf, Option<PathBuf>)]) {
+    fn finish_close_with_recovery(&mut self, hwnd: HWND, target: drafts::CloseTarget,
+        detached: &[(PathBuf, Option<PathBuf>)], decision: drafts::SessionOnClose,
+    ) {
         self.save_reading_position(hwnd);
         if let Some(store) = &self.store {
-            let session = self.workspace_snapshot().and_then(|session|
-                drafts::replace_detached_entries(session, detached));
+            let session = if decision.keep {
+                self.workspace_snapshot().and_then(|session| drafts::replace_detached_entries(session, detached))
+            } else if !self.editing_saved_session {
+                // Don't erase an independent previous session merely because this one is forgotten.
+                self.workspace.previous.clone()
+            } else {
+                None
+            };
             if let Err(error) = store.save_workspace(session.as_ref())
                 .and_then(|_| store.save_recovery_workspace(None))
             {
                 self.show_error(hwnd, &trf!("Impossibile memorizzare la sessione: {error}",
                     "Couldn't remember the session: {error}"));
                 return;
+            }
+        }
+        if decision.remember {
+            use crate::data::CloseSessionBehavior as Behavior;
+            let close_session_behavior = if decision.keep { Behavior::Keep } else { Behavior::Forget };
+            if !self.commit_settings(hwnd, Settings { close_session_behavior, ..self.settings }) {
+                // The workspace was already stored successfully; still close as requested,
+                // but don't let a failed preference write go unnoticed.
+                crate::dialog::message(hwnd, "ScoreDraw",
+                    tr!("Non è stato possibile ricordare la scelta per le prossime chiusure.",
+                        "The choice couldn't be remembered for future exits."),
+                    MB_OK | MB_ICONWARNING);
             }
         }
         self.open_store_on_exit = matches!(target, drafts::CloseTarget::StoreUpdate);

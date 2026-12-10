@@ -146,8 +146,15 @@ pub(super) fn replace_detached_entries(mut session: crate::data::ResumeWorkspace
     (!session.tabs.is_empty()).then_some(session)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SessionOnClose {
+    pub keep: bool,
+    pub remember: bool,
+}
+
 pub(super) struct Batch {
     pub target: CloseTarget,
+    pub session: SessionOnClose,
     pub detached: DetachedPaths,
     pub result: mpsc::Receiver<(Vec<ScoreFile>, Vec<PathBuf>, Option<String>)>,
 }
@@ -286,7 +293,7 @@ impl Reader {
     }
 
     pub(super) fn begin_close_batch(&mut self, hwnd: HWND, target: CloseTarget, files: Vec<ScoreFile>,
-            save: bool, copies: Vec<(crate::data::RetainedPdf, PathBuf)>) {
+            save: bool, copies: Vec<(crate::data::RetainedPdf, PathBuf)>, session: SessionOnClose) {
         let Some(store) = self.store.clone() else { return };
         let detached: DetachedPaths = self.detached_for_close(target).into_iter().map(|item| {
             let destination = item.retained.as_ref().and_then(|retained|
@@ -338,7 +345,7 @@ impl Reader {
             self.show_error(hwnd, &error.to_string());
             return;
         }
-        self.close_batch = Some(Batch { target, detached, result: rx });
+        self.close_batch = Some(Batch { target, session, detached, result: rx });
         self.original_export = true;
         self.notify(hwnd, if save { tr!("Salvataggio dei PDF in corso…", "Saving PDFs…") }
             else { tr!("Chiusura delle bozze…", "Discarding drafts…") }.into());
@@ -360,7 +367,7 @@ impl Reader {
             self.show_error(hwnd, &error);
         } else {
             match batch.target {
-                CloseTarget::Window | CloseTarget::StoreUpdate => { self.finish_close_with_recovery(hwnd, batch.target, &batch.detached); return; }
+                CloseTarget::Window | CloseTarget::StoreUpdate => { self.finish_close_with_recovery(hwnd, batch.target, &batch.detached, batch.session); return; }
                 CloseTarget::Tab(index) => self.close_clean_tab(hwnd, index),
             }
         }

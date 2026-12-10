@@ -857,7 +857,83 @@ pub(crate) fn close_session_choice(owner: HWND) -> Result<Option<(bool, bool)>> 
     })
 }
 
+const CHECKBOX_PAINT_SUBCLASS: usize = 0x5344_2212;
+
+unsafe extern "system" fn checkbox_paint_proc(
+    hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM, id: usize, _: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::{
+        Controls::BST_CHECKED,
+        Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled},
+        Shell::{DefSubclassProc, RemoveWindowSubclass},
+    };
+    unsafe {
+        // Keep the native checkbox for input, keyboard, accessibility and state.
+        // Paint only its client pixels in the same buffered frame as the dialog buttons.
+        if matches!(message, WM_PAINT | WM_PRINTCLIENT) {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = if message == WM_PAINT { BeginPaint(hwnd, &mut paint) } else { HDC(wp.0 as _) };
+            let mut area = RECT::default();
+            if !dc.is_invalid() && GetClientRect(hwnd, &mut area).is_ok() {
+                let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as i32;
+                let px = |n: i32| (n * dpi + 48) / 96;
+                let enabled = IsWindowEnabled(hwnd).as_bool();
+                let hovered = enabled && button_hovered(hwnd);
+                let focused = GetFocus() == hwnd
+                    && SendMessageW(hwnd, WM_QUERYUISTATE, None, None).0 & UISF_HIDEFOCUS as isize == 0;
+                let checked = DefSubclassProc(hwnd, BM_GETCHECK, WPARAM(0), LPARAM(0)).0
+                    == BST_CHECKED.0 as isize;
+                let pressed = DefSubclassProc(hwnd, BM_GETSTATE, WPARAM(0), LPARAM(0)).0 & 4 != 0;
+                let mut title = [0; 256];
+                let count = GetWindowTextW(hwnd, &mut title).max(0) as usize;
+                let title = String::from_utf16_lossy(&title[..count]);
+                draw_control_frame(dc, area, |dc| {
+                    use crate::icons::{self, Glyph};
+                    fill(dc, area, BACKGROUND);
+                    let top = (area.bottom - px(18)) / 2;
+                    let mark = RECT { left: px(1), top, right: px(19), bottom: top + px(18) };
+                    let border = if pressed || focused || (enabled && checked) { ACCENT }
+                        else if hovered { COLORREF(0x9fdcc7) } else if enabled { COLORREF(0x6b796b) }
+                        else { DISABLED_TEXT };
+                    rounded(dc, mark, border, px(6));
+                    let inset = px(1);
+                    let interior = RECT { left: mark.left + inset, top: mark.top + inset,
+                        right: mark.right - inset, bottom: mark.bottom - inset };
+                    let shade = if enabled && checked {
+                        if hovered { COLORREF(0x9fdcc7) } else { ACCENT }
+                    } else if hovered || pressed { COLORREF(0x485746) } else { SURFACE };
+                    rounded(dc, interior, shade, px(5));
+                    if checked {
+                        icons::draw(dc, Glyph::Check, mark, px(15) as f32,
+                            if enabled { BACKGROUND } else { DISABLED_TEXT });
+                    }
+                    let bounds = RECT { left: px(28), ..area };
+                    crate::reader::text_left(dc, bounds, &title,
+                        if !enabled { DISABLED_TEXT } else if hovered { ACCENT } else { TEXT }, px(14));
+                });
+            }
+            if message == WM_PAINT { let _ = EndPaint(hwnd, &paint); }
+            return LRESULT(0);
+        }
+        let result = DefSubclassProc(hwnd, message, wp, lp);
+        if message == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(checkbox_paint_proc), id);
+        } else if matches!(message, BM_SETCHECK | BM_SETSTATE | WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE | WM_UPDATEUISTATE | WM_SETTEXT) {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        result
+    }
+}
+
 unsafe extern "system" fn close_session_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if msg == WM_INITDIALOG
+        && let Ok(checkbox) = unsafe { GetDlgItem(Some(hwnd), i32::from(REMEMBER_CLOSE_SESSION)) }
+    {
+        use windows::Win32::UI::Shell::SetWindowSubclass;
+        track_button_hover(checkbox);
+        let _ = unsafe { SetWindowSubclass(checkbox, Some(checkbox_paint_proc), CHECKBOX_PAINT_SUBCLASS, 0) };
+    }
     let id = wp.0 as u16;
     if msg == WM_COMMAND && matches!(id, 1 | 3) {
         use windows::Win32::UI::Controls::BST_CHECKED;

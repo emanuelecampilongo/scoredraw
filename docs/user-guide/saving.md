@@ -36,7 +36,7 @@ Imagine you marked a breath and highlighted your entrance in Act I. You want you
 
 A changed PDF tab shows an unsaved marker. This can mean annotations, bookmarks, or both. The save prompt lists the affected PDFs.
 
-1. **Decide what to do with PDF edits.** Choose **Save** (or **Save all** for multiple PDFs) to write changes into the files, **Don't save** to discard those changes when closing, or **Cancel** to return to the workspace. If there are no unsaved changes, this step is skipped.
+1. **Decide what to do with PDF edits.** Choose **Save all** when quitting the app (or **Save** when closing a single changed PDF) to write changes into the files, **Don't save** or **Discard** to discard those changes, or **Cancel** to return to the workspace. If there are no unsaved changes, this step is skipped.
 2. **When closing the app with open tabs, decide whether to keep the session.** **Keep session** remembers your open tabs, reading positions and open setlists on this device. **Don't keep** closes without storing the current workspace and leaves any separately stored session intact. **Cancel** returns to the workspace without carrying out either decision.
 
 **Remember my choice** applies only to the session prompt, never to PDF edits. To see the prompt again, open **Edit → Settings → Session on exit** and select **Ask every time**.
@@ -51,6 +51,6 @@ If a PDF goes missing while open and ScoreDraw offers to save a recovered copy t
 2. Check both the tabs and the annotations or bookmarks you expected. Then use **File → Save** for the files that should carry those changes.
 3. If the file has been moved, replaced, or edited externally since you made the draft, do not assume that the draft will match the current PDF. Save to a PDF before moving or replacing files, and keep the original around while you verify the new copy.
 
-**Check once before rehearsal:** add a mark to a test copy, close the app with **Save** and **Keep session**, and reopen it from Home. Check that the open score and reading position return. Then open the same PDF independently to confirm the mark travels with the file.
+**Check once before rehearsal:** add a mark to a test copy, close the app with **Save all** and **Keep session**, and reopen it from Home. Check that the open score and reading position return. Then open the same PDF independently to confirm the mark travels with the file.
 
 Next: [Settings and troubleshooting](troubleshooting.md)

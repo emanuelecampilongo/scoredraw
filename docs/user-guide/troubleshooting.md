@@ -27,11 +27,31 @@ Open **Edit → Settings**. Select **Save** after changing the options.
 
 **My bookmarks are missing on another computer.** Save the bookmarks with **File → Save** or create a copy using **Save as** before moving the file. Unsaved bookmarks are local drafts, just like unsaved markings.
 
-**A recent PDF or setlist score no longer opens.** Check that the PDF still exists where ScoreDraw expects it and that its drive is connected. Re-add the PDF at its new location if necessary. If ScoreDraw still has a missing PDF open and offers a recovered copy when closing, save it before discarding anything.
+**A recent PDF or setlist score no longer opens.** Check that the PDF still exists and that its drive is connected. For a setlist entry, use **Relink PDF** on its row to point to the moved file. For a recent PDF, use **Open PDF** to open it from its new location. If ScoreDraw still has a missing PDF open and offers a recovered copy when closing, save it before discarding anything.
 
 **I cannot save over the original.** Check that the folder is writable and the file is not locked. Try **Save as** to a different writable folder, verify the copy, and only then discard unsaved work from the source tab.
 
 **The tuner shows no usable pitch.** Check your Windows microphone input and desktop app microphone permissions. Use a single sustained note in a quiet space, rather than a chord or a recording with other instruments.
+
+## Update from the Microsoft Store
+
+The Store-installed app can show an **Update available** notice. Choose **Close and open Store**, deal with any unsaved PDF edits and session prompts as usual, then install the update from the Store. Choose **Later** if you need to keep reading. The notice stays out of the way while you are reading a setlist in full screen. You can also close ScoreDraw and check for updates directly in the Microsoft Store.
+
+## Keyboard shortcuts at a glance
+
+| Task | Shortcut |
+| --- | --- |
+| Open a PDF, or close the current tab | **Ctrl+O** / **Ctrl+W** |
+| Switch forward or backward through PDF tabs | **Ctrl+Tab** / **Ctrl+Shift+Tab** |
+| Save the current score, or save an editable copy | **Ctrl+S** / **Ctrl+Shift+S** |
+| Open page navigation, or focus search in Home/page navigation | **Ctrl+G** / **Ctrl+F** |
+| Open bookmarks or setlists | **Ctrl+B** / **Ctrl+L** |
+| Previous or next page | **Left** / **Right**, or **Page Up** / **Page Down**; **Space** also advances |
+| Fit page, zoom in or out, or toggle full screen | **Ctrl+0**, **+** / **−**, **F11** |
+| Undo or redo an edit, or delete a selected shape | **Ctrl+Z** / **Ctrl+Y**, **Delete** |
+| Open metronome or tuner | **Ctrl+M** / **Ctrl+T** |
+
+**Esc** dismisses the active menu or side panel. It can also close the radial menu or leave full screen after any open panel has been dismissed.
 
 ## Report a problem
 

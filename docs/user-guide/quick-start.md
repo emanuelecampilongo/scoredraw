@@ -1,6 +1,6 @@
 # Mark your first entrance
 
-[← User guide](README.md) · ScoreDraw 0.4.26
+[← User guide](README.md) · ScoreDraw 0.4.27
 
 **Goal:** take a page from your rehearsal score, mark one breath or entrance, and create a cue that takes you back to that page.
 
@@ -19,7 +19,7 @@ Use Rossini’s *Il barbiere di Siviglia* if you have a copy, or follow the exer
 ## 2. Mark the breath, then highlight the entrance
 
 1. Open the **radial menu** if it is collapsed and select **Pen**.
-2. Put a small breath mark above the staff before your entrance. Use **Undo** (**Ctrl+Z**) if you place it over a lyric or on the wrong side of a barline.
+2. Put a small breath mark above the staff before your entrance. Press **Ctrl+Z** to undo if you place it over a lyric or on the wrong side of a barline.
 3. Switch to **Highlight**. Mark the opening words or the first beat of the passage rather than the whole system.
 4. Switch to **Browse** before returning to reading or panning around a zoomed page.
 

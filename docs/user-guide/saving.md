@@ -45,6 +45,10 @@ A changed PDF tab shows an unsaved marker. This can mean annotations, bookmarks,
 
 If a PDF goes missing while open and ScoreDraw offers to save a recovered copy to a new location, save it before discarding anything.
 
+## If another app changes the same PDF
+
+If ScoreDraw reports **The PDF has changed. Reopen it before continuing.**, the file it opened no longer matches the current file on disk. ScoreDraw blocks the write rather than overwriting the newer file. Leave the tab open and make a backup of the current file before deciding which version to use. Check what is saved in each version before you close, reload or discard anything. Reopen the current PDF before making further changes to it; do not assume an older draft can be applied to a newer file.
+
 ## Recover after an interruption
 
 1. If ScoreDraw finds recoverable work on launch, choose **Resume session**. Choosing **Not now** takes you to Home; **Resume previous session** lets you come back later.

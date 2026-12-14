@@ -11,11 +11,15 @@
 | You're switching between a piano-vocal score and a full score | Open each as its own PDF tab. |
 | You want to follow a whole programme in order | Open a [setlist](practice.md) instead of arranging your tabs as a programme. |
 
+## Find a recent file or a page
+
+On Home, type part of the filename into **Search recent PDFs**. In **View → Go to page**, enter a PDF page number or pick a thumbnail. In a setlist entry with a page range, the thumbnails and number field are limited to that range. **Ctrl+F** focuses the search field on Home or in the page chooser; it does not search for words in the score.
+
 ## Turn pages and zoom
 
 Use the on-screen arrows, Left/Right, or Page Up/Page Down to turn pages. Space moves forward. On a touch screen use a page swipe in **Browse** mode; edge taps can also turn pages when enabled in **Edit → Settings → Edge tap**.
 
-Pinch with two fingers on a touch screen or hold Ctrl while rolling the mouse wheel to zoom around a point. Use **Browse** to pan rather than writing on the score. **View → Fit page** or **Ctrl+0** returns to the full page; **View → Full screen** (**F11**) gives the score more room.
+Pinch with two fingers on a touch screen or hold Ctrl while rolling the mouse wheel to zoom around a point. Use **Browse** to pan rather than writing on the score. **View → Fit page** or **Ctrl+0** returns to the full page; **View → Full screen** (**F11**) gives the score more room. Use **+** and **−** to zoom in steps, or select the zoom percentage in the bottom controls to open a slider. With a mouse, you can also hold the middle button and drag a zoomed page.
 
 > [!TIP]
 > If you're jumping to a cue from a paper part, use the PDF page position, not necessarily the printed page number. If you don't know the position, the thumbnails are usually quicker.
@@ -25,7 +29,7 @@ Pinch with two fingers on a touch screen or hold Ctrl while rolling the mouse wh
 1. Open the page where the first scene starts and choose **View → Bookmarks**. Use **+ → At the end** to create *Act I*.
 2. Find an entrance in that act. In the bookmark panel select *Act I*, then choose **+ → As a child of the selected bookmark** where available. Name the new bookmark *Entrance* and confirm the page. If selecting *Act I* changed the displayed page, enter the entrance’s PDF page number explicitly.
 3. Use the arrow beside *Act I* to fold or unfold its cues. Select *Entrance* to test the destination.
-4. Use the pencil to rename or retarget a selected bookmark and the bin to remove it. Select **File → Save** when you've finished; a bookmark-only edit is still an unsaved change.
+4. Use the pencil to rename or retarget a selected bookmark and the bin to remove it. The **+** menu also offers **At the beginning** and, when there is a selection, **After the selected bookmark**. Select **File → Save** when you've finished; a bookmark-only edit is still an unsaved change.
 
 <img src="images/04-bookmarks.png" width="760" alt="ScoreDraw showing a bookmark list with named page destinations">
 

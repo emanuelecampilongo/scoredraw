@@ -3,7 +3,6 @@ use crate::dialog::{self, Control, LIST};
 use crate::icons::{self, Glyph};
 use crate::reader::{ACCENT, ALERT, BACKGROUND, MUTED, PANEL, SURFACE, TEXT, Surface, fill, inside, point_from_mouse, rounded, text, text_left};
 use std::cell::RefCell;
-use std::path::Path;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT};
@@ -21,6 +20,8 @@ const CREATE: u16 = 110;
 const RENAME: u16 = 111;
 const DELETE: u16 = 112;
 const ADD_PDFS: u16 = 120;
+const ADD_PLACEHOLDER: u16 = 121;
+const EDIT_ENTRY: u16 = 127;
 const REMOVE: u16 = 124;
 const LOCATE: u16 = 125;
 const RANGE: u16 = 126;
@@ -64,8 +65,9 @@ pub fn show(owner: HWND, store: &Store, lists: Vec<Setlist>, open: Vec<String>, 
         Control::button(RENAME, [93, 12, 17, 22], tr!("Rinomina", "Rename")),
         Control::button(DELETE, [112, 12, 17, 22], tr!("Elimina scaletta", "Delete setlist")),
         list(LISTS, [16, 41, 111, 159]),
-        Control::label(201, [141, 18, 168, 13], tr!("Spartiti", "Scores")),
-        Control::button(ADD_PDFS, [314, 12, 100, 22], tr!("Aggiungi PDF…", "Add PDFs…")),
+        Control::label(201, [141, 18, 52, 13], tr!("Brani", "Pieces")),
+        Control::button(ADD_PLACEHOLDER, [210, 12, 104, 22], tr!("Segnaposto +", "Placeholder +")),
+        Control::button(ADD_PDFS, [318, 12, 96, 22], tr!("Aggiungi PDF", "Add PDFs")),
         list(SCORES, [141, 41, 269, 159]),
         Control::label(STATUS, [14, 217, 245, 17], ""),
         Control::button(CANCEL, [268, 212, 57, 25], tr!("Chiudi", "Close")),
@@ -158,7 +160,7 @@ impl Library {
 
     fn refresh_scores(&mut self, hwnd: HWND) {
         self.hovered_action = None;
-        self.missing = self.scores().iter().map(|path| !path.path().is_file()).collect();
+        self.missing = self.scores().iter().map(|entry| entry.pdf_path().is_some_and(|p| !p.is_file())).collect();
         let scores = self.scores();
         dialog::rows(
             hwnd,
@@ -173,7 +175,7 @@ impl Library {
 
     fn update_controls(&self, hwnd: HWND) {
         let scores = self.scores();
-        for id in [RENAME, DELETE, ADD_PDFS] {
+        for id in [RENAME, DELETE, ADD_PDFS, ADD_PLACEHOLDER] {
             dialog::enable(hwnd, id, self.list.is_some());
         }
         dialog::enable(hwnd, PLAY, !scores.is_empty());
@@ -260,7 +262,15 @@ impl Library {
                 }
             }
             ADD_PDFS => self.add(hwnd)?,
-            REMOVE | LOCATE | RANGE => {
+            ADD_PLACEHOLDER => {
+                let Some(list_index) = self.list else { return Ok(()) };
+                let Some((title, note)) = dialog::placeholder_fields(hwnd, "", "", false).map_err(|e| e.to_string())? else { return Ok(()) };
+                let mut list = self.lists[list_index].clone();
+                let index = list.scores.len();
+                list.scores.push(ScoreEntry::placeholder(title, note));
+                self.update(hwnd, list_index, list, Some(index))?;
+            }
+            REMOVE | LOCATE | RANGE | EDIT_ENTRY => {
                 let (Some(list_index), Some(index)) = (self.list, self.score) else {
                     return Ok(());
                 };
@@ -278,10 +288,13 @@ impl Library {
                         let Some(path) = files.into_iter().next() else {
                             return Ok(());
                         };
-                        list.scores[index] = ScoreEntry::new(path, list.scores[index].range());
+                        let entry = &list.scores[index];
+                        if entry.pdf_path().is_none() { return Ok(()); }
+                        list.scores[index] = ScoreEntry::with_pdf(path, entry.range(), entry.alias().unwrap_or(""));
                     }
                     RANGE => {
                         let entry = &list.scores[index];
+                        let Some(path) = entry.pdf_path() else { return Ok(()) };
                         let initial = entry.range().map_or_else(String::new, |(start, end)| format!("{start}-{end}"));
                         let Some(value) = dialog::prompt_text(
                             hwnd, tr!("Intervallo pagine", "Page range"),
@@ -290,7 +303,20 @@ impl Library {
                         ).map_err(|error| error.to_string())? else {
                             return Ok(());
                         };
-                        list.scores[index] = ScoreEntry::new(entry.path().to_owned(), parse_range(&value)?);
+                        list.scores[index] = ScoreEntry::with_pdf(path.to_owned(), parse_range(&value)?, entry.alias().unwrap_or(""));
+                    }
+                    EDIT_ENTRY => {
+                        let entry = &list.scores[index];
+                        if let ScoreEntry::Placeholder { placeholder, title, note } = entry {
+                            let Some((title, note)) = dialog::placeholder_fields(hwnd, title, note, true).map_err(|e| e.to_string())? else { return Ok(()) };
+                            list.scores[index] = ScoreEntry::Placeholder { placeholder: placeholder.clone(), title, note };
+                        } else if let Some(path) = entry.pdf_path() {
+                            let Some(title) = dialog::prompt_text(hwnd, tr!("Titolo nella scaletta", "Title in setlist"),
+                                tr!("Vuoto = nome del PDF.", "Blank = PDF filename."),
+                                entry.alias().unwrap_or(""), tr!("Salva", "Save"), |value| validate_text(value, 160, false))
+                                .map_err(|error| error.to_string())? else { return Ok(()) };
+                            list.scores[index] = ScoreEntry::with_pdf(path.to_owned(), entry.range(), &title);
+                        }
                     }
                     _ => return Ok(()),
                 }
@@ -306,7 +332,7 @@ impl Library {
                 }
                 let missing: Vec<_> = scores
                     .iter()
-                    .filter(|path| !path.path().is_file())
+                    .filter(|entry| entry.pdf_path().is_some_and(|path| !path.is_file()))
                     .map(entry_title)
                     .collect();
                 if !missing.is_empty() {
@@ -480,7 +506,8 @@ impl Library {
             icons::draw(item.hDC, Glyph::Move, leading, px(17) as f32, tone);
         }
         let missing = !is_list && self.missing.get(index) == Some(&true);
-        let title_right = if is_list { row.right - px(8) } else { row.right - px(103) };
+        let placeholder = !is_list && self.scores().get(index).is_some_and(|entry| entry.pdf_path().is_none());
+        let title_right = if is_list { row.right - px(8) } else if placeholder { row.right - px(70) } else { row.right - px(135) };
         text_left(
             item.hDC,
             RECT {
@@ -493,7 +520,9 @@ impl Library {
             px(15),
         );
         if !is_list {
-            for (action, glyph, slot) in [(RANGE, Glyph::PageRange, 2), (LOCATE, Glyph::FolderOpen, 1), (REMOVE, Glyph::Trash, 0)] {
+            for (action, glyph, slot) in [(EDIT_ENTRY, Glyph::Pencil, if placeholder { 1 } else { 3 }),
+                (RANGE, Glyph::PageRange, 2), (LOCATE, Glyph::FolderOpen, 1), (REMOVE, Glyph::Trash, 0)] {
+                if placeholder && matches!(action, RANGE | LOCATE) { continue; }
                 let bounds = row_action_rect(row, dpi, slot);
                 let pressed = matches!(self.contact, Some(RowContact::Action { index: i, action: a }) if i == index && a == action);
                 let hovered = self.contact.is_none() && self.hovered_action == Some((index, action));
@@ -525,18 +554,18 @@ fn parse_range(value: &str) -> Result<Option<(u32, u32)>, &'static str> {
 }
 
 fn entry_title(entry: &ScoreEntry) -> String {
-    let title = title(entry.path());
+    let title = entry.display_title();
+    let title = if entry.pdf_path().is_none() { format!("{} · {title}", tr!("Segnaposto", "Placeholder")) } else { title };
     match entry.range() {
         Some((start, end)) => format!("{title} · {start}–{end}"),
         None => title,
     }
 }
 
-fn title(path: &Path) -> String {
-    path.file_stem()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
+fn validate_text(value: &str, max: usize, required: bool) -> Result<(), &'static str> {
+    if required && value.trim().is_empty() { return Err(tr!("Inserisci un titolo.", "Enter a title.")); }
+    if value.chars().count() > max { return Err(tr!("Il testo è troppo lungo.", "Text is too long.")); }
+    Ok(())
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
@@ -674,10 +703,11 @@ fn row_at(control: HWND, point: POINT, count: usize) -> Option<(usize, RECT)> {
     (found.0 != LB_ERR as isize).then_some((index, bounds))
 }
 
-fn row_action(bounds: RECT, dpi: u32, point: POINT) -> Option<u16> {
-    [(RANGE, 2), (LOCATE, 1), (REMOVE, 0)].into_iter().find_map(|(action, slot)| {
-        inside(row_action_rect(row_body(bounds, dpi), dpi, slot), point).then_some(action)
-    })
+fn row_action(bounds: RECT, dpi: u32, point: POINT, entry: &ScoreEntry) -> Option<u16> {
+    let placeholder = entry.pdf_path().is_none();
+    [(EDIT_ENTRY, if placeholder { 1 } else { 3 }), (RANGE, 2), (LOCATE, 1), (REMOVE, 0)]
+        .into_iter().filter(|(action, _)| !placeholder || !matches!(*action, RANGE | LOCATE))
+        .find_map(|(action, slot)| inside(row_action_rect(row_body(bounds, dpi), dpi, slot), point).then_some(action))
 }
 
 fn move_score(state: &mut Library, hwnd: HWND, from: usize, to: usize) -> Result<(), String> {
@@ -758,7 +788,7 @@ fn touch_row(state: &mut Library, hwnd: HWND, control: HWND, message: u32, id: u
         if message == WM_POINTERDOWN {
             if state.touch.is_some() { return Some(Ok(())); }
             let Some((index,bounds)) = hit() else { return Some(Ok(())); };
-            let intent = if let Some(action) = row_action(bounds,dpi,point) {
+            let intent = if let Some(action) = row_action(bounds,dpi,point,&state.scores()[index]) {
                 TouchIntent::Action(action)
             } else if point.x < bounds.left + (44*dpi/96) as i32 && count > 1 {
                 TouchIntent::Handle
@@ -810,7 +840,7 @@ fn touch_row(state: &mut Library, hwnd: HWND, control: HWND, message: u32, id: u
         let _ = InvalidateRect(Some(control), None, false);
         match contact {
             Some(RowContact::Action { index, action }) if !touch.moved &&
-                hit().is_some_and(|(row,bounds)| row == index && row_action(bounds,dpi,point)==Some(action)) =>
+                hit().is_some_and(|(row,bounds)| row == index && row_action(bounds,dpi,point,&state.scores()[index])==Some(action)) =>
                 Some(state.command(hwnd,action,0)),
             Some(RowContact::Drag { from,to,.. }) => {
                 let mut client = RECT::default();
@@ -871,7 +901,7 @@ unsafe extern "system" fn score_list_proc(
         let action = match message {
             WM_LBUTTONDOWN => {
                 if let Some((index, bounds)) = hit().filter(|(_, bounds)| inside(*bounds, point)) {
-                    state.contact = if let Some(action) = row_action(bounds, dpi, point) {
+                    state.contact = if let Some(action) = row_action(bounds, dpi, point, &state.scores()[index]) {
                         Some(RowContact::Action { index, action })
                     } else if point.x < bounds.left + (44 * dpi / 96) as i32 && count > 1 {
                         SetTimer(Some(control), DRAG_TIMER, 16, None);
@@ -903,11 +933,12 @@ unsafe extern "system" fn score_list_proc(
                 };
                 let _ = TrackMouseEvent(&mut track);
                 let row = hit().filter(|(_, bounds)| inside(*bounds, point));
-                let hover = row.and_then(|(index, bounds)| row_action(bounds, dpi, point).map(|id| (index, id)));
+                let hover = row.and_then(|(index, bounds)| row_action(bounds, dpi, point, &state.scores()[index]).map(|id| (index, id)));
                 update_score_action_hover(&mut state, control, hover);
-                if let Some((_, bounds)) = row {
-                    let hint = match row_action(bounds, dpi, point) {
+                if let Some((index, bounds)) = row {
+                    let hint = match row_action(bounds, dpi, point, &state.scores()[index]) {
                         Some(RANGE) => Some(tr!("Intervallo pagine", "Page range")),
+                        Some(EDIT_ENTRY) => Some(tr!("Modifica titolo o segnaposto", "Edit title or placeholder")),
                         Some(LOCATE) => Some(tr!("Ricollega PDF", "Relink PDF")),
                         Some(REMOVE) => Some(tr!("Rimuovi dalla scaletta", "Remove from setlist")),
                         _ if point.x < bounds.left + (44 * dpi / 96) as i32 && count > 1 =>
@@ -943,7 +974,7 @@ unsafe extern "system" fn score_list_proc(
                 let _ = InvalidateRect(Some(control), None, false);
                 let result = match contact {
                     RowContact::Action { index, action }
-                        if hit().is_some_and(|(row, bounds)| row == index && row_action(bounds, dpi, point) == Some(action)) =>
+                        if hit().is_some_and(|(row, bounds)| row == index && row_action(bounds, dpi, point, &state.scores()[index]) == Some(action)) =>
                             state.command(hwnd, action, 0),
                     RowContact::Drag { from, to, .. } => {
                         let mut client = RECT::default();
@@ -977,6 +1008,25 @@ mod touch_tests {
     fn contact(intent: TouchIntent) -> RowTouch {
         RowTouch { id: 1, index: 0, origin: POINT { x: 10, y: 10 },
             last: POINT { x: 10, y: 10 }, grab_y: 10, top: 0, intent, moved: false }
+    }
+
+    #[test]
+    fn virtual_rows_expose_edit_remove_but_no_pdf_actions() {
+        let bounds = RECT { left: 0, top: 0, right: 400, bottom: 45 };
+        let rest = ScoreEntry::placeholder("Pause".into(), "".into());
+        let pdf = ScoreEntry::Whole(std::path::PathBuf::from("score.pdf"));
+        let point = |slot| {
+            let outer = row_action_rect(row_body(bounds, 96), 96, slot);
+            POINT { x: (outer.left + outer.right) / 2, y: (outer.top + outer.bottom) / 2 }
+        };
+        assert_eq!(row_action(bounds, 96, point(3), &pdf), Some(EDIT_ENTRY));
+        assert_eq!(row_action(bounds, 96, point(2), &pdf), Some(RANGE));
+        assert_eq!(row_action(bounds, 96, point(1), &pdf), Some(LOCATE));
+        assert_eq!(row_action(bounds, 96, point(0), &pdf), Some(REMOVE));
+        assert_eq!(row_action(bounds, 96, point(3), &rest), None);
+        assert_eq!(row_action(bounds, 96, point(2), &rest), None);
+        assert_eq!(row_action(bounds, 96, point(1), &rest), Some(EDIT_ENTRY));
+        assert_eq!(row_action(bounds, 96, point(0), &rest), Some(REMOVE));
     }
 
     #[test]

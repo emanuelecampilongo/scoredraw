@@ -746,7 +746,13 @@ impl Reader {
     }
 
     pub(super) fn load_bookmarks(&mut self, hwnd: HWND) {
-        let Some(source) = self.current_score().map(|score| score.source.clone()) else {
+        let Some(source) = self.current_score().and_then(|score| score.source.clone()) else {
+            self.bookmark_source = None;
+            self.bookmark_loading = None;
+            self.bookmarks = None;
+            self.collapsed_bookmarks.clear();
+            self.overlay.selected_bookmark = None;
+            self.bookmark_status = tr!("Nessun PDF per questo segnaposto.", "No PDF for this placeholder.").into();
             return;
         };
         if self.bookmark_source.as_ref() == Some(&source) {
@@ -835,6 +841,7 @@ impl Reader {
     }
 
     fn save_bookmarks(&mut self, hwnd: HWND, bookmarks: Bookmarks) -> bool {
+        if self.current_score().is_some_and(|score| score.source.is_none()) { return false; }
         if self.original_export {
             self.notify(
                 hwnd,
@@ -850,7 +857,7 @@ impl Reader {
         let Some((store, source)) = self.store.as_ref().zip(self.bookmark_source.clone()) else {
             return false;
         };
-        let current = self.current_score().filter(|score| score.source == source);
+        let current = self.current_score().filter(|score| score.source.as_ref() == Some(&source));
         let valid = current.and_then(|score| score.retained.as_ref())
             .map_or_else(|| source.open_checked().map(drop), |held| held.verify());
         match valid.and_then(|_| crate::data::write_json(&store.bookmarks_path(&source), &bookmarks)) {
@@ -913,7 +920,7 @@ impl Reader {
                         && self
                             .scores
                             .iter()
-                            .any(|score| result.written.contains(&score.source.path))
+                            .any(|score| score.source.as_ref().is_some_and(|source| result.written.contains(&source.path)))
                     {
                         let files = self
                             .scores
@@ -1716,7 +1723,7 @@ fn export_scope_dialog(hwnd: HWND, state: &RefCell<Reader>, store: &Store, allow
         if !app.can_finalize() {
             return;
         }
-        let Some(source) = app.current_score().map(|score| score.source.clone()) else {
+        let Some(source) = app.current_score().and_then(|score| score.source.clone()) else {
             return;
         };
         app.ink.cancel_contact();
@@ -1727,8 +1734,9 @@ fn export_scope_dialog(hwnd: HWND, state: &RefCell<Reader>, store: &Store, allow
             let mut seen = std::collections::HashSet::new();
             app.scores
                 .iter()
-                .filter(|score| seen.insert(&score.source.path))
-                .map(|score| score.source.clone())
+                .filter_map(|score| score.source.as_ref())
+                .filter(|source| seen.insert(&source.path))
+                .cloned()
                 .collect()
         } else {
             Vec::new()
@@ -1869,7 +1877,7 @@ pub(super) fn bookmark_dialog(hwnd: HWND, state: &RefCell<Reader>) {
         let Some(bookmarks) = &app.bookmarks else {
             return;
         };
-        let Some(score) = app.current_score() else {
+        let Some(score) = app.current_score().filter(|score| score.source.is_some()) else {
             return;
         };
         let (caption, title, page) = if let Event::BookmarkEdit(index) = event {

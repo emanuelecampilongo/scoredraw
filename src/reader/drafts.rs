@@ -11,13 +11,14 @@ fn documents(store: &Store, tabs: &[ResumeSession],
     let mut dirty = HashMap::new();
     let mut checked = std::collections::HashSet::new();
     for entry in tabs.iter().flat_map(|tab| &tab.entries) {
-        let key = sessions::path_key(entry.path());
+        let Some(path) = entry.pdf_path() else { continue };
+        let key = sessions::path_key(path);
         if !checked.insert(key.clone()) { continue; }
         let file = match retained.and_then(|files| files.get(&key)) {
             // The open tab already knows its revision. In particular, never
             // rehash all open PDFs on every tab insertion.
             Some(held) => held.source.clone(),
-            None => match store.open_draft_source(entry.path()) {
+            None => match store.open_draft_source(path) {
                 Ok(file) => file,
                 Err(_) => continue,
             },
@@ -126,10 +127,11 @@ pub(super) fn replace_detached_entries(mut session: crate::data::ResumeWorkspace
     session.tabs.retain_mut(|tab| {
         let before = tab.entries.len();
         tab.entries.retain_mut(|entry| {
-            let key = sessions::path_key(entry.path());
+            let Some(path) = entry.pdf_path() else { return true };
+            let key = sessions::path_key(path);
             match detached.iter().find(|(old, _)| sessions::path_key(old) == key) {
                 Some((_, Some(destination))) => {
-                    *entry = ScoreEntry::new(destination.clone(), entry.range());
+                    *entry = ScoreEntry::with_pdf(destination.clone(), entry.range(), entry.alias().unwrap_or(""));
                     true
                 }
                 Some((_, None)) => false,
@@ -162,7 +164,7 @@ pub(super) struct Batch {
 impl Reader {
     pub(super) fn tab_is_dirty(&self, index: usize) -> bool {
         self.workspace.tabs.get(index).is_some_and(|tab|
-            tab.entries.iter().any(|entry| self.dirty_documents.contains_key(&sessions::path_key(entry.path()))))
+            tab.entries.iter().filter_map(ScoreEntry::pdf_path).any(|path| self.dirty_documents.contains_key(&sessions::path_key(path))))
     }
 
     pub(super) fn refresh_drafts(&mut self) {
@@ -177,8 +179,12 @@ impl Reader {
 
     pub(super) fn mark_pdf_dirty(&mut self, hwnd: HWND) {
         if !self.ink.has_unsaved() { return; }
-        let Some(score) = self.current_score() else { return };
-        self.mark_document_dirty(hwnd, score.source.clone());
+        // While an adjacent frame loads, visible may still be the prior page.
+        // Drafts belong to its underlying PDF, never to the incoming virtual page.
+        let page = self.visible.as_ref().filter(|(key,_)| key.session == self.session).map_or(self.selected, |(key,_)| key.index);
+        let Some(source) = self.scores.iter().rev().find(|score| page >= score.first_page && page - score.first_page < score.count)
+            .and_then(|score| score.source.clone()) else { return };
+        self.mark_document_dirty(hwnd, source);
     }
 
     pub(super) fn mark_document_dirty(&mut self, hwnd: HWND, file: ScoreFile) {
@@ -246,7 +252,8 @@ impl Reader {
             if matches!(target, CloseTarget::Tab(at) if at != index) { continue; }
             let mut checked = std::collections::HashSet::new();
             for entry in &tab.entries {
-                let key = sessions::path_key(entry.path());
+                let Some(path) = entry.pdf_path() else { continue };
+                let key = sessions::path_key(path);
                 if !checked.insert(key.clone()) { continue; }
                 let dirty = self.dirty_documents.get(&key);
                 let retained = self.retained_pdfs.get(&key).map(|held| &held.source);
@@ -256,7 +263,8 @@ impl Reader {
                 // setlist and a separate tab refer to it through different paths.
                 let still_open = !window && self.workspace.tabs.iter().enumerate()
                     .any(|(i, other)| i != index && other.entries.iter().any(|e| {
-                        let other_key = sessions::path_key(e.path());
+                        let Some(path) = e.pdf_path() else { return false };
+                        let other_key = sessions::path_key(path);
                         let other_file = self.retained_pdfs.get(&other_key).map(|held| &held.source)
                             .or_else(|| self.dirty_documents.get(&other_key));
                         other_file.is_some_and(|other| other.same_revision(file))
@@ -278,14 +286,15 @@ impl Reader {
         for (index, tab) in self.workspace.tabs.iter().enumerate() {
             if matches!(target, CloseTarget::Tab(at) if at != index) { continue; }
             for entry in &tab.entries {
-                let key = sessions::path_key(entry.path());
+                let Some(path) = entry.pdf_path() else { continue };
+                let key = sessions::path_key(path);
                 let retained = self.retained_pdfs.get(&key);
                 let missing = retained.map_or_else(
-                    || std::fs::metadata(entry.path()).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+                    || std::fs::metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
                     |retained| !retained.matches_path(),
                 );
                 if missing && !detached.iter().any(|d| sessions::path_key(&d.path) == key) {
-                    detached.push(Detached { path: entry.path().to_path_buf(), retained: retained.cloned() });
+                    detached.push(Detached { path: path.to_path_buf(), retained: retained.cloned() });
                 }
             }
         }
@@ -356,7 +365,7 @@ impl Reader {
         let (completed, published, error) = batch.result.recv().unwrap_or_else(|_|
             (Vec::new(), Vec::new(), Some(tr!("Operazione interrotta.", "The operation stopped.").into())));
         self.original_export = false;
-        let reload = self.scores.iter().any(|score| published.contains(&score.source.path));
+        let reload = self.scores.iter().any(|score| score.source.as_ref().is_some_and(|source| published.contains(&source.path)));
         self.forget_published_pdfs(&published);
         for file in completed { self.cleared_draft(&file.path); }
         if let Some(error) = error {

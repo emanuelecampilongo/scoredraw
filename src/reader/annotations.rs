@@ -52,7 +52,7 @@ impl Reader {
                     self.forget_published_pdfs(std::slice::from_ref(&saved.source));
                 }
                 if saved.changed && saved.copy.is_none() && self.session == saved.at
-                    && self.scores.iter().any(|score| score.source.path == saved.source)
+                    && self.scores.iter().any(|score| score.source.as_ref().is_some_and(|source| source.path == saved.source))
                 {
                     let entries = self.scores.iter().map(|score| score.entry.clone()).collect();
                     self.reload_entries(hwnd, entries, self.selected);
@@ -88,8 +88,8 @@ pub(super) fn save_dialog(hwnd: HWND, state: &RefCell<Reader>, copy: bool) {
     let proposed = {
         let app = state.borrow();
         if !app.can_save_annotations() { return; }
-        let Some(score) = app.current_score() else { return };
-        let stem = score.source.path.file_stem().unwrap_or_default().to_string_lossy();
+        let Some(source) = app.current_score().and_then(|score| score.source.as_ref()) else { return };
+        let stem = source.path.file_stem().unwrap_or_default().to_string_lossy();
         trf!("{stem} - annotato.pdf", "{stem} - annotated.pdf")
     };
     let destination = if copy {
@@ -159,7 +159,8 @@ pub(super) fn delete_dialog(hwnd: HWND, state: &RefCell<Reader>) {
 fn start_write(hwnd: HWND, app: &mut Reader, destination: Option<PathBuf>, deleting: bool) {
     if !app.can_save_annotations() { return; }
     let Some((score, store)) = app.current_score().zip(app.store.as_ref()) else { return };
-    let (source, count, store, at) = (score.source.clone(), score.pdf_count, store.clone(), app.session);
+    let Some(source) = score.source.clone() else { return };
+    let (source, count, store, at) = (source, score.pdf_count, store.clone(), app.session);
     app.ink.cancel_contact();
     if !app.save_ink(hwnd) { return; }
     let mut snapshots = app.saver.as_ref().map(Saver::snapshots).unwrap_or_default();

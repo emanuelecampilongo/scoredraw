@@ -10,14 +10,16 @@
 2. Choose **New setlist** and name it for the event, for example *Rossini Rehearsal*.
 3. Use **Add PDFs** to add the score files. Drag a score by its reorder handle with the mouse or a finger to put it in programme order. On touchscreens, swipe the body of a row to scroll instead of reordering.
 4. Use the score row's page-range control to limit an entry to the pages you need, for example the overture (PDF pages 17–24) and the Act I duet (84–92) in the edition shown below. The underlying PDF is unchanged.
-5. Choose **Open setlist**. To edit a currently open setlist, return to **Setlists**, change the entries, then choose **Update setlist**. The existing tab is updated rather than duplicated. When possible, the current score and physical PDF page are retained. If a removed score has unsaved annotations, it remains open in a separate tab so the edits are not lost. Turn pages using the normal controls; use the score navigation controls to go to the previous or next piece.
+5. Use the pencil on a PDF row to assign an optional title for this entry only. Leave it empty to show the filename. The same PDF can have a different title in each programme, and changing the title never renames or edits the file.
+6. Use **Placeholder +** to insert a piece for which you do not need a PDF (for example, *Orchestral intermezzo* with the note *Rest for 4 minutes*). Its title and optional text appear on a dashed virtual sheet. Each placeholder occupies one navigable page in the setlist and appears in **Go to page**. Use its pencil to edit it, drag it to reorder, or remove it like any other entry. No PDF, annotation sidecar or recent-file entry is created for a placeholder.
+7. Choose **Open setlist**. To edit a currently open setlist, return to **Setlists**, change the entries, then choose **Update setlist**. The existing tab is updated rather than duplicated. When possible, the current score and physical PDF page are retained. If a removed score has unsaved annotations, it remains open in a separate tab so the edits are not lost. Turn pages using the normal controls; use the score navigation controls to go to the previous or next piece.
 
 <img src="images/05-setlists.png" width="800" alt="ScoreDraw setlist editor showing setlists, scores and the open-setlist control">
 
 **Check before you start:** open the first score, then move to the next one. If the next file or first page is wrong, correct the order or page range in the editor.
 
 > [!NOTE]
-> A setlist references the original PDFs; it does not combine them into one file. Removing an entry does not delete the PDF. **File → Save** updates the current score. **File → Make setlist changes permanent** can make permanent copies of the whole setlist when offered, or of just the current score. See [Save, share, and recover](saving.md).
+> A setlist references the original PDFs and may contain virtual placeholders; it does not combine them into one file. A placeholder is not a PDF, so PDF-specific editing and annotation tools do not apply to it. Removing an entry does not delete the PDF. **File → Save** updates the current score. **File → Make setlist changes permanent** can make permanent copies of the whole setlist when offered, or of just the current score. See [Save, share, and recover](saving.md).
 
 ## 2. Set a rehearsal tempo
 

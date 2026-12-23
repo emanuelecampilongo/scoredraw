@@ -453,6 +453,8 @@ const BOOKMARK_PAGE: EditField = EditField {
     bounds: [14, 86, 83, 30],
 };
 const BOOKMARK_FIELDS: [EditField; 2] = [BOOKMARK_TITLE, BOOKMARK_PAGE];
+const PLACEHOLDER_NOTE: EditField = EditField { id: 102, bounds: [14, 86, 259, 30] };
+const PLACEHOLDER_FIELDS: [EditField; 2] = [BOOKMARK_TITLE, PLACEHOLDER_NOTE];
 
 pub fn setlist_name(
     owner: HWND,
@@ -545,6 +547,55 @@ unsafe extern "system" fn setlist_name_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
             1
         }
         _ => unsafe { choice_proc(hwnd, msg, wp, lp) },
+    }
+}
+
+pub fn placeholder_fields(owner: HWND, title: &str, note: &str, edit: bool) -> Result<Option<(String, String)>> {
+    let caption = if edit { tr!("Modifica segnaposto", "Edit placeholder") }
+        else { tr!("Nuovo segnaposto", "New placeholder") };
+    let controls = [
+        Control::label(200, [14, 13, 259, 14], tr!("Titolo", "Title")),
+        BOOKMARK_TITLE.control(title, 0),
+        Control::label(201, [14, 68, 259, 14], tr!("Testo o durata (facoltativo)", "Text or duration (optional)")),
+        PLACEHOLDER_NOTE.control(note, 0),
+        Control::button(2, [129, 126, 68, 24], tr!("Annulla", "Cancel")),
+        Control::button(1, [203, 126, 70, 24], tr!("Salva", "Save")),
+    ];
+    let selection: RefCell<Option<(String, String)>> = RefCell::default();
+    show(owner, caption, [287, 162], &controls, Some(placeholder_proc), LPARAM((&raw const selection) as isize))?;
+    Ok(selection.into_inner())
+}
+
+unsafe extern "system" fn placeholder_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    unsafe {
+        match msg {
+            WM_INITDIALOG => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp.0);
+                SendDlgItemMessageW(hwnd, 101, EM_SETLIMITTEXT, WPARAM(160), LPARAM(0));
+                SendDlgItemMessageW(hwnd, 102, EM_SETLIMITTEXT, WPARAM(300), LPARAM(0));
+                if let Ok(edit) = GetDlgItem(Some(hwnd), 101) {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(edit));
+                }
+                SendDlgItemMessageW(hwnd, 101, EM_SETSEL, WPARAM(0), LPARAM(-1));
+            }
+            WM_ERASEBKGND => field_background(hwnd, HDC(wp.0 as _), &PLACEHOLDER_FIELDS),
+            WM_LBUTTONDOWN if field_focus(hwnd, lp, &PLACEHOLDER_FIELDS) => {}
+            WM_COMMAND if wp.0 as u16 == 1 => {
+                let title = value(hwnd, 101).trim().to_owned();
+                if title.is_empty() {
+                    let _ = notice(hwnd, tr!("Segnaposto", "Placeholder"), tr!("Inserisci un titolo.", "Enter a title."));
+                    return 1;
+                }
+                let note = value(hwnd, 102).trim().to_owned();
+                let selection = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Option<(String, String)>>;
+                if let Some(selection) = selection.as_ref() { *selection.borrow_mut() = Some((title, note)); }
+                let _ = EndDialog(hwnd, 1);
+            }
+            WM_COMMAND if wp.0 as u16 == 2 => { let _ = EndDialog(hwnd, 0); }
+            WM_CLOSE => { let _ = EndDialog(hwnd, 0); }
+            _ => return 0,
+        }
+        isize::from(msg != WM_INITDIALOG)
     }
 }
 

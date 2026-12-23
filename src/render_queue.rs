@@ -23,7 +23,7 @@ pub struct PageKey {
 
 pub struct ScoreInfo {
     pub title: String,
-    pub source: ScoreFile,
+    pub source: Option<ScoreFile>,
     pub(crate) retained: Option<RetainedPdf>,
     pub first_page: u32,
     pub count: u32,
@@ -119,6 +119,17 @@ pub fn spawn(hwnd: HWND, thumbnail_cache: PathBuf) -> std::io::Result<(Sender<Re
     Ok((send_requests, receive_results))
 }
 
+enum WorkerScore<'a> {
+    Pdf(Score<'a>, u32),
+    Placeholder { first_page: u32, title: String, note: String },
+}
+
+impl WorkerScore<'_> {
+    fn first_page(&self) -> u32 {
+        match self { Self::Pdf(score, _) => score.first_page, Self::Placeholder { first_page, .. } => *first_page }
+    }
+}
+
 fn work(engine: &Pdfium, inbox: Receiver<Request>, cache: Option<ThumbnailCache>, notify: impl Fn(Response)) {
     let mut pending: VecDeque<(PageKey, bool)> = VecDeque::new();
     let mut thumbnails = VecDeque::new();
@@ -184,11 +195,26 @@ fn work(engine: &Pdfium, inbox: Receiver<Request>, cache: Option<ThumbnailCache>
                 if key.session != session {
                     continue;
                 }
-                if let Some((score, pdf_start)) = scores
-                    .iter()
-                    .rev()
-                    .find(|(score, _)| score.first_page <= key.index)
-                {
+                if let Some(item) = scores.iter().rev().find(|score: &&WorkerScore<'_>| score.first_page() <= key.index) {
+                    let WorkerScore::Pdf(score, pdf_start) = item else {
+                        let WorkerScore::Placeholder { first_page, title, note } = item else { unreachable!() };
+                        if *first_page != key.index { continue; }
+                        // A virtual page is never passed to PDFium or the disk cache and
+                        // cannot emit an annotation response. It follows the same page epoch.
+                        let (width, height) = if preview {
+                            let Some(dimensions) = preview_dimensions(key.width, key.height) else { continue };
+                            dimensions
+                        } else { (key.width, key.height) };
+                        let frame = crate::reader::placeholder_frame(title, note, width, height).map(Arc::new);
+                        match (thumbnail, preview, frame) {
+                            (true, _, frame) => notify(Response::Thumbnail(key, frame)),
+                            (_, true, Some(frame)) => notify(Response::Preview(key, frame)),
+                            (_, true, None) => {},
+                            (_, false, Some(frame)) => notify(Response::Rendered(key, frame)),
+                            _ => notify(Response::RenderError(key, tr!("Segnaposto non disponibile.", "Placeholder unavailable.").into())),
+                        }
+                        continue;
+                    };
                     let pdf_page = key.index - score.first_page + pdf_start;
                     if thumbnail {
                         let digest = score.source.thumbnail_key(pdf_page, key.width, key.height);
@@ -231,14 +257,22 @@ fn open_scores(
     engine: &Pdfium,
     files: Vec<ScoreEntry>,
     retained: Vec<Option<RetainedPdf>>,
-) -> Result<(Vec<(Score<'_>, u32)>, Vec<ScoreInfo>, u32), String> {
+) -> Result<(Vec<WorkerScore<'_>>, Vec<ScoreInfo>, u32), String> {
     let mut scores = Vec::new();
     let mut info = Vec::new();
     let mut page_count = 0u32;
     let mut retained = retained.into_iter();
     for entry in files {
-        let file = entry.path();
-        let score = match retained.next().flatten() {
+        let original = retained.next().flatten();
+        if let ScoreEntry::Placeholder { title, note, .. } = &entry {
+            scores.push(WorkerScore::Placeholder { first_page: page_count, title: title.clone(), note: note.clone() });
+            info.push(ScoreInfo { title: title.clone(), source: None, retained: None,
+                first_page: page_count, count: 1, pdf_start: 0, pdf_count: 1, entry });
+            page_count = page_count.checked_add(1).ok_or(tr!("Troppi brani.", "Too many pieces."))?;
+            continue;
+        }
+        let file = entry.pdf_path().ok_or(tr!("PDF non disponibile.", "PDF unavailable."))?;
+        let score = match original {
             Some(original) => Score::open_retained(engine, original, page_count),
             None => Score::open(engine, file, page_count),
         }.map_err(|error| format!("{}: {error}", file.display()))?;
@@ -258,19 +292,13 @@ fn open_scores(
             ));
         }
         let count = end - start + 1;
-        let mut title = score
-            .source
-            .path
-            .file_stem()
-            .unwrap_or(score.source.path.as_os_str())
-            .to_string_lossy()
-            .into_owned();
+        let mut title = entry.display_title();
         if entry.range().is_some() {
             title.push_str(&format!(" · {start}–{end}"));
         }
         info.push(ScoreInfo {
             title,
-            source: score.source.clone(),
+            source: Some(score.source.clone()),
             retained: Some(score.retained.clone()),
             first_page: page_count,
             count,
@@ -282,7 +310,7 @@ fn open_scores(
             "Troppi spartiti nella sequenza.",
             "Too many scores in the playlist."
         ))?;
-        scores.push((score, start - 1));
+        scores.push(WorkerScore::Pdf(score, start - 1));
     }
     Ok((scores, info, page_count))
 }
@@ -294,6 +322,66 @@ mod tests {
     use crate::data::{Scratch, Store};
     use lopdf::{Dictionary, Document, Object, Stream, dictionary};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn virtual_sheet_renders_once_between_real_pages_with_aliases() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("score.pdf");
+        let mut pdf = Document::with_version("1.4");
+        let parent = pdf.new_object_id();
+        let stream = pdf.add_object(Stream::new(Dictionary::new(), b"0.3 g 0 0 200 300 re f".to_vec()));
+        let page = pdf.add_object(dictionary! { "Type" => "Page", "Parent" => Object::Reference(parent),
+            "Contents" => Object::Reference(stream), "Resources" => Dictionary::new() });
+        pdf.set_object(parent, dictionary! { "Type" => "Pages", "Count" => 1,
+            "Kids" => vec![Object::Reference(page)], "MediaBox" => vec![0.into(),0.into(),200.into(),300.into()] });
+        let root = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => Object::Reference(parent) });
+        pdf.trailer.set("Root", Object::Reference(root));
+        pdf.save(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let rest = ScoreEntry::placeholder("Intermezzo".into(), "Four minutes".into());
+        let (requests, inbox) = channel();
+        let (outbox, responses) = channel();
+        let worker = std::thread::spawn(move || {
+            let _guard = crate::pdf::TEST_ENGINE_LOCK.lock().unwrap();
+            let engine = open_engine().unwrap();
+            work(&engine, inbox, None, |response| outbox.send(response).unwrap());
+        });
+        requests.send(Request::Open(42, vec![
+            ScoreEntry::with_pdf(path.clone(), None, "Act one"),
+            rest.clone(),
+            ScoreEntry::with_pdf(path.clone(), None, "Act two"),
+        ])).unwrap();
+        let timeout = Duration::from_secs(10);
+        let Response::Opened(42, scores, 3) = responses.recv_timeout(timeout).unwrap() else { panic!("Mixed setlist not opened"); };
+        assert_eq!(scores[0].title, "Act one");
+        assert_eq!(scores[1].title, "Intermezzo");
+        assert_eq!(scores[2].title, "Act two");
+        assert_eq!(scores[1].entry, rest);
+        assert!(scores[1].source.is_none() && scores[1].retained.is_none());
+        assert_eq!(scores[0].source, scores[2].source);
+        assert_eq!(scores[1].count, 1);
+        assert_eq!(scores[2].first_page, 2);
+        let key = |index| PageKey { session: 42, index, width: 900, height: 1200 };
+        requests.send(Request::Render { first_page_preview: false, pages: vec![key(0), key(1), key(2)] }).unwrap();
+        for index in 0..3 {
+            let Response::Rendered(actual, frame) = responses.recv_timeout(timeout).unwrap() else { panic!("Unexpected response when reading mixed setlist"); };
+            assert_eq!(actual, key(index));
+            let color = frame.pixels[0];
+            if index == 1 {
+                // Both border and title/note ink must be present in the virtual raster.
+                assert!(color > 200 && frame.pixels.chunks_exact(4).any(|p| p[0] < 160));
+                assert!(frame.pixels.chunks_exact(4).all(|p| p[3] == 255));
+            } else { assert!(color < 150); }
+        }
+        let thumbnail = PageKey { width: 150, height: 200, ..key(1) };
+        requests.send(Request::Thumbnails(vec![thumbnail])).unwrap();
+        let Response::Thumbnail(actual, Some(frame)) = responses.recv_timeout(timeout).unwrap() else { panic!("Virtual thumbnail missing"); };
+        assert_eq!(actual, thumbnail);
+        assert!(frame.pixels.chunks_exact(4).any(|p| p[0] < 160));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(requests);
+        worker.join().unwrap();
+    }
 
     #[test]
     fn renders_the_first_physical_page_of_the_next_range() {
@@ -359,8 +447,8 @@ mod tests {
         assert_eq!(scores[1].index(1), Some(2));
         let store = Store::at(scratch.0.join("state"));
         assert_eq!(
-            store.page_path(&scores[0].source, scores[0].pdf_page(0)),
-            store.page_path(&scores[1].source, scores[1].pdf_page(2)),
+            store.page_path(scores[0].source.as_ref().unwrap(), scores[0].pdf_page(0)),
+            store.page_path(scores[1].source.as_ref().unwrap(), scores[1].pdf_page(2)),
         );
         let turn = |index| PageKey {
             session: 1,

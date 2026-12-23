@@ -1018,7 +1018,7 @@ impl Reader {
         self.view = view.checked();
         self.status = tr!("Apertura degli spartiti…", "Opening scores…").into();
         let retained: Vec<_> = files.iter().map(|entry|
-            self.retained_pdfs.get(&sessions::path_key(entry.path())).cloned()).collect();
+            entry.pdf_path().and_then(|path| self.retained_pdfs.get(&sessions::path_key(path)).cloned())).collect();
         let request = if retained.iter().any(Option::is_some) {
             Request::Reopen(self.session, files, retained)
         } else { Request::Open(self.session, files) };
@@ -1241,8 +1241,8 @@ impl Reader {
             match response {
                 Response::Opened(session, scores, total) if session == self.session => {
                     for score in &scores {
-                        if let Some(retained) = &score.retained {
-                            self.retained_pdfs.insert(sessions::path_key(score.entry.path()), retained.clone());
+                        if let (Some(retained), Some(path)) = (&score.retained, score.entry.pdf_path()) {
+                            self.retained_pdfs.insert(sessions::path_key(path), retained.clone());
                         }
                     }
                     self.scores = scores;
@@ -1455,7 +1455,8 @@ impl Reader {
             self.view = View::default();
             self.view_moving = false;
             self.zoom_animation = None;
-            if self.overlay.drawer && self.overlay.sheet == Some(Sheet::Bookmarks) {
+            if self.current_score().is_some_and(|score| score.source.is_none())
+                || self.overlay.drawer && self.overlay.sheet == Some(Sheet::Bookmarks) {
                 self.load_bookmarks(hwnd);
             }
             self.refresh(hwnd);
@@ -1502,12 +1503,12 @@ impl Reader {
                 .iter()
                 .rev()
                 .find(|score| score.first_page <= key.index);
-            let path = self.store.as_ref().zip(score).map(|(store, score)| {
-                store.page_path(&score.source, score.pdf_page(key.index))
+            let path = self.store.as_ref().zip(score).and_then(|(store, score)| {
+                score.source.as_ref().map(|source| store.page_path(source, score.pdf_page(key.index)))
             });
-            if let Some(score) = score {
+            if let Some((score, source)) = score.and_then(|score| score.source.as_ref().map(|source| (score, source))) {
                 let position = ReadingPosition {
-                    path: score.source.path.clone(),
+                    path: source.path.clone(),
                     page: score.pdf_page(key.index),
                 };
                 if self.recent.first() != Some(&position) {
@@ -1589,7 +1590,7 @@ impl Reader {
             &self.store, &self.saver,
             self.scores.iter().rev().find(|score| score.first_page <= key.index),
         ) {
-            let Ok(result) = ink.bind_with_import(Some(store.page_path(&score.source, score.pdf_page(key.index))), saver,
+            let Ok(result) = ink.bind_with_import(score.source.as_ref().map(|source| store.page_path(source, score.pdf_page(key.index))), saver,
                 self.annotation_marks.get(&key.index).map_or(&[], |m| m.as_slice()))
                 else { return };
             recovered = result;
@@ -1706,6 +1707,7 @@ impl Reader {
 
     fn can_finalize(&self) -> bool {
         self.editable_frame().is_some() && self.exporting.is_none()
+            && !self.current_score().is_some_and(|score| score.source.is_none())
     }
 
     fn can_delete_shape(&self) -> bool {
@@ -1772,6 +1774,7 @@ impl Reader {
     }
 
     fn page_area(&self, hwnd: HWND) -> Option<RECT> {
+        if self.current_score().is_some_and(|score| score.source.is_none()) { return None; }
         let frame = self.editable_frame()?;
         let viewport = Layout::new(hwnd, self.fullscreen.is_some()).viewport;
         Some(self.view.bounds(fit(frame, viewport), viewport))
@@ -2089,6 +2092,7 @@ impl Reader {
         }
         match pointer_type {
             PT_PEN => {
+                if self.current_score().is_some_and(|score| score.source.is_none()) { return true; }
                 if msg == WM_POINTERDOWN {
                     self.interrupt_zoom(hwnd);
                 }
@@ -2320,7 +2324,7 @@ impl Reader {
                 && let Some(saver) = &self.saver
                 && let Some(score) = self.scores.iter().rev().find(|score| score.first_page <= index)
             {
-                let _ = drag.ink.bind_with_import(Some(store.page_path(&score.source, score.pdf_page(index))), saver,
+                let _ = drag.ink.bind_with_import(score.source.as_ref().map(|source| store.page_path(source, score.pdf_page(index))), saver,
                     self.annotation_marks.get(&index).map_or(&[], |m| m.as_slice()));
                 drag.ink.set_hidden(self.annotations_hidden);
             }
@@ -3139,6 +3143,83 @@ impl PageSurface {
         if let Some(pan) = &self.pan_raster {
             source.stretch_to(pan.dc, RECT { right: width, bottom: height, ..Default::default() });
         }
+    }
+}
+
+// Rasterize a virtual setlist sheet directly to BGRA. No temporary PDF, no
+// revision identity, and no document resources or user paths are involved.
+pub(crate) fn placeholder_frame(title: &str, note: &str, width: u32, height: u32) -> Option<Frame> {
+    let factor = (width as f64 / 210.0).min(height as f64 / 297.0);
+    let width = ((210.0 * factor).round() as i32).max(1);
+    let height = ((297.0 * factor).round() as i32).max(1);
+    let size = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    // The calling render queue already bounds page raster dimensions.
+    if size > 96 * 1024 * 1024 { return None; }
+    let screen = unsafe { GetDC(None) };
+    if screen.is_invalid() { return None; }
+    let surface = Surface::new_pixels(screen, width, height);
+    unsafe { ReleaseDC(None, screen); }
+    let surface = surface?;
+    let dc = surface.dc;
+    let ink = COLORREF(0x46584b);
+    let accent = COLORREF(0x7d9283);
+    fill(dc, RECT { right: width, bottom: height, ..Default::default() }, COLORREF(0xf4f8f6));
+    let inset = (width / 16).max(2);
+    let stroke = (width / 230).max(1);
+    let dash = stroke * 5;
+    let right = (width - inset).max(inset);
+    let bottom = (height - inset).max(inset);
+    for x in (inset..right).step_by((dash * 2) as usize) {
+        let line = RECT { left: x, right: (x + dash).min(right), top: inset, bottom: inset + stroke };
+        fill(dc, line, accent);
+        fill(dc, RECT { top: bottom - stroke, bottom, ..line }, accent);
+    }
+    for y in (inset..bottom).step_by((dash * 2) as usize) {
+        let line = RECT { left: inset, right: inset + stroke, top: y, bottom: (y + dash).min(bottom) };
+        fill(dc, line, accent);
+        fill(dc, RECT { left: right - stroke, right, ..line }, accent);
+    }
+    let left = (inset * 2).min(width / 3);
+    let right = width - left;
+    let label_size = (width / 29).max(1);
+    text(dc, RECT { left, right, top: height / 5, bottom: height / 3 },
+        tr!("SEGNAPOSTO", "PLACEHOLDER"), accent, label_size);
+    let title_size = (width / 14).max(1);
+    placeholder_text(dc, RECT { left, right, top: height * 34 / 100, bottom: height * 60 / 100 },
+        title, ink, title_size);
+    if !note.is_empty() {
+        placeholder_text(dc, RECT { left, right, top: height * 62 / 100, bottom: height * 82 / 100 },
+            note, ink, (width / 24).max(1));
+    }
+    unsafe { let _ = GdiFlush(); }
+    let mut pixels = unsafe { std::slice::from_raw_parts(surface.pixels?.as_ptr(), size) }.to_vec();
+    for pixel in pixels.chunks_exact_mut(4) { pixel[3] = 255; }
+    Some(Frame { width, height, pixels })
+}
+
+fn placeholder_text(dc: HDC, area: RECT, label: &str, color: COLORREF, size: i32) {
+    if label.is_empty() { return; }
+    let mut utf16: Vec<u16> = label.encode_utf16().take(600).collect();
+    unsafe {
+        // Use the ordinary system font and a word-wrapped measured rectangle.
+        let mut size = size.max(1);
+        let previous = SelectObject(dc, text_font(size).into());
+        let flags = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
+        let mut measured = area;
+        while size > 1 {
+            measured = area;
+            DrawTextW(dc, &mut utf16, &mut measured, flags | DT_CALCRECT);
+            if measured.bottom - measured.top <= area.bottom - area.top
+                && measured.right - measured.left <= area.right - area.left { break; }
+            size -= (size / 12).max(1);
+            SelectObject(dc, text_font(size.max(1)).into());
+        }
+        let offset = ((area.bottom - area.top - (measured.bottom - measured.top)) / 2).max(0);
+        let mut bounds = RECT { top: area.top + offset, ..area };
+        SetTextColor(dc, color);
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(dc, &mut utf16, &mut bounds, flags | DT_END_ELLIPSIS);
+        SelectObject(dc, previous);
     }
 }
 
@@ -4195,9 +4276,9 @@ mod tests {
             cache: HashMap::from([(fit_key, frame.clone()), (next, frame.clone()), (alias, frame.clone())]),
             store: Some(store), saver: Some(saver),
             scores: vec![
-                ScoreInfo { title: "Test".into(), retained: None, source: source.clone(), first_page: 0, count: 2,
+                ScoreInfo { title: "Test".into(), retained: None, source: Some(source.clone()), first_page: 0, count: 2,
                     pdf_start: 1, pdf_count: 2, entry: ScoreEntry::new(file.clone(), None) },
-                ScoreInfo { title: "Alias".into(), retained: None, source, first_page: 2, count: 1,
+                ScoreInfo { title: "Alias".into(), retained: None, source: Some(source), first_page: 2, count: 1,
                     pdf_start: 1, pdf_count: 2, entry: ScoreEntry::new(file, Some((1, 1))) },
             ],
             ..Reader::default()
@@ -4293,7 +4374,7 @@ mod tests {
                 assert!(marks.is_none());
                 annotation_paths.push(store.page_path(&score.source, 0));
                 infos.push(ScoreInfo {
-                    title: format!("Piece {index}"), source: score.source.clone(), retained: None,
+                    title: format!("Piece {index}"), source: Some(score.source.clone()), retained: None,
                     first_page: index as u32, count: 1, pdf_start: 0, pdf_count: 1,
                     entry: ScoreEntry::new(file, None),
                 });
@@ -4533,7 +4614,7 @@ mod tests {
         let score = |first_page, count, pdf_start| ScoreInfo {
             retained: None,
             title: String::new(),
-            source: source.clone(),
+            source: Some(source.clone()),
             first_page,
             count,
             pdf_start,

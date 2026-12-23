@@ -37,7 +37,9 @@ pub(super) fn path_key(path: &std::path::Path) -> String {
 }
 
 fn same_entry(a: &ScoreEntry, b: &ScoreEntry) -> bool {
-    a.range() == b.range() && (a.path() == b.path() || path_key(a.path()) == path_key(b.path()))
+    if let Some((a, b)) = a.placeholder_id().zip(b.placeholder_id()) { return a == b; }
+    a.range() == b.range() && a.alias() == b.alias() && a.pdf_path().zip(b.pdf_path())
+        .is_some_and(|(a,b)| a == b || path_key(a) == path_key(b))
 }
 
 fn same_entries(a: &[ScoreEntry], b: &[ScoreEntry]) -> bool {
@@ -82,7 +84,8 @@ fn position_after_edit(old: &ResumeSession, entries: &[ScoreEntry]) -> Option<da
     let ordinal = old.entries[..position.entry].iter().filter(|e| same_entry(e, before)).count();
     let mut exact = entries.iter().enumerate().filter(|(_, e)| same_entry(e, before));
     let entry = exact.clone().nth(ordinal).or_else(|| exact.next()).map(|(i, _)| i);
-    let same_path = |e: &ScoreEntry| path_key(e.path()) == path_key(before.path());
+    let same_path = |e: &ScoreEntry| e.pdf_path().zip(before.pdf_path())
+        .is_some_and(|(a,b)| path_key(a) == path_key(b));
     let contains = |e: &ScoreEntry| e.range().is_none_or(|(start,end)|
         (start.saturating_sub(1)..end).contains(&position.pdf_page));
     // If the range changed, choose the range containing the physical page first.
@@ -105,9 +108,8 @@ pub(super) fn resolve_setlist_position(position: data::SetlistPosition, scores: 
 
 fn label(tab: &ResumeSession) -> Cow<'_, str> {
     if let Some(title) = &tab.label { return Cow::Borrowed(title); }
-    let file = tab.entries.first().and_then(|entry| entry.path().file_stem())
-        .and_then(|name| name.to_str()).unwrap_or("PDF");
-    if tab.concert { Cow::Owned(trf!("Scaletta · {file}", "Setlist · {file}")) } else { Cow::Borrowed(file) }
+    let file = tab.entries.first().map_or_else(|| "PDF".to_owned(), ScoreEntry::display_title);
+    if tab.concert { Cow::Owned(trf!("Scaletta · {file}", "Setlist · {file}")) } else { Cow::Owned(file) }
 }
 
 pub(super) fn document(entries: Vec<ScoreEntry>, concert: bool) -> ResumeSession {
@@ -314,7 +316,7 @@ impl Reader {
 
     pub(super) fn persist_closed_tab(&mut self, hwnd: HWND, closed: &ResumeSession) {
         self.retained_pdfs.retain(|key, _| self.workspace.tabs.iter().any(|tab|
-            tab.entries.iter().any(|entry| &path_key(entry.path()) == key)));
+            tab.entries.iter().filter_map(ScoreEntry::pdf_path).any(|path| &path_key(path) == key)));
         let editing_saved = self.editing_saved_session;
         self.persist_tab_order(hwnd);
         if editing_saved { return; }
@@ -386,7 +388,9 @@ impl Reader {
             return;
         };
         let old = self.workspace.tabs[at].clone();
-        let changed = !same_entries(&old.entries, &next.entries);
+        // Identity is used for placement; metadata edits also require reopening
+        // so aliases and virtual page text update immediately.
+        let changed = old.entries != next.entries;
         next.view = old.view;
         next.page = old.page;
         next.setlist_position = if changed { position_after_edit(&old, &next.entries) } else { old.setlist_position };
@@ -412,21 +416,23 @@ impl Reader {
         if changed || matches.len() > 1 {
             for old in matches.iter().map(|i| &self.workspace.tabs[*i]) {
             for (index, entry) in old.entries.iter().enumerate() {
-                let key = path_key(entry.path());
+                let Some(path) = entry.pdf_path() else { continue };
+                let key = path_key(path);
                 let retained = self.retained_pdfs.get(&key);
                 let dirty = self.dirty_documents.get(&key);
                 let missing_original = retained.is_some_and(|held| !held.matches_path());
                 if dirty.is_none() && !missing_original { continue; }
                 let source = retained.map(|held| &held.source).or(dirty);
                 let still_referenced = tabs.iter().flat_map(|tab| &tab.entries).any(|e| {
-                    let other_key = path_key(e.path());
+                    let Some(path) = e.pdf_path() else { return false };
+                    let other_key = path_key(path);
                     if other_key == key { return true; }
                     let other = self.retained_pdfs.get(&other_key).map(|held| &held.source)
                         .or_else(|| self.dirty_documents.get(&other_key));
                     other.zip(source).is_some_and(|(a,b)| a.same_revision(b))
                 });
                 if still_referenced { continue; }
-                let mut standalone = document(vec![ScoreEntry::Whole(entry.path().to_owned())], false);
+                let mut standalone = document(vec![ScoreEntry::Whole(path.to_owned())], false);
                 if let Some(position) = old.setlist_position.filter(|p| p.entry == index) {
                     standalone.page = position.pdf_page;
                 }
@@ -887,8 +893,12 @@ impl Reader {
         let glyph = if self.workspace.tabs[index].concert { Glyph::List } else { Glyph::FileText };
         icons::draw(dc, glyph, RECT { left: body.left + px(5), right: body.left + px(24), ..body }, px(13) as f32, color);
         let dirty = self.tab_is_dirty(index);
+        let caption = if index == self.workspace.active && self.concert && !self.showing_workspace_home {
+            self.current_score().map(|score| Cow::Borrowed(score.title.as_str()))
+                .unwrap_or_else(|| label(&self.workspace.tabs[index]))
+        } else { label(&self.workspace.tabs[index]) };
         text_left(dc, RECT { left: body.left + px(26), right: body.right - px(if dirty { 16 } else { 6 }), ..body },
-            &label(&self.workspace.tabs[index]), color, px(13));
+            &caption, color, px(13));
         if dirty {
             let top = (body.top + body.bottom - px(6).max(1)) / 2;
             rounded(dc, RECT { left: body.right - px(12), right: body.right - px(6),
@@ -1053,6 +1063,25 @@ mod tests {
         edited.setlist_id = Some("another".into());
         assert!(!same(&old, &edited));
         assert_eq!(position_after_edit(&old, &[a]), Some(data::SetlistPosition { entry: 0, pdf_page: 0 }));
+    }
+
+    #[test]
+    fn setlist_reordered_virtual_sheet_retains_identity_after_text_edit() {
+        let real = ScoreEntry::new(PathBuf::from("one.pdf"), Some((2, 4)));
+        let rest = ScoreEntry::placeholder("Pause".into(), "".into());
+        let mut updated_rest = rest.clone();
+        if let ScoreEntry::Placeholder { title, note, .. } = &mut updated_rest {
+            *title = "Intermezzo".into();
+            *note = "4 minutes".into();
+        }
+        let mut old = document(vec![real.clone(), rest], true);
+        old.setlist_position = Some(data::SetlistPosition { entry: 1, pdf_page: 0 });
+        let named = ScoreEntry::with_pdf(PathBuf::from("one.pdf"), Some((2,4)), "Movement 1");
+        assert_eq!(position_after_edit(&old, &[updated_rest.clone(), named.clone()]),
+            Some(data::SetlistPosition { entry: 0, pdf_page: 0 }));
+        old.setlist_position = Some(data::SetlistPosition { entry: 0, pdf_page: 2 });
+        assert_eq!(position_after_edit(&old, &[updated_rest, named]),
+            Some(data::SetlistPosition { entry: 1, pdf_page: 2 }));
     }
 
     #[test]

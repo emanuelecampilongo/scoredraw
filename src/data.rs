@@ -43,20 +43,56 @@ pub struct Setlist {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum ScoreEntry {
+    // These two explicit object variants come first: the legacy Range object
+    // must not silently consume a named PDF and discard its alias.
+    Placeholder {
+        placeholder: String, title: String,
+        #[serde(default)] note: String,
+    },
+    NamedPdf {
+        path: PathBuf, alias: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] range: Option<(u32, u32)>,
+    },
     Whole(PathBuf),
     Range { path: PathBuf, start: u32, end: u32 },
 }
 
 impl ScoreEntry {
-    pub fn path(&self) -> &Path {
+    pub fn pdf_path(&self) -> Option<&Path> {
         match self {
-            Self::Whole(path) | Self::Range { path, .. } => path,
+            Self::Whole(path) | Self::Range { path, .. } | Self::NamedPdf { path, .. } => Some(path),
+            Self::Placeholder { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn path(&self) -> &Path { self.pdf_path().expect("test PDF") }
+
+    pub fn placeholder(title: String, note: String) -> Self {
+        Self::Placeholder { placeholder: unique_name(), title, note }
+    }
+
+    pub fn placeholder_id(&self) -> Option<&str> {
+        match self { Self::Placeholder { placeholder, .. } => Some(placeholder), _ => None }
+    }
+
+    pub fn alias(&self) -> Option<&str> {
+        match self { Self::NamedPdf { alias, .. } => Some(alias), _ => None }
+    }
+
+    pub fn display_title(&self) -> String {
+        match self {
+            Self::Placeholder { title, .. } => title.clone(),
+            Self::NamedPdf { alias, .. } if !alias.trim().is_empty() => alias.clone(),
+            _ => self.pdf_path().map_or_else(String::new, |path|
+                path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()),
         }
     }
 
     pub fn range(&self) -> Option<(u32, u32)> {
         match self {
-            Self::Whole(_) => None,
+            Self::Whole(_) | Self::Placeholder { .. } => None,
+            Self::NamedPdf { range, .. } => *range,
             Self::Range { start, end, .. } => Some((*start, *end)),
         }
     }
@@ -66,6 +102,12 @@ impl ScoreEntry {
             Some((start, end)) => Self::Range { path, start, end },
             None => Self::Whole(path),
         }
+    }
+
+    pub fn with_pdf(path: PathBuf, range: Option<(u32, u32)>, alias: &str) -> Self {
+        let alias = alias.trim();
+        if alias.is_empty() { Self::new(path, range) }
+        else { Self::NamedPdf { path, range, alias: alias.into() } }
     }
 }
 
@@ -1128,6 +1170,32 @@ mod tests {
         assert_eq!(recent[0].page, 13);
         assert_eq!(recent[1].page, 50);
         assert!(recent.iter().skip(1).all(|entry| entry.page != 2));
+    }
+
+    #[test]
+    fn setlist_entry_metadata_roundtrips_with_legacy_files() {
+        let scratch = Scratch::new();
+        let store = Store::at(scratch.0.clone());
+        let legacy: ScoreEntry = serde_json::from_str(r#""score.pdf""#).unwrap();
+        let range: ScoreEntry = serde_json::from_str(r#"{"path":"score.pdf","start":2,"end":5}"#).unwrap();
+        let first = ScoreEntry::with_pdf(PathBuf::from("score.pdf"), Some((2,5)), "First title");
+        let second = ScoreEntry::with_pdf(PathBuf::from("score.pdf"), None, "A different alias");
+        let rest = ScoreEntry::placeholder("Intermezzo".into(), "Four minutes".into());
+        let mut list = Setlist::new("Programme".into());
+        list.scores = vec![legacy.clone(), range.clone(), first.clone(), rest.clone(), second.clone()];
+        store.save_setlist(&list).unwrap();
+        let loaded = store.setlists().unwrap().remove(0);
+        assert_eq!(loaded.scores, list.scores);
+        assert_eq!(legacy.display_title(), "score");
+        assert_eq!(range.range(), Some((2,5)));
+        assert_eq!(first.display_title(), "First title");
+        assert_eq!(first.range(), Some((2,5)));
+        assert_eq!(second.display_title(), "A different alias");
+        assert_eq!(first.pdf_path(), second.pdf_path());
+        assert_eq!(rest.pdf_path(), None);
+        assert_eq!(rest.range(), None);
+        assert_eq!(loaded.scores[3].placeholder_id(), rest.placeholder_id());
+        assert_eq!(ScoreEntry::with_pdf(PathBuf::from("score.pdf"), None, "  "), legacy);
     }
 
     #[test]

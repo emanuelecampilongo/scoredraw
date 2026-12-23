@@ -384,6 +384,7 @@ impl Reader {
         match event {
             Event::Command(command) => self.command(hwnd, command),
             Event::Sheet(sheet) => self.open_sheet(hwnd, sheet),
+            Event::OrganizePages => self.start_organizer(hwnd),
             Event::Annotations => {
                 self.chrome_menu = Some(chrome::Menu::Annotations);
                 repaint(hwnd);

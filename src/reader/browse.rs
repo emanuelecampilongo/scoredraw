@@ -1,5 +1,7 @@
 use super::*;
 use std::collections::VecDeque;
+#[path = "organizer.rs"] mod organizer;
+pub(super) use organizer::{IMPORT,APPLY,RESULT,ADD,add_dialog,import_dialog,apply_dialog};
 use windows::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETCUEBANNER};
 
 pub(super) const SEARCH_ID: u16 = 271;
@@ -23,6 +25,7 @@ pub(super) struct Browser {
     requested: Vec<PageKey>,
     cells: RefCell<VecDeque<(GridCell, Surface)>>,
     loading_since: Option<Instant>,
+    organizer:Option<organizer::Organizer>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -240,6 +243,7 @@ impl Reader {
     }
 
     pub(super) fn leave_page_grid(&mut self) {
+        self.browser.organizer = None;
         self.browser.grab = None;
         self.cancel_thumbnails();
     }
@@ -263,6 +267,7 @@ impl Reader {
 
     pub(super) fn sync_search(&mut self, hwnd: HWND, layout: &Layout) {
         if hwnd.0.is_null() { return; }
+        if self.organizer_open() { self.hide_search(hwnd); return; }
         let Some(mode) = self.browse_mode() else {
             self.browser.mode = None;
             self.hide_search(hwnd);
@@ -495,6 +500,7 @@ impl Reader {
 
     pub(super) fn update_thumbnails(&mut self, hwnd: HWND, layout: &Layout) {
         if !self.page_grid_open() { return; }
+        if self.organizer_open() { self.update_organizer_thumbnails(hwnd,layout); return; }
         let grid = Grid::new(layout, self.scores.len() > 1);
         let (first, count) = self.grid_pages().unwrap_or_default();
         let scroll = self.grid_scroll(grid, count);
@@ -517,6 +523,11 @@ impl Reader {
     }
 
     pub(super) fn tick_grid_loading(&mut self, hwnd: HWND) {
+        if self.organizer_open() {
+            self.browser.loading_since = None;
+            let _ = unsafe { KillTimer(Some(hwnd), GRID_LOADING_TIMER) };
+            return;
+        }
         if !self.page_grid_open() || self.browser.requested.is_empty() {
             self.browser.loading_since = None;
             let _ = unsafe { KillTimer(Some(hwnd), GRID_LOADING_TIMER) };
@@ -557,6 +568,7 @@ impl Reader {
         {
             self.browser.previews.remove(&oldest);
         }
+        if self.organizer_open() { repaint(hwnd); return; }
         if self.page_grid_open()
             && let Some((first, count)) = self.grid_pages()
             && let Some(index) = key.index.checked_sub(first).map(|index| index as usize)
@@ -572,6 +584,8 @@ impl Reader {
 
     fn grid_click(&mut self, hwnd: HWND, grid: Grid, point: POINT, layout: &Layout) {
         if inside(grid.close, point) { self.close_drawer(hwnd); return; }
+        let organize=rect(grid.close.left-layout.px(51),grid.close.top,layout.px(44),layout.px(40));
+        if self.can_organize_pages() && inside(organize,point) {self.start_organizer(hwnd);return;}
         let step = if self.scores.len() < 2 { 0 } else if inside(grid.back, point) { -1 } else if inside(grid.next, point) { 1 } else { 0 };
         let score = self.browser.score.saturating_add_signed(step);
         if step != 0 && score != self.browser.score && score < self.scores.len() {
@@ -601,6 +615,7 @@ impl Reader {
 
     pub(super) fn browse_wheel(&mut self, hwnd: HWND, point: POINT, delta: i32) -> bool {
         let layout = Layout::new(hwnd, self.fullscreen.is_some());
+        if self.organizer_open() {self.organizer_scroll(hwnd,&layout,self.browser.page_scroll.saturating_sub(delta));return true;}
         match self.browse_mode() {
             Some(Mode::Home) if inside(Home::new(&layout).list, point) => {
                 let scroll = self.home_scroll(Home::new(&layout)).saturating_sub(delta);
@@ -617,10 +632,12 @@ impl Reader {
     }
 
     pub(super) fn browse_cancel(&mut self, id: u32) {
+        self.organizer_cancel_contact(id);
         if self.browser.grab.is_some_and(|grab| grab.id == id) { self.browser.grab = None; }
     }
 
     pub(super) fn browse_contact(&mut self, hwnd: HWND, msg: u32, id: u32, point: POINT) -> bool {
+        if self.organizer_open() {return self.organizer_contact(hwnd,msg,id,point);}
         let Some(mode) = self.browse_mode() else { return false };
         let layout = Layout::new(hwnd, self.fullscreen.is_some());
         let home = Home::new(&layout);
@@ -688,6 +705,7 @@ impl Reader {
     }
 
     pub(super) fn browse_hover(&mut self, hwnd: HWND, point: Option<POINT>) {
+        if self.organizer_open() {return;}
         let Some(mode) = self.browse_mode() else {
             self.browser.hover = None;
             return;
@@ -804,6 +822,7 @@ impl Reader {
     }
 
     pub(super) fn draw_page_grid(&self, dc: HDC, layout: &Layout, damage: RECT) {
+        if self.organizer_open(){self.draw_organizer(dc,layout,damage);return;}
         let grid = Grid::new(layout, self.scores.len() > 1);
         let v = layout.viewport;
         let px = |value| layout.px(value);
@@ -817,6 +836,7 @@ impl Reader {
                 px(17) as f32, MUTED);
             browse_icon(dc, grid.close, Glyph::X,
                 self.browser.hover.is_some_and(|point| inside(grid.close, point)), ACCENT, layout.scale);
+            if self.can_organize_pages(){let organize=rect(grid.close.left-px(51),grid.close.top,px(44),px(40));browse_icon(dc,organize,Glyph::PageRange,self.browser.hover.is_some_and(|point|inside(organize,point)),ACCENT,layout.scale);}
             text(dc, RECT { top: v.top + px(56), bottom: v.top + px(89), ..grid.list },
                 &score.title, MUTED, px(15));
             fill(dc, RECT { top: grid.list.top - px(5), bottom: grid.list.top - px(4), ..grid.list }, SURFACE);

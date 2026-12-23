@@ -35,6 +35,8 @@ pub enum Glyph {
     List,
     FileText,
     PageRange,
+    RotatePageLeft,
+    RotatePageRight,
     Bookmark,
     Search,
     Info,
@@ -52,6 +54,17 @@ pub enum Glyph {
 impl Glyph {
     pub(super) fn path(self) -> &'static [Segment] {
         match self {
+            // ScoreDraw page rotation glyphs, distinct from Undo/Redo.
+            Self::RotatePageRight => &[
+                Move(3.0,8.0),Line(11.0,8.0),Line(15.0,12.0),Line(15.0,22.0),Line(3.0,22.0),Close,
+                Move(11.0,8.0),Line(11.0,12.0),Line(15.0,12.0),
+                Move(11.0,2.0),Curve(18.0,1.0,21.0,4.0,21.0,10.0),Move(17.0,7.0),Line(21.0,11.0),Line(24.0,6.0),
+            ],
+            Self::RotatePageLeft => &[
+                Move(21.0,8.0),Line(13.0,8.0),Line(9.0,12.0),Line(9.0,22.0),Line(21.0,22.0),Close,
+                Move(13.0,8.0),Line(13.0,12.0),Line(9.0,12.0),
+                Move(13.0,2.0),Curve(6.0,1.0,3.0,4.0,3.0,10.0),Move(7.0,7.0),Line(3.0,11.0),Line(0.0,6.0),
+            ],
             Self::Globe => &[
                 Move(22.0, 12.0), Curve(22.0, 17.52, 17.52, 22.0, 12.0, 22.0),
                 Curve(6.48, 22.0, 2.0, 17.52, 2.0, 12.0),

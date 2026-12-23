@@ -57,6 +57,7 @@ pub enum Event {
     Command(Command),
     Sheet(Sheet),
     CloseDrawer,
+    OrganizePages,
     ResetZoom,
     ToggleTap,
     Language(LanguagePreference),

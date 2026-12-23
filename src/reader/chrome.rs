@@ -413,6 +413,12 @@ impl Reader {
             ],
             Menu::Edit => &[
                 (
+                    tr!("Organizza pagine", "Organize pages"),
+                    Glyph::PageRange,
+                    E::OrganizePages,
+                    self.can_organize_pages(),
+                ),
+                (
                     tr!("Annulla", "Cancel"),
                     Glyph::Undo,
                     E::Command(C::Undo),

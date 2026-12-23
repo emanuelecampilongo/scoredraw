@@ -1,0 +1,367 @@
+use super::*;
+use std::{collections::HashSet,path::Path};
+use crate::pdf_edit::page_structure::{self,Origin,Plan};
+
+pub(crate) const IMPORT:u32=WM_APP+47;
+pub(crate) const APPLY:u32=WM_APP+48;
+pub(crate) const RESULT:u32=WM_APP+49;
+pub(crate) const ADD:u32=WM_APP+50;
+
+pub(super) struct Organizer {
+    pub plan:Plan,
+    source:ScoreFile,
+    session:u64,
+    grab:Option<Grab>,
+    gap:Option<usize>,
+    job:Option<mpsc::Receiver<std::result::Result<JobResult,String>>>,
+    rotated:RefCell<HashMap<(PageKey,i64),Arc<Frame>>>,
+}
+struct Grab { id:u32,origin:POINT,scroll:i32,drag:bool,moved:bool,bar:Option<(overlay::Scrollbar,i32)>,index:Option<usize> }
+enum JobResult { Imported(ScoreFile,u32), Saved{source:PathBuf,index:u32} }
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Action { Add,Left,Right,Duplicate,Delete,Undo,Redo,Apply,Cancel }
+impl Action {
+    fn label(self)->&'static str{match self{
+        Self::Add=>tr!("Aggiungi","Add"),Self::Left=>tr!("Ruota a sinistra","Rotate left"),Self::Right=>tr!("Ruota a destra","Rotate right"),
+        Self::Duplicate=>tr!("Duplica","Duplicate"),Self::Delete=>tr!("Elimina","Delete"),
+        Self::Undo=>tr!("Annulla","Undo"),Self::Redo=>tr!("Ripeti","Redo"),Self::Apply=>tr!("Applica e salva","Apply and save"),Self::Cancel=>tr!("Esci","Exit")
+    }}
+    fn glyph(self)->Glyph{match self{Self::Add=>Glyph::Plus,Self::Left=>Glyph::RotatePageLeft,Self::Right=>Glyph::RotatePageRight,
+        Self::Duplicate=>Glyph::Copy,Self::Delete=>Glyph::Trash,Self::Undo=>Glyph::Undo,Self::Redo=>Glyph::Redo,
+        Self::Apply=>Glyph::Save,Self::Cancel=>Glyph::X}}
+}
+struct OrganizerLayout{grid:Grid,buttons:Vec<(Action,RECT)>,title:RECT,summary:RECT}
+impl OrganizerLayout {
+    fn new(layout:&Layout)->Self{
+        let v=layout.viewport;let px=|n|layout.px(n);
+        let width=(v.right-v.left-px(28)).max(1);let mut grid=Grid::new(layout,false);
+        let y=v.top+px(59);
+        let close=rect(v.right-px(47),v.top+px(9),px(36),px(40));
+        let apply_width=px(142).min(width/2);
+        let apply=rect(close.left-apply_width-px(5),close.top,apply_width,px(40));
+        let title=RECT{left:v.left+px(14),right:apply.left-px(7),top:v.top+px(7),bottom:v.top+px(51)};
+        let mut buttons=vec![(Action::Apply,apply),(Action::Cancel,close)];
+        // Responsive wrapping: text remains legible; narrow portrait windows use two toolbar rows.
+        let actions=[Action::Add,Action::Left,Action::Right,Action::Duplicate,Action::Delete,Action::Undo,Action::Redo];
+        let cols=if width>=px(950){7}else if width>=px(570){4}else{3};
+        let gap=px(5);let bw=(width-(cols-1)*gap)/cols;
+        for (i,action) in actions.into_iter().enumerate(){
+            let i=i as i32;
+            buttons.push((action,rect(v.left+px(14)+(i%cols)*(bw+gap),y+(i/cols)*px(44),bw,px(39))));
+        }
+        let bottom=y+((7+cols-1)/cols)*px(44);
+        let summary=rect(v.left+px(14),bottom+px(2),width,px(31));
+        grid.list.top=summary.bottom+px(5);Self{grid,buttons,title,summary}
+    }
+    fn hit(&self,p:POINT)->Option<Action>{self.buttons.iter().find(|(_,r)|inside(*r,p)).map(|(a,_)|*a)}
+}
+fn controls_enabled(org:&Organizer,action:Action)->bool{
+    if org.job.is_some(){return false}
+    match action{
+        Action::Left|Action::Right|Action::Duplicate=>!org.plan.selected.is_empty(),
+        Action::Delete=>!org.plan.selected.is_empty()&&org.plan.selected.len()<org.plan.pages.len(),
+        Action::Undo=>org.plan.can_undo(),Action::Redo=>org.plan.can_redo(),_=>true
+    }
+}
+fn page_handle(card:RECT,layout:&Layout)->RECT{rect(card.left+layout.px(7),card.bottom-layout.px(32),layout.px(34),layout.px(29))}
+fn page_check(card:RECT,layout:&Layout)->RECT{rect(card.right-layout.px(35),card.top+layout.px(6),layout.px(28),layout.px(28))}
+fn origin_key(reader:&Reader,origin:&Origin)->Option<PageKey>{if let Origin::Original(n)=origin{Some(reader.grid_key(*n))}else{None}}
+fn turn_frame(frame:&Frame,turn:i64)->Frame{
+    if turn==0{return Frame{width:frame.width,height:frame.height,pixels:frame.pixels.clone()}}
+    let(w,h)=(frame.width as usize,frame.height as usize);
+    let(nw,nh)=if turn%180==0{(w,h)}else{(h,w)};
+    let mut pixels=vec![0;frame.pixels.len()];
+    for y in 0..h{for x in 0..w{
+        let(nx,ny)=match turn{90=>(h-1-y,x),180=>(w-1-x,h-1-y),270=>(y,w-1-x),_=>(x,y)};
+        let dst=(ny*nw+nx)*4;let src=(y*w+x)*4;pixels[dst..dst+4].copy_from_slice(&frame.pixels[src..src+4]);
+    }}
+    Frame{width:nw as i32,height:nh as i32,pixels}
+}
+fn same_path(a:&Path,b:&Path)->bool{
+    let key=|p:&Path|sessions::path_key(&p.canonicalize().unwrap_or_else(|_|p.to_path_buf()));
+    key(a)==key(b)
+}
+impl Reader {
+    pub(in crate::reader) fn organizer_open(&self)->bool{self.browser.organizer.is_some()}
+    pub(in crate::reader) fn organizer_busy(&self)->bool{self.browser.organizer.as_ref().is_some_and(|o|o.job.is_some())}
+    pub(in crate::reader) fn can_organize_pages(&self)->bool{
+        !self.concert&&self.scores.len()==1&&self.current_score().is_some_and(|score|score.pdf_count>0&&score.count==score.pdf_count)
+            &&self.can_save_annotations()&&!self.organizer_open()
+    }
+    fn structure_guard(&self,source:&ScoreFile)->std::result::Result<(),String>{
+        if self.workspace.tabs.iter().enumerate().any(|(i,tab)|i!=self.workspace.active&&tab.entries.iter().any(|e|same_path(e.path(),&source.path))) {
+            return Err(tr!("Chiudi le altre schede o scalette che contengono questo PDF prima di riorganizzarlo.",
+            "Close other tabs or setlists containing this PDF before reorganizing it.").into());
+        }
+        let Some(store)=&self.store else{return Err(tr!("Archivio non disponibile.","Storage is unavailable.").into())};
+        if store.setlists().map_err(|e|e.to_string())?.iter().any(|list|list.scores.iter().any(|e|e.range().is_some()&&same_path(e.path(),&source.path))){
+            return Err(tr!("Questo PDF è usato in una scaletta con un intervallo di pagine. Rimuovi l'intervallo o crea una copia prima di riorganizzarlo.",
+                "This PDF is used by a setlist page range. Remove the range or make a copy before reorganizing it.").into());
+        }
+        Ok(())
+    }
+    pub(in crate::reader) fn start_organizer(&mut self,hwnd:HWND){
+        if !self.can_organize_pages(){self.notify(hwnd,tr!("Apri il PDF separatamente per organizzare le pagine.","Open the PDF separately to organize its pages.").into());return;}
+        let Some(score)=self.current_score() else{return};
+        let source=score.source.clone();let count=score.pdf_count;
+        if let Err(error)=self.structure_guard(&source){self.notify(hwnd,error);return}
+        self.ink.cancel_contact();
+        self.overlay.dismiss_drawer();self.open_sheet(hwnd,Sheet::Page);
+        self.browser.organizer=Some(Organizer{plan:Plan::new(count),source,session:self.session,grab:None,gap:None,job:None,rotated:RefCell::new(HashMap::new())});
+        let layout=Layout::new(hwnd,self.fullscreen.is_some());self.hide_search(hwnd);
+        let grid=OrganizerLayout::new(&layout).grid;self.browser.page_scroll=(self.selected as usize/grid.cols)as i32*grid.cell_height;
+        self.update_thumbnails(hwnd,&layout);repaint(hwnd);
+    }
+    pub(super) fn organizer_scroll(&mut self,hwnd:HWND,layout:&Layout,scroll:i32){
+        let Some(org)=&self.browser.organizer else{return};
+        let grid=OrganizerLayout::new(layout).grid;let count=org.plan.pages.len();
+        self.browser.page_scroll=scroll.clamp(0,max_scroll(grid.list,count.div_ceil(grid.cols)as i32*grid.cell_height));
+        self.update_organizer_thumbnails(hwnd,layout);repaint(hwnd);
+    }
+    pub(super) fn update_organizer_thumbnails(&mut self,_hwnd:HWND,layout:&Layout){
+        let Some(org)=&self.browser.organizer else{return};
+        let grid=OrganizerLayout::new(layout).grid;
+        let count=org.plan.pages.len();let max=max_scroll(grid.list,count.div_ceil(grid.cols)as i32*grid.cell_height);
+        self.browser.page_scroll=self.browser.page_scroll.clamp(0,max);
+        let visible=grid.visible(count,self.browser.page_scroll);
+        let start=visible.start.saturating_sub(grid.cols);let end=(visible.end+grid.cols).min(count);
+        let mut seen=HashSet::new();
+        let pages=org.plan.pages[start..end].iter().filter_map(|p|origin_key(self,&p.origin)).filter(|k|seen.insert(*k)).collect();
+        self.request_thumbnails(pages);
+    }
+    pub(super) fn organizer_cancel_contact(&mut self,id:u32){
+        if let Some(org)=&mut self.browser.organizer&&org.grab.as_ref().is_some_and(|g|g.id==id){org.grab=None;org.gap=None;}
+    }
+    fn organizer_index(&self,grid:Grid,p:POINT)->Option<usize>{
+        let org=self.browser.organizer.as_ref()?;if !inside(grid.list,p){return None}
+        grid.visible(org.plan.pages.len(),self.browser.page_scroll).find(|i|inside(grid.cell(*i,self.browser.page_scroll),p))
+    }
+    pub(super) fn organizer_contact(&mut self,hwnd:HWND,msg:u32,id:u32,p:POINT)->bool{
+        if self.organizer_busy(){return true}
+        let layout=Layout::new(hwnd,self.fullscreen.is_some());let arrangement=OrganizerLayout::new(&layout);let grid=arrangement.grid;
+        let index=self.organizer_index(grid,p);
+        let Some(org)=&mut self.browser.organizer else{return false};
+        if org.grab.as_ref().is_some_and(|g|g.id!=id){return true}
+        match msg{
+            WM_POINTERDOWN=>{
+                let height=org.plan.pages.len().div_ceil(grid.cols)as i32*grid.cell_height;
+                let bar=scroll_bar(grid.list,height,self.browser.page_scroll,&layout).filter(|b|inside(b.track,p)).map(|b|(b,b.grab(p.y)));
+                let drag=index.is_some_and(|i|inside(page_handle(grid.card(i,self.browser.page_scroll,&layout),&layout),p));
+                if drag&&let Some(i)=index&&!org.plan.selected.contains(&org.plan.pages[i].id){org.plan.select(i,false,false);}
+                org.grab=Some(Grab{id,origin:p,scroll:self.browser.page_scroll,drag,moved:bar.is_some(),bar,index});
+                if let Some((b,o))=bar{self.organizer_scroll(hwnd,&layout,b.scroll(p.y,o).round()as i32);}
+            },
+            WM_POINTERUPDATE=>{
+                let Some(g)=org.grab.as_mut()else{return true};
+                let delta=(p.y-g.origin.y).abs().max((p.x-g.origin.x).abs());
+                if let Some((bar,offset))=g.bar{self.organizer_scroll(hwnd,&layout,bar.scroll(p.y,offset).round()as i32);}
+                else if g.drag && (g.moved||delta>=layout.px(5)){
+                    g.moved=true;
+                    let scroll=self.browser.page_scroll;
+                    org.gap=index.map(|i|if p.x>(grid.cell(i,scroll).left+grid.cell(i,scroll).right)/2{i+1}else{i})
+                        .or_else(||inside(grid.list,p).then_some(org.plan.pages.len()));
+                    let scroll=if p.y<grid.list.top+layout.px(28){scroll-layout.px(18)}
+                        else if p.y>grid.list.bottom-layout.px(28){scroll+layout.px(18)}else{scroll};
+                    self.organizer_scroll(hwnd,&layout,scroll);
+                }else if inside(grid.list,g.origin)&&(g.moved||delta>=layout.px(5)){
+                    g.moved=true;let scroll=g.scroll.saturating_sub(p.y-g.origin.y);self.organizer_scroll(hwnd,&layout,scroll);
+                }
+            },
+            WM_POINTERUP=>{
+                let Some(g)=org.grab.take()else{return true};
+                if g.drag&&g.moved{
+                    if let Some(gap)=org.gap.take(){if inside(grid.list,p){org.plan.move_selected(gap);}}
+                }else if !g.moved{
+                    if let Some(a)=arrangement.hit(p)&&arrangement.hit(g.origin)==Some(a){self.organizer_action(hwnd,a);return true}
+                    if let Some(i)=index&&g.index==Some(i)&&!g.drag{
+                        let check=page_check(grid.card(i,self.browser.page_scroll,&layout),&layout);
+                        let toggle=inside(check,p)||unsafe{GetKeyState(VK_CONTROL.0.into())}<0;
+                        let range=unsafe{GetKeyState(0x10)}<0;org.plan.select(i,toggle,range);
+                    }
+                }
+                self.update_organizer_thumbnails(hwnd,&layout);repaint(hwnd);
+            },
+            _=>{}
+        }true
+    }
+    fn organizer_action(&mut self,hwnd:HWND,action:Action){
+        let Some(org)=&mut self.browser.organizer else{return};if !controls_enabled(org,action){return}
+        match action{
+            Action::Add=>post(hwnd,ADD),
+            Action::Left=>org.plan.rotate(-90),Action::Right=>org.plan.rotate(90),
+            Action::Duplicate=>org.plan.duplicate(),Action::Delete=>{org.plan.delete();},
+            Action::Undo=>org.plan.undo(),Action::Redo=>org.plan.redo(),
+            Action::Apply=>{post(hwnd,APPLY);return},
+            Action::Cancel=>{self.close_drawer(hwnd);return},
+        }
+        self.update_organizer_thumbnails(hwnd,&Layout::new(hwnd,self.fullscreen.is_some()));repaint(hwnd);
+    }
+    pub(in crate::reader) fn organizer_key(&mut self,hwnd:HWND,key:usize){
+        if self.organizer_busy(){return}
+        let ctrl=unsafe{GetKeyState(VK_CONTROL.0.into())}<0;let shift=unsafe{GetKeyState(0x10)}<0;
+        match key{
+            0x1b=>self.organizer_action(hwnd,Action::Cancel),0x2e=>self.organizer_action(hwnd,Action::Delete),
+            0x5a if ctrl=>self.organizer_action(hwnd,if shift{Action::Redo}else{Action::Undo}),
+            0x59 if ctrl=>self.organizer_action(hwnd,Action::Redo),
+            0x53 if ctrl=>self.organizer_action(hwnd,Action::Apply),
+            0x41 if ctrl=>{if let Some(o)=&mut self.browser.organizer{o.plan.select_all()}repaint(hwnd)},
+            0x26|0x28|0x21|0x22=>{
+                let l=Layout::new(hwnd,self.fullscreen.is_some());let g=OrganizerLayout::new(&l).grid;
+                let d=match key{0x26=>-l.px(54),0x28=>l.px(54),0x21=>g.list.top-g.list.bottom,_=>g.list.bottom-g.list.top};
+                self.organizer_scroll(hwnd,&l,self.browser.page_scroll.saturating_add(d));
+            },_=>{}
+        }
+    }
+    pub(super) fn draw_organizer(&self,dc:HDC,layout:&Layout,damage:RECT){
+        let Some(org)=&self.browser.organizer else{return};let a=OrganizerLayout::new(layout);let grid=a.grid;let px=|n|layout.px(n);
+        if damage.top<grid.list.top{
+            text_left(dc,a.title,tr!("Organizza pagine","Organize pages"),TEXT,px(23));
+            for (action,bounds) in &a.buttons{
+                let enabled=controls_enabled(org,*action);
+                let primary=*action==Action::Apply&&org.plan.changed()&&enabled;
+                let color=if primary{BACKGROUND}else if enabled{TEXT}else{DISABLED_TEXT};
+                rounded(dc,*bounds,if primary{ACCENT}else if enabled{SURFACE}else{PANEL},px(11));
+                // On narrow windows, direction labels remain legible as concise 90° labels.
+                let label=match action{Action::Left=>tr!("90° sinistra","90° left"),Action::Right=>tr!("90° destra","90° right"),Action::Cancel=>"",_=>action.label()};
+                let icon_only=label.is_empty()||bounds.right-bounds.left<px(90);
+                let icon_bounds=if icon_only{*bounds}else{RECT{right:bounds.left+px(33),..*bounds}};
+                icons::draw(dc,action.glyph(),icon_bounds,px(20)as f32,color);
+                if !icon_only{text_left(dc,RECT{left:icon_bounds.right,right:bounds.right-px(4),..*bounds},label,color,px(13));}
+            }
+            let name=org.source.path.file_stem().unwrap_or_default().to_string_lossy();
+            let count=org.plan.pages.len();let selected=org.plan.selected.len();
+            let summary=if org.job.is_some(){tr!("Elaborazione del PDF…","Processing PDF…").into()}
+                else{trf!("{name}  ·  {count} pagine  ·  {selected} selezionate","{name}  ·  {count} pages  ·  {selected} selected")};
+            text(dc,a.summary,&summary,MUTED,px(13));
+        }
+        let count=org.plan.pages.len();let scroll=self.browser.page_scroll;
+        with_clip(dc,grid.list,||{
+            for i in grid.visible(count,scroll){
+                let card=grid.card(i,scroll,layout);if intersect(card,damage).is_none(){continue}
+                let p=&org.plan.pages[i];let selected=org.plan.selected.contains(&p.id);let ink=if selected{BACKGROUND}else{TEXT};
+                rounded(dc,card,if selected{ACCENT}else{PANEL},px(15));
+                let preview=RECT{left:card.left+px(11),right:card.right-px(11),top:card.top+px(10),bottom:card.bottom-px(34)};
+                if let Some(key)=origin_key(self,&p.origin)&&let Some(frame)=self.browser.previews.get(&key).and_then(Option::as_ref){
+                    if p.turn==0{draw_bitmap(dc,fit(frame,preview),frame);}
+                    else{
+                        let mut cache=org.rotated.borrow_mut();
+                        if cache.len()>48{cache.clear()}
+                        let rotated=cache.entry((key,p.turn)).or_insert_with(||Arc::new(turn_frame(frame,p.turn)));
+                        draw_bitmap(dc,fit(rotated,preview),rotated);
+                    }
+                }else{
+                    // Newly imported pages are marked with their actual source and page number,
+                    // not an unrelated raster. Their full native thumbnail appears after publication.
+                    let (w,h)=if p.turn%180==0{(595,842)}else{(842,595)};
+                    let size=(preview.right-preview.left).max(1).min(((preview.bottom-preview.top)as i64*w/h)as i32);
+                    let height=size*h as i32/w as i32;
+                    let paper=rect((preview.left+preview.right-size)/2,(preview.top+preview.bottom-height)/2,size,height);
+                    fill(dc,paper,COLORREF(0x00ffffff));
+                    let label=match &p.origin{
+                        Origin::Blank=>tr!("Pagina vuota","Blank page").into(),
+                        Origin::Original(n)=>trf!("Pagina {}","Page {}",n+1),
+                        Origin::Imported(s,n)=>trf!("{} · {}", "{} · {}",s.path.file_stem().unwrap_or_default().to_string_lossy(),n+1),
+                    };
+                    text(dc,paper,&label,COLORREF(0x00303030),px(13));
+                }
+                let check=page_check(card,layout);rounded(dc,check,if selected{BACKGROUND}else{SURFACE},px(7));
+                if selected{icons::draw(dc,Glyph::Check,check,px(17)as f32,ACCENT)}
+                let handle=page_handle(card,layout);icons::draw(dc,Glyph::Move,handle,px(18)as f32,ink);
+                text(dc,RECT{top:preview.bottom,..card},&(i+1).to_string(),ink,px(15));
+            }
+            if let Some(gap)=org.gap{
+                let cell=grid.cell(gap.min(count.saturating_sub(1)),scroll);
+                let x=if gap==count{cell.right-px(2)}else{cell.left+px(2)};
+                fill(dc,rect(x-px(2),cell.top+px(5),px(4),grid.cell_height-px(10)),ACCENT);
+            }
+        });
+        if let Some(bar)=scroll_bar(grid.list,count.div_ceil(grid.cols)as i32*grid.cell_height,scroll,layout){draw_scrollbar(dc,bar,layout.scale);}
+    }
+    fn start_import(&mut self,hwnd:HWND,path:PathBuf){
+        let Some(org)=&mut self.browser.organizer else{return};if org.job.is_some(){return}
+        if same_path(&path,&org.source.path){self.notify(hwnd,tr!("Per copiare pagine dello stesso PDF usa Duplica.","To copy pages in the same PDF, use Duplicate.").into());return}
+        let(tx,rx)=mpsc::channel();let hwnd_address=hwnd.0 as isize;
+        match std::thread::Builder::new().name("organizer-import".into()).spawn(move||{
+            let result=std::panic::catch_unwind(||page_structure::import_source(&path).map(|(s,n)|JobResult::Imported(s,n)).map_err(|e|e.to_string()))
+                .unwrap_or_else(|_|Err(tr!("PDF non elaborabile.","The PDF could not be processed.").into()));
+            if tx.send(result).is_ok(){post(HWND(hwnd_address as _),RESULT)}
+        }){
+            Ok(_)=>{org.job=Some(rx);repaint(hwnd)},Err(e)=>self.notify(hwnd,e.to_string())
+        }
+    }
+    fn apply_structure(&mut self,hwnd:HWND){
+        let Some(org)=&self.browser.organizer else{return};if org.job.is_some()||org.session!=self.session{return}
+        if !org.plan.changed(){self.close_drawer(hwnd);return}
+        let source=org.source.clone();let plan=org.plan.clone();let index=plan.position(self.selected);
+        if let Err(error)=self.structure_guard(&source){self.notify(hwnd,error);return}
+        let Some(store)=self.store.clone()else{return};if !self.save_ink(hwnd){return}
+        let snapshots=self.saver.as_ref().map(Saver::snapshots).unwrap_or_default();
+        let (tx,rx)=mpsc::channel();let hwnd_address=hwnd.0 as isize;let source_path=source.path.clone();
+        let result=std::thread::Builder::new().name("organizer-save".into()).spawn(move||{
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||page_structure::save_structure(&source,&store,&plan,&snapshots)
+                .map(|_|JobResult::Saved{source:source_path,index}).map_err(|e|e.to_string())))
+                .unwrap_or_else(|_|Err(tr!("Salvataggio interrotto.","Saving was interrupted.").into()));
+            if tx.send(result).is_ok(){post(HWND(hwnd_address as _),RESULT)}
+        });
+        match result{Ok(_)=>{if let Some(org)=&mut self.browser.organizer{org.job=Some(rx);}self.original_export=true;repaint(hwnd)},Err(e)=>self.notify(hwnd,e.to_string())}
+    }
+    pub(in crate::reader) fn receive_organizer(&mut self,hwnd:HWND){
+        let Some(org)=&mut self.browser.organizer else{return};let Some(rx)=&org.job else{return};
+        let result=match rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(_)=>Err(tr!("Operazione interrotta.","Operation interrupted.").into())};
+        org.job=None;self.original_export=false;
+        match result{
+            Ok(JobResult::Imported(source,count))=>{
+                if count==0||org.plan.pages.len().saturating_add(count as usize)>60_000{
+                    self.notify(hwnd,tr!("Numero di pagine non valido.","Invalid page count.").into());
+                }else{org.plan.insert((0..count).map(|n|Origin::Imported(source.clone(),n)));}
+                self.update_organizer_thumbnails(hwnd,&Layout::new(hwnd,self.fullscreen.is_some()));
+            },
+            Ok(JobResult::Saved{source,index})=>{
+                self.cleared_draft(&source);self.forget_published_pdfs(std::slice::from_ref(&source));
+                let entries=self.scores.iter().map(|score|score.entry.clone()).collect();
+                self.close_drawer(hwnd);self.reload_entries(hwnd,entries,index);
+                self.notify(hwnd,tr!("Pagine organizzate e PDF salvato.","Pages organized and PDF saved.").into());
+            },
+            Err(error)=>self.notify(hwnd,error)
+        }repaint(hwnd)
+    }
+}
+pub(crate) fn add_dialog(hwnd:HWND,state:&RefCell<Reader>){
+    if !state.borrow().organizer_open()||state.borrow().organizer_busy(){return}
+    let choice=crate::dialog::message(hwnd,tr!("Aggiungi pagine","Add pages"),
+        tr!("Vuoi inserire una pagina vuota? Scegli No per importare le pagine di un altro PDF.",
+            "Insert a blank page? Choose No to import pages from another PDF."),MB_YESNOCANCEL|MB_ICONQUESTION);
+    if choice==IDYES{
+        let mut app=state.borrow_mut();if let Some(o)=&mut app.browser.organizer{o.plan.insert([Origin::Blank]);}
+        app.update_organizer_thumbnails(hwnd,&Layout::new(hwnd,app.fullscreen.is_some()));repaint(hwnd)
+    }else if choice==IDNO{import_dialog(hwnd,state)}
+}
+pub(crate) fn import_dialog(hwnd:HWND,state:&RefCell<Reader>){
+    if !state.borrow().organizer_open()||state.borrow().organizer_busy(){return}
+    match choose_files(hwnd,false){
+        Ok(mut files)=>if let Some(path)=files.pop(){state.borrow_mut().start_import(hwnd,path)},
+        Err(e)=>state.borrow_mut().notify(hwnd,e.to_string())
+    }
+}
+pub(crate) fn apply_dialog(hwnd:HWND,state:&RefCell<Reader>){
+    let changed={let app=state.borrow();let Some(o)=&app.browser.organizer else{return};if o.job.is_some(){return}o.plan.changed()};
+    if changed&&crate::dialog::message(hwnd,tr!("Applica e salva","Apply and save"),
+        tr!("Salvare la nuova organizzazione nel PDF originale? Le modifiche alle pagine non saranno più annullabili dopo il salvataggio.",
+            "Save the new page organization to the original PDF? Page changes cannot be undone after saving."),
+        MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return}
+    state.borrow_mut().apply_structure(hwnd)
+}
+#[cfg(test)]mod tests{
+    use super::*;
+use std::{collections::HashSet,path::Path};
+    #[test]fn organizer_turn_thumbnail_matches_clockwise_orientation(){
+        let frame=Frame{width:2,height:1,pixels:vec![1,0,0,255,2,0,0,255]};
+        let turned=turn_frame(&frame,90);assert_eq!((turned.width,turned.height),(1,2));assert_eq!(turned.pixels,frame.pixels);
+        let turned=turn_frame(&frame,270);assert_eq!(&turned.pixels[..4],&frame.pixels[4..]);
+    }
+    #[test]fn organizer_toolbar_wraps_without_overlap(){
+        for width in [410,600,1000]{let viewport=rect(0,0,width,850);let l=Layout{client:viewport,viewport,strip:None,scale:1.0,dpi:1.0};
+            let a=OrganizerLayout::new(&l);for(i,(_,r))in a.buttons.iter().enumerate(){assert!(r.left>=0&&r.right<=width);assert!(r.bottom<a.grid.list.top);for(_,q)in a.buttons.iter().skip(i+1){assert!(intersect(*r,*q).is_none());}}
+        }
+    }
+}

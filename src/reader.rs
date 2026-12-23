@@ -388,6 +388,9 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
                 }
                 _ if message.hwnd == hwnd && message.message == OPEN_SETTINGS => tools::settings_dialog(hwnd, &state),
 
+                _ if message.hwnd == hwnd && message.message == browse::ADD => browse::add_dialog(hwnd,&state),
+                _ if message.hwnd == hwnd && message.message == browse::IMPORT => browse::import_dialog(hwnd,&state),
+                _ if message.hwnd == hwnd && message.message == browse::APPLY => browse::apply_dialog(hwnd,&state),
                 _ if message.hwnd == hwnd && message.message == annotations::SAVE => {
                     annotations::save_dialog(hwnd, &state, message.wParam.0 != 0);
                 }
@@ -754,6 +757,7 @@ impl Reader {
             }
             PDF_EDIT_RESULT => self.pdf_edit_result(hwnd),
             annotations::RESULT => self.receive_annotations(hwnd),
+            browse::RESULT => self.receive_organizer(hwnd),
             drafts::BATCH_DONE => self.finish_close_batch(hwnd),
             SAVE_RESULT => {
                 if !matches!(self.save_status(), SaveStatus::Saving)
@@ -771,9 +775,11 @@ impl Reader {
                 let (bounds, scale) = self.radial_area(&layout);
                 repaint_rect(hwnd, self.radial.hub(bounds, scale));
             }
+            WM_CLOSE if self.organizer_open() => {if !self.organizer_busy(){self.close_drawer(hwnd);}},
             WM_CLOSE => {
                 let _ = unsafe { PostMessageW(Some(hwnd), drafts::CLOSE, WPARAM(1), LPARAM(0)) };
             }
+            WM_KEYDOWN if self.organizer_open() => self.organizer_key(hwnd,wp.0),
             WM_KEYDOWN if wp.0 == 0x46 && unsafe { GetKeyState(VK_CONTROL.0.into()) } < 0
                 && self.focus_browse_search(hwnd) => {}
             WM_KEYDOWN if wp.0 == 0x09 && unsafe { GetKeyState(VK_CONTROL.0.into()) } < 0 => {
@@ -1178,7 +1184,7 @@ impl Reader {
     }
 
     fn tab_mutation_blocked(&self) -> bool {
-        self.exporting.is_some() || self.annotation_job.is_some() || self.close_batch.is_some()
+        self.organizer_open() || self.exporting.is_some() || self.annotation_job.is_some() || self.close_batch.is_some()
             || self.close_after_save.is_some() || self.close_document_after_save.is_some()
     }
 
@@ -2005,7 +2011,8 @@ impl Reader {
     }
 
     fn mouse_down(&mut self, hwnd: HWND, point: POINT) {
-        if self.chrome_contact(hwnd, WM_POINTERDOWN, MOUSE, point)
+        if (self.organizer_open() && self.browse_contact(hwnd,WM_POINTERDOWN,MOUSE,point))
+            || self.chrome_contact(hwnd, WM_POINTERDOWN, MOUSE, point)
             || self.overlay_input(hwnd, WM_POINTERDOWN, MOUSE, point)
             || self.browse_contact(hwnd, WM_POINTERDOWN, MOUSE, point)
             || self.radial_input(hwnd, WM_POINTERDOWN, MOUSE, point)
@@ -2050,6 +2057,7 @@ impl Reader {
         if unsafe { GetPointerType(id, &mut pointer_type) }.is_err() {
             return false;
         }
+        if self.organizer_open() && matches!(pointer_type,PT_PEN|PT_TOUCH) && let Some(point)=pointer_position(hwnd,id){return self.browse_contact(hwnd,msg,id,point);}
         if pointer_type == PT_TOUCHPAD {
             return self.trackpad_message(hwnd, msg, id);
         }

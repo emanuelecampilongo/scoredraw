@@ -13,6 +13,7 @@ use std::sync::Arc;
 use windows::Win32::Foundation::RECT;
 
 mod editable;
+pub(crate) mod page_structure;
 pub(crate) use editable::read_owned_from;
 
 type EditResult<T> = Result<T, Box<dyn std::error::Error>>;

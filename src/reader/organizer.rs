@@ -13,21 +13,23 @@ pub(super) struct Organizer {
     session:u64,
     grab:Option<Grab>,
     gap:Option<usize>,
+    rotate_menu:bool,
+    menu_press:Option<(u32,Action)>,
     job:Option<mpsc::Receiver<std::result::Result<JobResult,String>>>,
     rotated:RefCell<HashMap<(PageKey,i64),Arc<Frame>>>,
 }
 struct Grab { id:u32,origin:POINT,scroll:i32,drag:bool,moved:bool,bar:Option<(overlay::Scrollbar,i32)>,index:Option<usize> }
 enum JobResult { Imported(ScoreFile,u32), Saved{source:PathBuf,index:u32} }
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Action { Add,Left,Right,Duplicate,Delete,Undo,Redo,Apply,Cancel }
+enum Action { Add,Rotate,Left,Right,Duplicate,Delete,Undo,Redo,Apply,Cancel }
 impl Action {
     fn label(self)->&'static str{match self{
-        Self::Add=>tr!("Aggiungi","Add"),Self::Left=>tr!("Ruota a sinistra","Rotate left"),Self::Right=>tr!("Ruota a destra","Rotate right"),
+        Self::Add=>tr!("Aggiungi","Add"),Self::Rotate=>tr!("Ruota","Rotate"),Self::Left=>tr!("Ruota 90° a sinistra","Rotate 90° left"),Self::Right=>tr!("Ruota 90° a destra","Rotate 90° right"),
         Self::Duplicate=>tr!("Duplica","Duplicate"),Self::Delete=>tr!("Elimina","Delete"),
         Self::Undo=>tr!("Annulla","Undo"),Self::Redo=>tr!("Ripeti","Redo"),Self::Apply=>tr!("Applica e salva","Apply and save"),Self::Cancel=>tr!("Esci","Exit")
     }}
     fn glyph(self)->Glyph{match self{Self::Add=>Glyph::Plus,Self::Left=>Glyph::RotatePageLeft,Self::Right=>Glyph::RotatePageRight,
-        Self::Duplicate=>Glyph::Copy,Self::Delete=>Glyph::Trash,Self::Undo=>Glyph::Undo,Self::Redo=>Glyph::Redo,
+        Self::Rotate=>Glyph::RotatePageRight,Self::Duplicate=>Glyph::Copy,Self::Delete=>Glyph::Trash,Self::Undo=>Glyph::Undo,Self::Redo=>Glyph::Redo,
         Self::Apply=>Glyph::Save,Self::Cancel=>Glyph::X}}
 }
 struct OrganizerLayout{grid:Grid,buttons:Vec<(Action,RECT)>,title:RECT,summary:RECT}
@@ -42,23 +44,29 @@ impl OrganizerLayout {
         let title=RECT{left:v.left+px(14),right:apply.left-px(7),top:v.top+px(7),bottom:v.top+px(51)};
         let mut buttons=vec![(Action::Apply,apply),(Action::Cancel,close)];
         // Responsive wrapping: text remains legible; narrow portrait windows use two toolbar rows.
-        let actions=[Action::Add,Action::Left,Action::Right,Action::Duplicate,Action::Delete,Action::Undo,Action::Redo];
-        let cols=if width>=px(950){7}else if width>=px(570){4}else{3};
+        let actions=[Action::Add,Action::Rotate,Action::Duplicate,Action::Delete,Action::Undo,Action::Redo];
+        let cols=if width>=px(850){6}else if width>=px(570){4}else{3};
         let gap=px(5);let bw=(width-(cols-1)*gap)/cols;
         for (i,action) in actions.into_iter().enumerate(){
             let i=i as i32;
             buttons.push((action,rect(v.left+px(14)+(i%cols)*(bw+gap),y+(i/cols)*px(44),bw,px(39))));
         }
-        let bottom=y+((7+cols-1)/cols)*px(44);
+        let bottom=y+((6+cols-1)/cols)*px(44);
         let summary=rect(v.left+px(14),bottom+px(2),width,px(31));
         grid.list.top=summary.bottom+px(5);Self{grid,buttons,title,summary}
     }
     fn hit(&self,p:POINT)->Option<Action>{self.buttons.iter().find(|(_,r)|inside(*r,p)).map(|(a,_)|*a)}
+    fn rotations(&self,layout:&Layout)->[(Action,RECT);2]{
+        let Some((_,button))=self.buttons.iter().find(|(a,_)|*a==Action::Rotate)else{unreachable!()};
+        let width=layout.px(235).min(layout.viewport.right-layout.viewport.left-layout.px(20));
+        let x=button.left.min(layout.viewport.right-width-layout.px(8));let y=button.bottom+layout.px(4);
+        [(Action::Left,rect(x,y,width,layout.px(40))),(Action::Right,rect(x,y+layout.px(40),width,layout.px(40)))]
+    }
 }
 fn controls_enabled(org:&Organizer,action:Action)->bool{
     if org.job.is_some(){return false}
     match action{
-        Action::Left|Action::Right|Action::Duplicate=>!org.plan.selected.is_empty(),
+        Action::Rotate|Action::Left|Action::Right|Action::Duplicate=>!org.plan.selected.is_empty(),
         Action::Delete=>!org.plan.selected.is_empty()&&org.plan.selected.len()<org.plan.pages.len(),
         Action::Undo=>org.plan.can_undo(),Action::Redo=>org.plan.can_redo(),_=>true
     }
@@ -107,7 +115,7 @@ impl Reader {
         if let Err(error)=self.structure_guard(&source){self.notify(hwnd,error);return}
         self.ink.cancel_contact();
         self.overlay.dismiss_drawer();self.open_sheet(hwnd,Sheet::Page);
-        self.browser.organizer=Some(Organizer{plan:Plan::new(count),source,session:self.session,grab:None,gap:None,job:None,rotated:RefCell::new(HashMap::new())});
+        self.browser.organizer=Some(Organizer{plan:Plan::new(count),source,session:self.session,grab:None,gap:None,rotate_menu:false,menu_press:None,job:None,rotated:RefCell::new(HashMap::new())});
         let layout=Layout::new(hwnd,self.fullscreen.is_some());self.hide_search(hwnd);
         let grid=OrganizerLayout::new(&layout).grid;self.browser.page_scroll=(self.selected as usize/grid.cols)as i32*grid.cell_height;
         self.update_thumbnails(hwnd,&layout);repaint(hwnd);
@@ -130,7 +138,10 @@ impl Reader {
         self.request_thumbnails(pages);
     }
     pub(super) fn organizer_cancel_contact(&mut self,id:u32){
-        if let Some(org)=&mut self.browser.organizer&&org.grab.as_ref().is_some_and(|g|g.id==id){org.grab=None;org.gap=None;}
+        if let Some(org)=&mut self.browser.organizer {
+            if org.grab.as_ref().is_some_and(|g|g.id==id){org.grab=None;org.gap=None;}
+            if org.menu_press.is_some_and(|(contact,_)|contact==id){org.menu_press=None;}
+        }
     }
     fn organizer_index(&self,grid:Grid,p:POINT)->Option<usize>{
         let org=self.browser.organizer.as_ref()?;if !inside(grid.list,p){return None}
@@ -142,6 +153,16 @@ impl Reader {
         let index=self.organizer_index(grid,p);
         let Some(org)=&mut self.browser.organizer else{return false};
         if org.grab.as_ref().is_some_and(|g|g.id!=id){return true}
+        if org.rotate_menu {
+            let hit=arrangement.rotations(&layout).iter().find(|(_,r)|inside(*r,p)).map(|(a,_)|*a);
+            match msg {
+                WM_POINTERDOWN=>{org.menu_press=hit.map(|a|(id,a));if hit.is_none(){org.rotate_menu=false;repaint(hwnd);}},
+                WM_POINTERUP=>{let pressed=org.menu_press.take();org.rotate_menu=false;repaint(hwnd);
+                    if let Some((contact,a))=pressed&&contact==id&&hit==Some(a){self.organizer_action(hwnd,a);}},
+                _=>{}
+            }
+            return true;
+        }
         match msg{
             WM_POINTERDOWN=>{
                 let height=org.plan.pages.len().div_ceil(grid.cols)as i32*grid.cell_height;
@@ -188,7 +209,8 @@ impl Reader {
         let Some(org)=&mut self.browser.organizer else{return};if !controls_enabled(org,action){return}
         match action{
             Action::Add=>post(hwnd,ADD),
-            Action::Left=>org.plan.rotate(-90),Action::Right=>org.plan.rotate(90),
+            Action::Rotate=>{org.rotate_menu=!org.rotate_menu;repaint(hwnd);return},
+            Action::Left=>{org.rotate_menu=false;org.plan.rotate(-90)},Action::Right=>{org.rotate_menu=false;org.plan.rotate(90)},
             Action::Duplicate=>org.plan.duplicate(),Action::Delete=>{org.plan.delete();},
             Action::Undo=>org.plan.undo(),Action::Redo=>org.plan.redo(),
             Action::Apply=>{post(hwnd,APPLY);return},
@@ -198,6 +220,9 @@ impl Reader {
     }
     pub(in crate::reader) fn organizer_key(&mut self,hwnd:HWND,key:usize){
         if self.organizer_busy(){return}
+        if let Some(org)=&mut self.browser.organizer&&org.rotate_menu{
+            if key==0x1b{org.rotate_menu=false;org.menu_press=None;repaint(hwnd);}return;
+        }
         let ctrl=unsafe{GetKeyState(VK_CONTROL.0.into())}<0;let shift=unsafe{GetKeyState(0x10)}<0;
         match key{
             0x1b=>self.organizer_action(hwnd,Action::Cancel),0x2e=>self.organizer_action(hwnd,Action::Delete),
@@ -222,11 +247,13 @@ impl Reader {
                 let color=if primary{BACKGROUND}else if enabled{TEXT}else{DISABLED_TEXT};
                 rounded(dc,*bounds,if primary{ACCENT}else if enabled{SURFACE}else{PANEL},px(11));
                 // On narrow windows, direction labels remain legible as concise 90° labels.
-                let label=match action{Action::Left=>tr!("90° sinistra","90° left"),Action::Right=>tr!("90° destra","90° right"),Action::Cancel=>"",_=>action.label()};
+                let label=if *action==Action::Cancel{""}else{action.label()};
                 let icon_only=label.is_empty()||bounds.right-bounds.left<px(90);
                 let icon_bounds=if icon_only{*bounds}else{RECT{right:bounds.left+px(33),..*bounds}};
                 icons::draw(dc,action.glyph(),icon_bounds,px(20)as f32,color);
-                if !icon_only{text_left(dc,RECT{left:icon_bounds.right,right:bounds.right-px(4),..*bounds},label,color,px(13));}
+                if !icon_only{text_left(dc,RECT{left:icon_bounds.right,right:bounds.right-px(if *action==Action::Rotate{24}else{4}),..*bounds},label,color,px(13));}
+                if *action==Action::Rotate{icons::draw(dc,Glyph::ChevronDown,RECT{left:bounds.right-px(22),..*bounds},px(14)as f32,color);}
+                if *action==Action::Undo&&a.buttons.iter().find(|(a,_)|*a==Action::Delete).is_some_and(|(_,r)|r.top==bounds.top){fill(dc,rect(bounds.left-px(3),bounds.top+px(5),px(1),bounds.bottom-bounds.top-px(10)),MUTED);}
             }
             let name=org.source.path.file_stem().unwrap_or_default().to_string_lossy();
             let count=org.plan.pages.len();let selected=org.plan.selected.len();
@@ -276,6 +303,17 @@ impl Reader {
             }
         });
         if let Some(bar)=scroll_bar(grid.list,count.div_ceil(grid.cols)as i32*grid.cell_height,scroll,layout){draw_scrollbar(dc,bar,layout.scale);}
+        if org.rotate_menu {
+            let items=a.rotations(layout);let area=RECT{bottom:items[1].1.bottom,..items[0].1};
+            rounded(dc,RECT{left:area.left-px(3),top:area.top-px(3),right:area.right+px(3),bottom:area.bottom+px(3)},BACKGROUND,px(10));
+            rounded(dc,area,SURFACE,px(9));
+            for (action,bounds) in items {
+                if org.menu_press.is_some_and(|(_,a)|a==action){rounded(dc,bounds,blend_color(SURFACE,ACCENT,20),px(8));}
+                let icon=RECT{right:bounds.left+px(38),..bounds};icons::draw(dc,action.glyph(),icon,px(21)as f32,TEXT);
+                text_left(dc,RECT{left:icon.right,right:bounds.right-px(6),..bounds},action.label(),TEXT,px(14));
+            }
+            fill(dc,rect(area.left+px(7),items[0].1.bottom,area.right-area.left-px(14),px(1)),PANEL);
+        }
     }
     fn start_import(&mut self,hwnd:HWND,path:PathBuf){
         let Some(org)=&mut self.browser.organizer else{return};if org.job.is_some(){return}

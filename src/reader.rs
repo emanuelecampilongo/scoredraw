@@ -1358,7 +1358,7 @@ impl Reader {
     }
 
     fn refresh(&mut self, hwnd: HWND) {
-        if self.total == 0 {
+        if self.organizer_busy() || self.total == 0 {
             return;
         }
         let layout = Layout::new(hwnd, self.fullscreen.is_some());
@@ -1435,6 +1435,7 @@ impl Reader {
     }
 
     fn navigate(&mut self, hwnd: HWND, next: u32, animated: bool) {
+        if self.organizer_open() { return; }
         if self.original_export && (self.annotation_job.is_some() || self.close_batch.is_some()) { return; }
         if next < self.total && next != self.selected {
             if animated && let Some(probe) = &mut self.turn_probe {

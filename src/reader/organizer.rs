@@ -85,16 +85,16 @@ impl Reader {
     pub(in crate::reader) fn organizer_open(&self)->bool{self.browser.organizer.is_some()}
     pub(in crate::reader) fn organizer_busy(&self)->bool{self.browser.organizer.as_ref().is_some_and(|o|o.job.is_some())}
     pub(in crate::reader) fn can_organize_pages(&self)->bool{
-        !self.concert&&self.scores.len()==1&&self.current_score().is_some_and(|score|score.pdf_count>0&&score.count==score.pdf_count)
+        !self.concert&&self.scores.len()==1&&self.current_score().is_some_and(|score|score.source.is_some()&&score.pdf_count>0&&score.count==score.pdf_count)
             &&self.can_save_annotations()&&!self.organizer_open()
     }
     fn structure_guard(&self,source:&ScoreFile)->std::result::Result<(),String>{
-        if self.workspace.tabs.iter().enumerate().any(|(i,tab)|i!=self.workspace.active&&tab.entries.iter().any(|e|same_path(e.path(),&source.path))) {
+        if self.workspace.tabs.iter().enumerate().any(|(i,tab)|i!=self.workspace.active&&tab.entries.iter().any(|e|e.pdf_path().is_some_and(|p|same_path(p,&source.path)))) {
             return Err(tr!("Chiudi le altre schede o scalette che contengono questo PDF prima di riorganizzarlo.",
             "Close other tabs or setlists containing this PDF before reorganizing it.").into());
         }
         let Some(store)=&self.store else{return Err(tr!("Archivio non disponibile.","Storage is unavailable.").into())};
-        if store.setlists().map_err(|e|e.to_string())?.iter().any(|list|list.scores.iter().any(|e|e.range().is_some()&&same_path(e.path(),&source.path))){
+        if store.setlists().map_err(|e|e.to_string())?.iter().any(|list|list.scores.iter().any(|e|e.range().is_some()&&e.pdf_path().is_some_and(|p|same_path(p,&source.path)))){
             return Err(tr!("Questo PDF è usato in una scaletta con un intervallo di pagine. Rimuovi l'intervallo o crea una copia prima di riorganizzarlo.",
                 "This PDF is used by a setlist page range. Remove the range or make a copy before reorganizing it.").into());
         }
@@ -103,7 +103,7 @@ impl Reader {
     pub(in crate::reader) fn start_organizer(&mut self,hwnd:HWND){
         if !self.can_organize_pages(){self.notify(hwnd,tr!("Apri il PDF separatamente per organizzare le pagine.","Open the PDF separately to organize its pages.").into());return;}
         let Some(score)=self.current_score() else{return};
-        let source=score.source.clone();let count=score.pdf_count;
+        let Some(source)=score.source.clone() else{return};let count=score.pdf_count;
         if let Err(error)=self.structure_guard(&source){self.notify(hwnd,error);return}
         self.ink.cancel_contact();
         self.overlay.dismiss_drawer();self.open_sheet(hwnd,Sheet::Page);

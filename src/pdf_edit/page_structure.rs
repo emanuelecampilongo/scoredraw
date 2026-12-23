@@ -66,6 +66,14 @@ fn guard(doc:&Document,imported:bool)->EditResult<()>{
     check_writable(doc)?;let c=doc.catalog()?;
     if [b"StructTreeRoot".as_slice(),b"AcroForm",b"PageLabels",b"Threads",b"OCProperties"].iter().any(|k|c.has(k)){return Err(unsupported());}
     if imported&&[b"Names".as_slice(),b"Dests",b"Outlines",b"OpenAction",b"AA"].iter().any(|k|c.has(k)){return Err(unsupported());}
+    // Shared annotation objects and dangling form widgets cannot be reparented safely.
+    let mut identities=HashSet::new();
+    for id in doc.get_pages().values().copied(){for annotation in annotation_refs(doc,id)?{
+        if let Ok(oid)=annotation.as_reference()&&!identities.insert(oid){return Err(unsupported())}
+        let d=resolve(doc,&annotation).ok_or_else(unsupported)?.as_dict()?;
+        if d.has(b"StructParent")||d.get(b"Subtype").and_then(Object::as_name).is_ok_and(|s|s==b"Widget"){return Err(unsupported())}
+        if let Ok(page)=d.get(b"P").and_then(Object::as_reference)&&page!=id{return Err(unsupported())}
+    }}
     Ok(())
 }
 pub(crate) fn import_source(path:&Path)->EditResult<(ScoreFile,u32)>{
@@ -151,7 +159,11 @@ impl Importer<'_>{
 }
 fn import_pages(doc:&mut Document,source:&ScoreFile,indices:&[u32],root:ObjectId)->EditResult<HashMap<u32,ObjectId>>{
     let foreign=Document::load_from(source.open_checked()?)?;guard(&foreign,true)?;
-    if foreign.version.parse::<f32>().unwrap_or(f32::INFINITY)>doc.version.parse::<f32>().unwrap_or(0.0){doc.version=foreign.version.clone();}
+    let header=foreign.version.parse::<f32>().map_err(|_|unsupported())?;
+    let declared=foreign.catalog()?.get(b"Version").ok().and_then(|v|resolve(&foreign,v)).and_then(|v|v.as_name().ok())
+        .and_then(|v|std::str::from_utf8(v).ok()).and_then(|v|v.parse::<f32>().ok()).unwrap_or(header);
+    let version=header.max(declared);if !(1.0..=2.0).contains(&version){return Err(unsupported())}
+    if version>doc.version.parse::<f32>().unwrap_or(0.0){doc.version=format!("{version:.1}");}
     let all=foreign.get_pages();
     let mut map=HashMap::new();let mut result=HashMap::new();
     for &page in indices{let old=*all.get(&(page+1)).ok_or_else(unsupported)?;let new=doc.new_object_id();map.insert(old,new);result.insert(page,new);}
@@ -216,13 +228,16 @@ fn restructure(doc:&mut Document,plan:&Plan)->EditResult<()>{
     let d=doc.get_dictionary_mut(root)?;d.set("Kids",ordered.iter().copied().map(Object::Reference).collect::<Vec<_>>());d.set("Count",ordered.len()as i64);
     // A surviving bookmark/link may not reference a removed physical page.
     let removed:HashSet<_>=old_ids.iter().copied().filter(|id|!used.contains(id)).collect();
+    let removed_annotations:HashSet<_>=removed.iter().map(|id|annotation_refs(doc,*id)).collect::<EditResult<Vec<_>>>()?
+        .into_iter().flatten().filter_map(|obj|obj.as_reference().ok()).collect();
     let live:HashSet<_>=doc.traverse_objects(|_|{}).into_iter().collect();
-    if live.iter().any(|id|removed.contains(id)){return Err(unsupported())}
+    if live.iter().any(|id|removed.contains(id)||removed_annotations.contains(id)){return Err(unsupported())}
     doc.objects.retain(|id,_|live.contains(id));
     if doc.get_pages().values().copied().collect::<Vec<_>>()!=ordered{return Err(unsupported())}Ok(())
 }
 pub(crate) fn save_structure(source:&ScoreFile,store:&Store,plan:&Plan,snapshots:&Snapshots)->EditResult<bool>{
     if !plan.changed(){return Ok(false)}let(_,mut doc)=load_writable(source)?;
+    guard(&doc,false)?;
     let bookmarks=if store.bookmarks_path(source).is_file(){Some(Bookmarks::read(source,store)?)}else{None};
     editable::write_pages(&mut doc,source,store,snapshots,false)?;
     if let Some(b)=&bookmarks{b.write_pdf(&mut doc)?;}
@@ -268,6 +283,22 @@ mod tests{
         let(source,_)=ScoreFile::open(&path).unwrap();let store=Store::at(scratch.0.join("state"));let mut p=Plan::new(3);
         p.select(1,false,false);assert!(p.delete());assert!(save_structure(&source,&store,&p,&Snapshots::new()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(),bytes);assert!(source.open_checked().is_ok());
+    }
+    #[test]fn structure_owned_mark_reopens_after_rotation_and_duplication(){
+        let scratch=data::Scratch::new();let path=scratch.0.join("score.pdf");fixture(&path,2,false);
+        let(source,_)=ScoreFile::open(&path).unwrap();let store=Store::at(scratch.0.join("state"));
+        let marks:Vec<Mark>=serde_json::from_value(serde_json::json!([{"kind":"stroke","variable":false,"style":{"color":255,"opacity":255,"width":0.01},"points":[{"x":0.2,"y":0.3,"pressure":1.0},{"x":0.4,"y":0.6,"pressure":1.0}]}])).unwrap();
+        let snapshots=HashMap::from([(store.page_path(&source,0),Arc::new(marks))]);
+        let mut p=Plan::new(2);p.select(0,false,false);p.rotate(90);p.duplicate();
+        assert!(save_structure(&source,&store,&p,&snapshots).unwrap());
+        let reopened=editable::read_owned_from(std::fs::File::open(&path).unwrap()).unwrap();
+        let a=&reopened[&0][0];let b=&reopened[&1][0];assert_ne!(a.0,b.0);
+        for (_,mark)in[a,b]{let geometry=serde_json::to_value(mark).unwrap();let point=&geometry["points"][0];
+            assert!((point["x"].as_f64().unwrap()-0.7).abs()<0.0001);assert!((point["y"].as_f64().unwrap()-0.2).abs()<0.0001);
+        }
+        let doc=Document::load(&path).unwrap();let pages=doc.get_pages();
+        assert_eq!(doc.get_dictionary(pages[&1]).unwrap().get(b"Rotate").unwrap().as_i64().unwrap(),90);
+        assert_eq!(doc.get_dictionary(pages[&2]).unwrap().get(b"Rotate").unwrap().as_i64().unwrap(),90);
     }
     #[test]fn structure_private_mark_rotation(){
         let mut mark=serde_json::json!({"kind":"stroke","points":[{"x":0.2,"y":0.3,"pressure":1.0}]});

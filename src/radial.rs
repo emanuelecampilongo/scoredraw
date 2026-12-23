@@ -80,7 +80,33 @@ const STUDIO: [Command; 8] = [
 ];
 
 const SHAPES: [Command; 2] = [Command::Tool(Tool::Rectangle), Command::Back];
-const OPEN_SPAN: f32 = 164.0;
+const OPEN_SPAN: f32 = 168.0;
+const HUB_MARGIN: f32 = 35.0;
+// A small, bounded set of alpha ellipses avoids an offscreen blur allocation
+// on every animation frame. Keep outer bounds and damage in sync with them.
+pub(crate) const SHADOW_LAYERS: [(f32, u8); 5] =
+    [(9.0, 3), (7.0, 5), (5.0, 7), (3.0, 10), (1.0, 12)];
+
+pub(crate) fn shadow_rect(rect: RECT, scale: f32, spread: f32) -> RECT {
+    let spread = (spread * scale).ceil() as i32;
+    let offset = (1.0 * scale).round() as i32;
+    RECT {
+        left: rect.left - spread,
+        top: rect.top - spread + offset,
+        right: rect.right + spread,
+        bottom: rect.bottom + spread + offset,
+    }
+}
+
+pub(crate) fn paint_bounds(rect: RECT, scale: f32) -> RECT {
+    let shadow = shadow_rect(rect, scale, SHADOW_LAYERS[0].0);
+    RECT {
+        left: rect.left.min(shadow.left) - 1,
+        top: rect.top.min(shadow.top) - 1,
+        right: rect.right.max(shadow.right) + 1,
+        bottom: rect.bottom.max(shadow.bottom) + 1,
+    }
+}
 const RING_RADIUS: f32 = 116.0;
 const RESTITUTION: f32 = 0.68;
 
@@ -138,7 +164,7 @@ impl Radial {
     }
 
     fn margin(&self, scale: f32) -> f32 {
-        (30.0 + (OPEN_SPAN - 30.0) * self.expansion()) * scale
+        (HUB_MARGIN + (OPEN_SPAN - HUB_MARGIN) * self.expansion()) * scale
     }
 
     fn expansion(&self) -> f32 {
@@ -162,7 +188,7 @@ impl Radial {
                 viewport.right as f32 - 35.0 * scale,
                 viewport.bottom as f32 - 38.0 * scale,
             ));
-        limit(position, viewport, 30.0 * scale)
+        limit(position, viewport, HUB_MARGIN * scale)
     }
 
     pub fn hub(&self, viewport: RECT, scale: f32) -> RECT {
@@ -170,17 +196,17 @@ impl Radial {
     }
 
     pub fn footprint(&self, viewport: RECT, scale: f32) -> RECT {
-        let (x, y) = self.center(viewport, scale);
-        let mut bounds = circle((x, y), 29.0 * scale);
+        let mut bounds = paint_bounds(self.hub(viewport, scale), scale);
         for rect in self
             .items(viewport, scale)
             .chain(self.options(viewport, scale))
             .map(|(_, rect)| rect)
         {
-            bounds.left = bounds.left.min(rect.left - 2);
-            bounds.top = bounds.top.min(rect.top - 2);
-            bounds.right = bounds.right.max(rect.right + 2);
-            bounds.bottom = bounds.bottom.max(rect.bottom + 2);
+            let paint = paint_bounds(rect, scale);
+            bounds.left = bounds.left.min(paint.left);
+            bounds.top = bounds.top.min(paint.top);
+            bounds.right = bounds.right.max(paint.right);
+            bounds.bottom = bounds.bottom.max(paint.bottom);
         }
         bounds
     }
@@ -426,7 +452,7 @@ impl Radial {
         // A panel can grow into the menu. Resolve the overlap over several frames.
         if !is_clear(center, viewport, radius, obstacles) {
             let target = clear_position(center, viewport, radius, obstacles)
-                .or_else(|| clear_position(center, viewport, 31.0 * scale, obstacles));
+                .or_else(|| clear_position(center, viewport, HUB_MARGIN * scale + 1.0, obstacles));
             if let Some(target) = target {
                 let gap = sub(target, center);
                 let distance = length(gap);
@@ -485,7 +511,7 @@ impl Radial {
     }
 
     fn place(&mut self, viewport: RECT, scale: f32, position: (f32, f32)) {
-        let place = limit(position, viewport, 30.0 * scale);
+        let place = limit(position, viewport, HUB_MARGIN * scale);
         let (width, height) = (
             (viewport.right - viewport.left).max(1),
             (viewport.bottom - viewport.top).max(1),
@@ -698,6 +724,22 @@ mod tests {
         radial.finish_document_load();
         assert!(radial.tick(viewport, 1.0, &[viewport]));
         assert!(!radial.open);
+    }
+
+    #[test]
+    fn radial_shadows_are_in_damage_bounds_but_not_hit_targets() {
+        let viewport = RECT { right: 1800, bottom: 1300, ..RECT::default() };
+        for scale in [0.75, 1.0, 1.5, 2.0, 3.0] {
+            let radial = Radial { anchor: Some((0.5, 0.5)), ..Radial::default() };
+            let hub = radial.hub(viewport, scale);
+            let damage = radial.footprint(viewport, scale);
+            let outer = shadow_rect(hub, scale, SHADOW_LAYERS[0].0);
+            assert!(damage.left < outer.left && damage.right > outer.right);
+            assert!(damage.top < outer.top && damage.bottom > outer.bottom);
+            let shadow_only = POINT { x: (hub.left + hub.right) / 2, y: hub.bottom + 1 };
+            assert!(shadow_only.y < outer.bottom);
+            assert!(radial.target(viewport, scale, shadow_only).is_none());
+        }
     }
 
     #[test]

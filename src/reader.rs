@@ -2765,7 +2765,7 @@ impl Reader {
         let new = point.and_then(hit);
         if old != new {
             for (_, rect) in old.into_iter().chain(new) {
-                repaint_rect(hwnd, rect);
+                repaint_rect(hwnd, crate::radial::paint_bounds(rect, scale));
             }
         }
     }
@@ -2780,13 +2780,20 @@ impl Reader {
             let disc = |rect, fill, border, width| {
                 canvas.ellipse(rect, canvas::argb(fill, 255), canvas::argb(border, 255), width);
             };
+            let shadowed_disc = |rect, fill, border, width| {
+                for (spread, alpha) in crate::radial::SHADOW_LAYERS {
+                    canvas.ellipse(crate::radial::shadow_rect(rect, scale, spread),
+                        canvas::argb(COLORREF(0), alpha), 0, 0.0);
+                }
+                disc(rect, fill, border, width);
+            };
             let hot = self.overlay_hover.and_then(|p| self.radial.hover(radial_bounds, scale, p)).map(|(target, _)| target);
             let mut labels = Vec::with_capacity(12);
             let hub = self.radial.hub(radial_bounds, scale);
             for (command, rect) in self.radial.items(radial_bounds, scale) {
                 let selected = command == Command::Tool(self.tool);
                 let tone = radial_tint(command);
-                disc(
+                shadowed_disc(
                     rect,
                     blend_color(PANEL, tone, match (selected, hot == Some(crate::radial::Target::Item(command))) {
                         (true, true) => 40, (true, false) => 28, (false, true) => 23, (false, false) => 9,
@@ -2794,9 +2801,9 @@ impl Reader {
                     if selected || hot == Some(crate::radial::Target::Item(command)) {
                         tone
                     } else {
-                        blend_color(MENU_BORDER, tone, 32)
+                        blend_color(TEXT, tone, 62)
                     },
-                    scale * 1.7,
+                    scale * 2.4,
                 );
                 let radius = (rect.bottom - rect.top) as f32 / 2.0;
                 let center = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
@@ -2819,7 +2826,7 @@ impl Reader {
             }
             for (command, rect) in self.radial.options(radial_bounds, scale) {
                 let fill = if hot == Some(crate::radial::Target::Item(command)) { blend_color(SURFACE, ACCENT, 25) } else { SURFACE };
-                disc(rect, fill, ACCENT, 1.1 * scale);
+                shadowed_disc(rect, fill, ACCENT, 1.7 * scale);
                 labels.push((rect, "⋯", (15.0 * scale).round() as i32));
             }
             let glyph = if self.radial.open {
@@ -2829,15 +2836,15 @@ impl Reader {
             } else {
                 Command::Tool(self.tool).icon()
             };
-            disc(
+            shadowed_disc(
                 hub,
                 if hot == Some(crate::radial::Target::Hub) { blend_color(ACCENT, TEXT, 25) } else { ACCENT },
                 if matches!(save, SaveStatus::Failed(_) | SaveStatus::Recovered(_)) {
                     ALERT
                 } else {
-                    ACCENT
+                    blend_color(ACCENT, BACKGROUND, 24)
                 },
-                scale * 2.0,
+                scale * 2.2,
             );
             icons::draw_on(&canvas, glyph, hub, 25.0 * scale, BACKGROUND);
             if !self.radial.open && !self.sound.running(0) {

@@ -8,9 +8,9 @@
 
 1. Go to **Setlists** from Home or use **File → Setlists** (**Ctrl+L**).
 2. Choose **New setlist** and name it for the event, for example *Rossini Rehearsal*.
-3. Use **Add PDFs** to add the score files. Drag a score by its reorder handle to put it in programme order.
+3. Use **Add PDFs** to add the score files. Drag a score by its reorder handle with the mouse or a finger to put it in programme order. On touchscreens, swipe the body of a row to scroll instead of reordering.
 4. Use the score row's page-range control to limit an entry to the pages you need, for example the overture (PDF pages 17–24) and the Act I duet (84–92) in the edition shown below. The underlying PDF is unchanged.
-5. Choose **Open setlist**. Turn pages using the normal controls; use the score navigation controls to go to the previous or next piece.
+5. Choose **Open setlist**. To edit a currently open setlist, return to **Setlists**, change the entries, then choose **Update setlist**. The existing tab is updated rather than duplicated. When possible, the current score and physical PDF page are retained. If a removed score has unsaved annotations, it remains open in a separate tab so the edits are not lost. Turn pages using the normal controls; use the score navigation controls to go to the previous or next piece.
 
 <img src="images/05-setlists.png" width="800" alt="ScoreDraw setlist editor showing setlists, scores and the open-setlist control">
 

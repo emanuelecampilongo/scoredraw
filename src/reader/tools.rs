@@ -508,6 +508,7 @@ impl Reader {
             }
             Event::ShowHome => self.go_workspace_home(hwnd),
             Event::CloseDocument => self.close_document(hwnd),
+            Event::CloseTab(index) => self.close_context_tab(hwnd, index),
             Event::CustomColor => post(hwnd, OPEN_PREFERENCES),
             Event::Feedback => post(hwnd, SHOW_FEEDBACK),
             Event::AudioToggle(slot) => {

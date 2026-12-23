@@ -363,12 +363,18 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
                     }
                 }
                 _ if message.hwnd == hwnd && message.message == OPEN_LIBRARY => {
-                    match crate::library::show(hwnd, &store) {
-                        Ok(Some(list)) => {
-                            let mut tab = sessions::document(list.scores, true);
-                            tab.label = Some(list.name);
-                            state.borrow_mut().add_documents(hwnd, vec![tab]);
-                        }
+                    let result = store.setlists().map_err(|error| error.to_string()).and_then(|lists| {
+                        let (open, active) = {
+                            let mut app = state.borrow_mut();
+                            app.bind_setlist_ids(&lists);
+                            let open = app.workspace.tabs.iter().filter_map(|tab| tab.setlist_id.clone()).collect::<Vec<_>>();
+                            let active = app.workspace.tabs.get(app.workspace.active).and_then(|tab| tab.setlist_id.clone());
+                            (open, active)
+                        };
+                        crate::library::show(hwnd, &store, lists, open, active)
+                    });
+                    match result {
+                        Ok(Some(list)) => state.borrow_mut().open_setlist(hwnd, list),
                         Ok(None) => {}
                         Err(error) => {
                             crate::dialog::message(
@@ -857,6 +863,8 @@ impl Reader {
                 }
             }
             WM_LBUTTONDOWN => self.mouse_down(hwnd, point_from_mouse(lp)),
+            WM_MBUTTONDOWN | WM_MBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+                if self.document_aux_contact(hwnd, msg, point_from_mouse(lp)) => {}
             WM_MBUTTONDOWN if self.view.zoom() > 1.0 && !self.ink.is_drawing() => {
                 self.interrupt_zoom(hwnd);
                 self.mouse_pan = Some(point_from_mouse(lp));
@@ -931,6 +939,7 @@ impl Reader {
             WM_CAPTURECHANGED => {
                 self.browse_cancel(MOUSE);
                 self.cancel_document_contact(hwnd, MOUSE);
+                self.cancel_document_aux_contact();
                 self.cancel_chrome_press(MOUSE);
                 if self.radial.cancel(MOUSE) {
                     repaint(hwnd);
@@ -997,7 +1006,8 @@ impl Reader {
         if self.load_entries(hwnd, entries.clone(), concert, Some(page), view)
             && let Some(active) = self.workspace.tabs.get_mut(self.workspace.active)
         {
-            *active = ResumeSession { entries, page, concert, view, label: active.label.clone() };
+            *active = ResumeSession { entries, page, concert, view, label: active.label.clone(),
+                setlist_id: active.setlist_id.clone(), setlist_position: None };
         }
     }
 
@@ -1093,8 +1103,13 @@ impl Reader {
         let entries = self.scores.iter().map(|score| score.entry.clone()).collect::<Vec<_>>();
         if entries.is_empty() { return None; }
         let page = self.visible.as_ref().map_or(self.selected, |(key, _)| key.index);
-        let label = self.workspace.tabs.get(self.workspace.active).and_then(|tab| tab.label.clone());
-        Some(ResumeSession { entries, page, concert: self.concert, view: self.view, label })
+        let tab = self.workspace.tabs.get(self.workspace.active);
+        let label = tab.and_then(|tab| tab.label.clone());
+        let setlist_id = tab.and_then(|tab| tab.setlist_id.clone());
+        let setlist_position = self.concert.then(|| self.scores.iter().enumerate().rev()
+            .find(|(_, score)| score.first_page <= page)
+            .map(|(entry, score)| crate::data::SetlistPosition { entry, pdf_page: score.pdf_page(page) })).flatten();
+        Some(ResumeSession { entries, page, concert: self.concert, view: self.view, label, setlist_id, setlist_position })
     }
 
     fn finish_close_with_recovery(&mut self, hwnd: HWND, target: drafts::CloseTarget,
@@ -1232,11 +1247,11 @@ impl Reader {
                     }
                     self.scores = scores;
                     self.total = total;
-                    self.selected = self
-                        .resume_page
-                        .take()
-                        .unwrap_or(0)
-                        .min(total.saturating_sub(1));
+                    let resume = self.resume_page.take();
+                    let physical = resume.and_then(|_| self.workspace.tabs.get(self.workspace.active))
+                        .and_then(|tab| tab.setlist_position)
+                        .and_then(|position| sessions::resolve_setlist_position(position, &self.scores));
+                    self.selected = physical.or(resume).unwrap_or(0).min(total.saturating_sub(1));
                     self.status.clear();
                     if self.concert {
                         unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED) };
@@ -1452,7 +1467,7 @@ impl Reader {
             .visible
             .as_ref()
             .map(|(key, _)| (key.session, key.index));
-        let new_scene = document_changed(previous, key, &self.scores);
+        let new_scene = starts_new_scene(previous, key);
         if previous != Some((key.session, key.index)) {
             self.parked_motion_surface = None;
             self.schedule_thumbnail_warmup(hwnd);
@@ -3323,13 +3338,12 @@ impl SceneTransition {
     }
 }
 
-fn document_changed(previous: Option<(u64, u32)>, next: PageKey, scores: &[ScoreInfo]) -> bool {
-    let Some((session, index)) = previous else { return true };
-    if session != next.session { return true; }
-    if index == next.index { return false; }
-    let source_for = |page| scores.iter().rev().find(|score| score.first_page <= page)
-        .map(|score| &score.source);
-    source_for(index) != source_for(next.index)
+// A setlist is one continuous reading scene, even when adjacent pages come
+// from different PDFs (or different ranges of the same PDF). Only opening a
+// session uses the background dissolve; page navigation keeps the outgoing
+// frame/ink until the next raster is ready and uses the ordinary page turn.
+fn starts_new_scene(previous: Option<(u64, u32)>, next: PageKey) -> bool {
+    previous.is_none_or(|(session, _)| session != next.session)
 }
 
 // Preserve the 1600 × 760 artwork ratio, including on narrow portrait screens.
@@ -4226,6 +4240,135 @@ mod tests {
     }
 
     #[test]
+    fn setlist_crosses_pdf_boundaries_without_a_background_dissolve() {
+        use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+        let _drawing = canvas::Startup::new().unwrap();
+        let hwnd = unsafe { CreateWindowExW(
+            WINDOW_EX_STYLE::default(), w!("STATIC"), w!("ScoreDraw setlist transition test"),
+            WS_POPUP, 0, 0, 320, 400, None, None, None, None,
+        ) }.unwrap();
+        let screen = unsafe { GetDC(Some(hwnd)) };
+        let layout = Layout::new(hwnd, false);
+        let width = render_dimension(layout.viewport.right - layout.viewport.left);
+        let height = render_dimension(layout.viewport.bottom - layout.viewport.top);
+        let key = |index| PageKey { session: 11, index, width, height };
+        let scratch = crate::data::Scratch::new();
+        let store = Store::at(scratch.0.join("state"));
+        let mut infos = Vec::new();
+        let mut frames = Vec::new();
+        let mut annotation_paths = Vec::new();
+        {
+            let _pdfium = crate::pdf::TEST_ENGINE_LOCK.lock().unwrap();
+            let engine = crate::pdf::open_engine().unwrap();
+            for (index, tone) in [0.2, 0.5, 0.8].into_iter().enumerate() {
+                // Three actual, differently rasterised PDFs, not aliases of one score.
+                let file = scratch.0.join(format!("piece-{index}.pdf"));
+                let mut pdf = Document::with_version("1.4");
+                let parent = pdf.new_object_id();
+                let contents = pdf.add_object(Stream::new(Dictionary::new(),
+                    format!("{tone} g 0 0 220 300 re f").into_bytes()));
+                let page = pdf.add_object(dictionary! {
+                    "Type" => "Page", "Parent" => Object::Reference(parent),
+                    "Contents" => Object::Reference(contents),
+                    "Resources" => Dictionary::new(),
+                });
+                pdf.set_object(parent, dictionary! {
+                    "Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1,
+                    "MediaBox" => vec![0.into(), 0.into(), 220.into(), 300.into()],
+                });
+                let catalog = pdf.add_object(dictionary! {
+                    "Type" => "Catalog", "Pages" => Object::Reference(parent),
+                });
+                pdf.trailer.set("Root", Object::Reference(catalog));
+                pdf.save(&file).unwrap();
+                let score = crate::pdf::Score::open(&engine, &file, index as u32).unwrap();
+                let (frame, marks) = score.render_editable(0, width, height).unwrap();
+                assert!(marks.is_none());
+                annotation_paths.push(store.page_path(&score.source, 0));
+                infos.push(ScoreInfo {
+                    title: format!("Piece {index}"), source: score.source.clone(), retained: None,
+                    first_page: index as u32, count: 1, pdf_start: 0, pdf_count: 1,
+                    entry: ScoreEntry::new(file, None),
+                });
+                frames.push(Arc::new(frame));
+            }
+        }
+        assert_ne!(frames[0].pixels, frames[1].pixels);
+        assert_ne!(frames[1].pixels, frames[2].pixels);
+        assert_ne!(annotation_paths[0], annotation_paths[1]);
+        let (tx, rx) = mpsc::channel();
+        let saver = Saver::start(None).unwrap();
+        let mut reader = Reader {
+            session: 11, concert: true, selected: 0, total: 3,
+            visible: Some((key(0), frames[0].clone())), desired: Some(key(0)),
+            cache: HashMap::from([(key(0), frames[0].clone())]),
+            scores: infos, store: Some(store), saver: Some(saver), responses: Some(rx),
+            ..Reader::default()
+        };
+        reader.ink.bind(Some(annotation_paths[0].clone()), reader.saver.as_ref().unwrap()).unwrap();
+        let area = reader.page_area(hwnd).unwrap();
+        let start = POINT { x: (area.left + area.right)/2, y: (area.top + area.bottom)/2 };
+        assert!(reader.ink.begin(1, area, start, 0.6, Tool::Pen, &reader.settings));
+        reader.complete_ink_contact(hwnd);
+        reader.prepare_page_surface(screen, &layout);
+        let page = reader.page_surface.as_ref().unwrap();
+        let outgoing = page.composite.as_ref().unwrap_or(&page.raster).id;
+
+        // Uncached boundary: old raster and its ink remain visible, but cannot
+        // be edited as the new selected page. Ignore stale session responses.
+        reader.turn(hwnd, 1);
+        assert_eq!(reader.selected, 1);
+        assert_eq!(reader.desired, Some(key(1)));
+        assert_eq!(reader.visible.as_ref().unwrap().0, key(0));
+        assert!(reader.editable_frame().is_none());
+        assert_eq!(reader.ink.path(), Some(annotation_paths[0].as_path()));
+        assert_eq!(reader.ink.layer_version().count, 1);
+        assert!(reader.page_animation.is_none() && reader.scene_transition.is_none());
+        let stale = PageKey { session: 10, ..key(1) };
+        tx.send(Response::Rendered(stale, frames[2].clone())).unwrap();
+        reader.receive(hwnd);
+        assert_eq!(reader.visible.as_ref().unwrap().0, key(0));
+
+        tx.send(Response::Rendered(key(1), frames[1].clone())).unwrap();
+        reader.receive(hwnd);
+        assert_eq!(reader.visible.as_ref().unwrap().0, key(1));
+        assert!(Arc::ptr_eq(&reader.visible.as_ref().unwrap().1, &frames[1]));
+        assert!(reader.scene_transition.is_none());
+        let animation = reader.page_animation.as_ref().expect("ordinary forward page turn");
+        assert!(animation.forward);
+        assert_eq!(animation.outgoing.id, outgoing);
+        assert_eq!(reader.ink.path(), Some(annotation_paths[1].as_path()));
+        assert_eq!(reader.ink.layer_version().count, 0);
+        reader.prepare_page_surface(screen, &layout);
+
+        // Cached backward gesture crosses the same physical file boundary.
+        reader.turn_by_gesture(hwnd, -1);
+        assert_eq!(reader.visible.as_ref().unwrap().0, key(0));
+        assert!(Arc::ptr_eq(&reader.visible.as_ref().unwrap().1, &frames[0]));
+        assert!(reader.scene_transition.is_none());
+        assert!(!reader.page_animation.as_ref().unwrap().forward);
+        assert_eq!(reader.ink.path(), Some(annotation_paths[0].as_path()));
+        assert_eq!(reader.ink.layer_version().count, 1);
+        reader.prepare_page_surface(screen, &layout);
+
+        // A non-animated jump also holds the current frame while the third PDF
+        // arrives, then switches immediately rather than fading to the backdrop.
+        reader.cache.remove(&key(2));
+        reader.go_to(hwnd, 2);
+        assert_eq!(reader.visible.as_ref().unwrap().0, key(0));
+        assert!(reader.editable_frame().is_none());
+        tx.send(Response::Rendered(key(2), frames[2].clone())).unwrap();
+        reader.receive(hwnd);
+        assert_eq!(reader.visible.as_ref().unwrap().0, key(2));
+        assert!(Arc::ptr_eq(&reader.visible.as_ref().unwrap().1, &frames[2]));
+        assert!(reader.scene_transition.is_none() && reader.page_animation.is_none());
+        assert_eq!(reader.ink.path(), Some(annotation_paths[2].as_path()));
+        assert_eq!(reader.ink.layer_version().count, 0);
+        drop(reader);
+        assert_ne!(unsafe { ReleaseDC(Some(hwnd), screen) }, 0);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+    #[test]
     fn skips_empty_labels_when_drawing_the_welcome_screen() {
         let dc = unsafe { CreateCompatibleDC(None) };
         assert!(!dc.is_invalid());
@@ -4248,10 +4391,10 @@ mod tests {
         let elapsed = SceneTransition { started: Some(Instant::now() - SCENE_TRANSITION_TIME) };
         assert_eq!(elapsed.opacity(), 0);
         let key = PageKey { session: 8, index: 4, width: 800, height: 900 };
-        assert!(document_changed(None, key, &[]));
-        assert!(document_changed(Some((7, 4)), key, &[]));
-        assert!(!document_changed(Some((8, 4)), key, &[]));
-        assert!(!document_changed(Some((8, 3)), key, &[]));
+        assert!(starts_new_scene(None, key));
+        assert!(starts_new_scene(Some((7, 4)), key));
+        assert!(!starts_new_scene(Some((8, 4)), key));
+        assert!(!starts_new_scene(Some((8, 3)), key));
     }
 
     #[test]

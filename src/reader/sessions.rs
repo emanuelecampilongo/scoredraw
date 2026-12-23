@@ -10,6 +10,8 @@ pub(super) struct Workspace {
     pub active: usize,
     pub previous: Option<data::ResumeWorkspace>,
     pointer: Option<TabPointer>,
+    aux_press: Option<AuxPress>,
+    context_tab: Option<(usize, ResumeSession)>,
     hover: Option<(Hit, RECT)>,
     tab_scroll: i32,
     pub menu_start: usize,
@@ -17,6 +19,14 @@ pub(super) struct Workspace {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Hit { Tab(usize), Menu }
+
+const TAB_HOLD_TIME: Duration = Duration::from_millis(250);
+
+struct AuxPress {
+    release: u32,
+    index: usize,
+    tab: ResumeSession,
+}
 
 pub(super) fn path_key(path: &std::path::Path) -> String {
     let path = path.to_string_lossy();
@@ -26,10 +36,71 @@ pub(super) fn path_key(path: &std::path::Path) -> String {
     path.strip_prefix(r"\\?\").unwrap_or(&path).to_lowercase()
 }
 
+fn same_entry(a: &ScoreEntry, b: &ScoreEntry) -> bool {
+    a.range() == b.range() && (a.path() == b.path() || path_key(a.path()) == path_key(b.path()))
+}
+
+fn same_entries(a: &[ScoreEntry], b: &[ScoreEntry]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_entry(a, b))
+}
+
 fn same(a: &ResumeSession, b: &ResumeSession) -> bool {
-    a.concert == b.concert && a.entries.len() == b.entries.len()
-        && a.entries.iter().zip(&b.entries).all(|(a, b)|
-            a.range() == b.range() && (a.path() == b.path() || path_key(a.path()) == path_key(b.path())))
+    if a.concert != b.concert { return false; }
+    match (&a.setlist_id, &b.setlist_id) {
+        (Some(a), Some(b)) => a == b,
+        // A saved, legacy named setlist can match a newly identified one, but a
+        // temporary concert or another named list with equal files is distinct.
+        (Some(_), None) | (None, Some(_)) => a.label.as_ref().zip(b.label.as_ref())
+            .is_some_and(|(a,b)| a.eq_ignore_ascii_case(b)) && same_entries(&a.entries, &b.entries),
+        (None, None) => a.label == b.label && same_entries(&a.entries, &b.entries),
+    }
+}
+
+fn bind_legacy_setlists(tabs: &mut [ResumeSession], lists: &[data::Setlist]) {
+    for tab in tabs {
+        if !tab.concert || tab.setlist_id.is_some() { continue; }
+        let Some(label) = tab.label.as_ref() else { continue };
+        let mut candidates = lists.iter().filter(|list| list.name.eq_ignore_ascii_case(label));
+        if let Some(list) = candidates.next() && candidates.next().is_none() {
+            tab.setlist_id = Some(list.id.clone());
+        }
+    }
+}
+
+fn first_physical_page(entry: &ScoreEntry) -> u32 {
+    entry.range().map_or(0, |(start, _)| start.saturating_sub(1))
+}
+
+fn position_after_edit(old: &ResumeSession, entries: &[ScoreEntry]) -> Option<data::SetlistPosition> {
+    let position = old.setlist_position;
+    if entries.is_empty() { return None; }
+    let Some(position) = position.filter(|p| p.entry < old.entries.len()) else {
+        return Some(data::SetlistPosition { entry: 0, pdf_page: first_physical_page(&entries[0]) });
+    };
+    let before = &old.entries[position.entry];
+    // A duplicated score/range retains the occurrence being read, if still available.
+    let ordinal = old.entries[..position.entry].iter().filter(|e| same_entry(e, before)).count();
+    let mut exact = entries.iter().enumerate().filter(|(_, e)| same_entry(e, before));
+    let entry = exact.clone().nth(ordinal).or_else(|| exact.next()).map(|(i, _)| i);
+    let same_path = |e: &ScoreEntry| path_key(e.path()) == path_key(before.path());
+    let contains = |e: &ScoreEntry| e.range().is_none_or(|(start,end)|
+        (start.saturating_sub(1)..end).contains(&position.pdf_page));
+    // If the range changed, choose the range containing the physical page first.
+    if let Some(entry) = entry.or_else(|| entries.iter().position(|e| same_path(e) && contains(e)))
+        .or_else(|| entries.iter().position(same_path)) {
+        return Some(data::SetlistPosition { entry, pdf_page: position.pdf_page });
+    }
+    // If the piece was removed, prefer the next surviving piece, then the previous.
+    let entry = old.entries[position.entry + 1..].iter().chain(old.entries[..position.entry].iter().rev())
+        .find_map(|old| entries.iter().position(|e| same_entry(e, old)))
+        .unwrap_or(position.entry.min(entries.len()-1));
+    Some(data::SetlistPosition { entry, pdf_page: first_physical_page(&entries[entry]) })
+}
+
+pub(super) fn resolve_setlist_position(position: data::SetlistPosition, scores: &[ScoreInfo]) -> Option<u32> {
+    let score = scores.get(position.entry)?;
+    if score.count == 0 { return None; }
+    Some(score.first_page + position.pdf_page.saturating_sub(score.pdf_start).min(score.count - 1))
 }
 
 fn label(tab: &ResumeSession) -> Cow<'_, str> {
@@ -40,7 +111,7 @@ fn label(tab: &ResumeSession) -> Cow<'_, str> {
 }
 
 pub(super) fn document(entries: Vec<ScoreEntry>, concert: bool) -> ResumeSession {
-    ResumeSession { entries, page: 0, concert, view: View::default(), label: None }
+    ResumeSession { entries, page: 0, concert, view: View::default(), label: None, setlist_id: None, setlist_position: None }
 }
 
 fn merge_tabs(tabs: &mut Vec<ResumeSession>, incoming: Vec<ResumeSession>) -> Option<usize> {
@@ -294,6 +365,91 @@ impl Reader {
         }
     }
 
+    /// Associate older saved tabs with their named library identity before the dialog
+    /// can rename or reorder anything. The optional fields preserve legacy JSON.
+    pub(super) fn bind_setlist_ids(&mut self, lists: &[data::Setlist]) {
+        bind_legacy_setlists(&mut self.workspace.tabs, lists);
+        if let Some(previous) = &mut self.workspace.previous {
+            bind_legacy_setlists(&mut previous.tabs, lists);
+        }
+    }
+
+    pub(super) fn open_setlist(&mut self, hwnd: HWND, list: data::Setlist) {
+        if list.scores.is_empty() || self.exporting.is_some() || self.annotation_job.is_some() || self.close_batch.is_some() { return; }
+        self.remember_tab();
+        let mut next = document(list.scores, true);
+        next.label = Some(list.name);
+        next.setlist_id = Some(list.id);
+        let matches: Vec<usize> = self.workspace.tabs.iter().enumerate().filter_map(|(i, tab)| same(tab, &next).then_some(i)).collect();
+        let Some(at) = matches.iter().copied().find(|i| *i == self.workspace.active).or_else(|| matches.first().copied()) else {
+            self.add_documents(hwnd, vec![next]);
+            return;
+        };
+        let old = self.workspace.tabs[at].clone();
+        let changed = !same_entries(&old.entries, &next.entries);
+        next.view = old.view;
+        next.page = old.page;
+        next.setlist_position = if changed { position_after_edit(&old, &next.entries) } else { old.setlist_position };
+        // Keep the existing live view for a rename or an unchanged list.
+        if !changed && matches.len() == 1 && !self.showing_workspace_home && at == self.workspace.active {
+            self.workspace.tabs[at] = next;
+            self.persist_tab_order(hwnd);
+            repaint(hwnd);
+            return;
+        }
+        // A PDF removed from a setlist may still contain pending annotation edits or
+        // be available only through the retained original. Keep it as an independent
+        // tab unless another tab still references it. Closing that tab uses the usual
+        // save/discard/recovery prompt; no draft silently leaves the workspace.
+        self.ink.cancel_contact();
+        if !self.save_ink(hwnd) { return; }
+        self.refresh_drafts();
+        let mut tabs = self.workspace.tabs.clone();
+        tabs[at] = next;
+        for duplicate in matches.iter().copied().rev().filter(|i| *i != at) { tabs.remove(duplicate); }
+        let at = at - matches.iter().filter(|i| **i < at).count();
+        let initial_count = tabs.len();
+        if changed || matches.len() > 1 {
+            for old in matches.iter().map(|i| &self.workspace.tabs[*i]) {
+            for (index, entry) in old.entries.iter().enumerate() {
+                let key = path_key(entry.path());
+                let retained = self.retained_pdfs.get(&key);
+                let dirty = self.dirty_documents.get(&key);
+                let missing_original = retained.is_some_and(|held| !held.matches_path());
+                if dirty.is_none() && !missing_original { continue; }
+                let source = retained.map(|held| &held.source).or(dirty);
+                let still_referenced = tabs.iter().flat_map(|tab| &tab.entries).any(|e| {
+                    let other_key = path_key(e.path());
+                    if other_key == key { return true; }
+                    let other = self.retained_pdfs.get(&other_key).map(|held| &held.source)
+                        .or_else(|| self.dirty_documents.get(&other_key));
+                    other.zip(source).is_some_and(|(a,b)| a.same_revision(b))
+                });
+                if still_referenced { continue; }
+                let mut standalone = document(vec![ScoreEntry::Whole(entry.path().to_owned())], false);
+                if let Some(position) = old.setlist_position.filter(|p| p.entry == index) {
+                    standalone.page = position.pdf_page;
+                }
+                tabs.push(standalone);
+            }
+            }
+        }
+        let next = &tabs[at];
+        if self.load_entries(hwnd, next.entries.clone(), true, Some(next.page), next.view) {
+            let preserved = tabs.len() > initial_count;
+            self.workspace.tabs = tabs;
+            self.workspace.active = at;
+            self.showing_workspace_home = false;
+            self.reveal_document_tab(hwnd);
+            self.refresh_drafts();
+            self.persist_tab_order(hwnd);
+            if preserved {
+                self.notify(hwnd, tr!("Gli spartiti rimossi con modifiche o originali mancanti restano aperti in schede separate.",
+                    "Removed scores with edits or missing originals remain open in separate tabs.").into());
+            }
+        }
+    }
+
     pub(super) fn add_documents(&mut self, hwnd: HWND, docs: Vec<ResumeSession>) {
         if docs.is_empty() || self.exporting.is_some() || self.annotation_job.is_some() || self.close_batch.is_some() { return; }
         self.remember_tab();
@@ -514,7 +670,7 @@ impl Reader {
         let Some(strip) = layout.strip else { self.cancel_document_drag(hwnd); return };
         let bar = self.tab_bar(strip);
         if index >= bar.count { self.cancel_document_drag(hwnd); return; }
-        if press.id != MOUSE && press.phase == TabPhase::Hold && press.started.elapsed() >= Duration::from_millis(420) {
+        if press.id != MOUSE && press.phase == TabPhase::Hold && press.started.elapsed() >= TAB_HOLD_TIME {
             if self.tab_mutation_blocked() { return; }
             press.phase = TabPhase::Drag;
         }
@@ -543,6 +699,72 @@ impl Reader {
         }
     }
 
+    // Keep contextual actions tied to the exact tab pressed, even if the workspace
+    // changes before release. Never activate a background tab merely to close it.
+    pub(super) fn cancel_document_aux_contact(&mut self) {
+        self.workspace.aux_press = None;
+    }
+
+    pub(super) fn document_aux_contact(&mut self, hwnd: HWND, msg: u32, point: POINT) -> bool {
+        let layout = Layout::new(hwnd, self.fullscreen.is_some());
+        let target = match self.document_hit(&layout, point) {
+            Some(Hit::Tab(index)) => Some(index),
+            _ => None,
+        };
+        match msg {
+            WM_MBUTTONDOWN | WM_RBUTTONDOWN => {
+                let Some(index) = target else { return false };
+                if self.workspace.aux_press.is_none() && self.workspace.pointer.is_none()
+                    && self.mouse_pan.is_none() && self.chrome_press.is_none()
+                    && self.overlay.grab.is_none() && !self.ink.is_drawing()
+                    && !self.tab_mutation_blocked()
+                {
+                    if let Some(tab) = self.workspace.tabs.get(index).cloned() {
+                        self.workspace.aux_press = Some(AuxPress {
+                            release: if msg == WM_MBUTTONDOWN { WM_MBUTTONUP } else { WM_RBUTTONUP },
+                            index, tab,
+                        });
+                        unsafe { SetCapture(hwnd); }
+                    }
+                }
+                true
+            }
+            WM_MBUTTONUP | WM_RBUTTONUP => {
+                if !self.workspace.aux_press.as_ref().is_some_and(|press| press.release == msg) {
+                    return false;
+                }
+                let press = self.workspace.aux_press.take().unwrap();
+                unsafe { let _ = ReleaseCapture(); }
+                if target == Some(press.index) && self.workspace.tabs.get(press.index) == Some(&press.tab)
+                    && !self.tab_mutation_blocked()
+                {
+                    if msg == WM_MBUTTONUP {
+                        self.chrome_menu = None;
+                        self.close_tab(hwnd, press.index);
+                    } else {
+                        self.workspace.context_tab = Some((press.index, press.tab));
+                        self.chrome_menu = Some(chrome::Menu::TabContext(press.index));
+                    }
+                    repaint(hwnd);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn context_tab_matches(&self, index: usize) -> bool {
+        self.workspace.context_tab.as_ref().is_some_and(|(at, tab)|
+            *at == index && self.workspace.tabs.get(index) == Some(tab))
+    }
+
+    pub(super) fn close_context_tab(&mut self, hwnd: HWND, index: usize) {
+        if self.context_tab_matches(index) {
+            self.close_tab(hwnd, index);
+        }
+        self.workspace.context_tab = None;
+    }
+
     pub(super) fn document_contact(&mut self, hwnd: HWND, msg: u32, id: u32, point: POINT) -> bool {
         if self.workspace.tabs.is_empty() || self.fullscreen.is_some() { return false; }
         let layout = Layout::new(hwnd, false);
@@ -551,6 +773,11 @@ impl Reader {
         match (msg, self.workspace.pointer) {
             (WM_POINTERDOWN, None) => {
                 let Some(hit) = self.document_hit(&layout, point) else { return false };
+                if self.workspace.aux_press.is_some() { return true; }
+                if matches!(self.chrome_menu, Some(chrome::Menu::TabContext(_))) {
+                    self.chrome_menu = None;
+                    repaint(hwnd);
+                }
                 self.hover_document_tabs(hwnd, None);
                 let scroll = self.workspace.tab_scroll.clamp(0, bar.max_scroll());
                 self.workspace.tab_scroll = scroll;
@@ -573,7 +800,7 @@ impl Reader {
                     let dy = point.y - press.origin.y;
                     let threshold = strip.document_px(7).max(3);
                     if press.phase == TabPhase::Hold && (dx.abs() >= threshold || dy.abs() >= threshold) {
-                        if id == MOUSE && !self.tab_mutation_blocked() {
+                        if (id == MOUSE || press.started.elapsed() >= TAB_HOLD_TIME) && !self.tab_mutation_blocked() {
                             press.phase = TabPhase::Drag;
                             unsafe { SetTimer(Some(hwnd), TAB_TIMER, 16, None); }
                         } else {
@@ -736,6 +963,22 @@ impl Reader {
 }
 
 impl Reader {
+    pub(super) fn tab_context_card(&self, layout: &Layout, strip: chrome::Strip, index: usize) -> Option<overlay::Card> {
+        if !self.context_tab_matches(index) { return None; }
+        let bar = self.tab_bar(strip);
+        let anchor = bar.bounds(index, self.workspace.tab_scroll.clamp(0, bar.max_scroll()));
+        if anchor.right <= bar.viewport.left || anchor.left >= bar.viewport.right { return None; }
+        let px = |n| strip.document_px(n);
+        let width = px(192);
+        let x = anchor.left.max(bar.viewport.left).min(layout.client.right - width).max(layout.client.left);
+        let y = strip.rect.bottom + px(3) - px((4.0 * (1.0 - self.overlay.popup_opacity)).round() as i32);
+        let mut card = overlay::Card::new(x, y, width, px(64), px(100) as f32 / 100.0, None);
+        card.opacity = self.overlay.popup_opacity;
+        card.menu_item([8, 8, 176, 48], tr!("Chiudi scheda", "Close tab"),
+            Glyph::X, Event::CloseTab(index), !self.tab_mutation_blocked());
+        Some(card)
+    }
+
     pub(super) fn document_card(&self, layout: &Layout, strip: chrome::Strip) -> Option<overlay::Card> {
         let count = self.workspace.tabs.len();
         if count == 0 { return None; }
@@ -794,6 +1037,37 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editing_named_setlist_matches_by_id_and_preserves_pdf_page() {
+        let a = ScoreEntry::Whole(PathBuf::from("a.pdf"));
+        let b = ScoreEntry::Range { path: PathBuf::from("b.pdf"), start: 5, end: 9 };
+        let mut old = document(vec![a.clone(), b.clone()], true);
+        old.label = Some("Before".into());
+        old.setlist_id = Some("identity".into());
+        old.setlist_position = Some(data::SetlistPosition { entry: 1, pdf_page: 7 });
+        let mut edited = document(vec![b.clone(), a.clone()], true);
+        edited.label = Some("After".into());
+        edited.setlist_id = old.setlist_id.clone();
+        assert!(same(&old, &edited));
+        assert_eq!(position_after_edit(&old, &edited.entries), Some(data::SetlistPosition { entry: 0, pdf_page: 7 }));
+        edited.setlist_id = Some("another".into());
+        assert!(!same(&old, &edited));
+        assert_eq!(position_after_edit(&old, &[a]), Some(data::SetlistPosition { entry: 0, pdf_page: 0 }));
+    }
+
+    #[test]
+    fn setlist_edited_ranges_keep_physical_page_and_occurrence() {
+        let a = ScoreEntry::Range { path: PathBuf::from("a.pdf"), start: 2, end: 6 };
+        let b = ScoreEntry::Range { path: PathBuf::from("a.pdf"), start: 7, end: 10 };
+        let mut old = document(vec![a.clone(), a.clone(), b.clone()], true);
+        old.setlist_position = Some(data::SetlistPosition { entry: 1, pdf_page: 4 });
+        assert_eq!(position_after_edit(&old, &[a.clone(), b.clone(), a.clone()]),
+            Some(data::SetlistPosition { entry: 2, pdf_page: 4 }));
+        let edited = ScoreEntry::Range { path: PathBuf::from("a.pdf"), start: 4, end: 6 };
+        assert_eq!(position_after_edit(&old, &[b, edited]),
+            Some(data::SetlistPosition { entry: 1, pdf_page: 4 }));
+    }
+
     #[test]
     fn home_keeps_open_tabs_and_closing_one_does_not_open_another() {
         let tabs = vec![
@@ -961,6 +1235,58 @@ mod tests {
     }
 
     #[test]
+    fn mouse_auxiliary_buttons_close_the_exact_tab_through_the_safe_flow() {
+        let hwnd = unsafe { CreateWindowExW(
+            WINDOW_EX_STYLE::default(), w!("STATIC"), w!("ScoreDraw auxiliary tab test"),
+            WS_POPUP, 0, 0, 950, 620, None, None, None, None,
+        ) }.unwrap();
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
+        }
+        let _window = HiddenWindow(hwnd);
+        let mut reader = Reader::default();
+        reader.workspace.tabs = ["a.pdf", "b.pdf", "c.pdf"].into_iter().map(|name|
+            document(vec![ScoreEntry::Whole(PathBuf::from(name))], false)).collect();
+        reader.workspace.active = 1;
+        let layout = Layout::new(hwnd, false);
+        let strip = layout.strip.unwrap();
+        let center = |r: RECT| POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+        let a = center(reader.tab_bar(strip).bounds(0, 0));
+        let b = center(reader.tab_bar(strip).bounds(1, 0));
+        let lp = |point: POINT| LPARAM(((point.y as u16 as usize) << 16 | point.x as u16 as usize) as isize);
+        let mut request = MSG::default();
+        let mut posted = || unsafe { PeekMessageW(&mut request, Some(hwnd), drafts::CLOSE, drafts::CLOSE, PM_REMOVE) }
+            .as_bool().then_some(request.wParam.0);
+
+        reader.handle(hwnd, WM_MBUTTONDOWN, WPARAM(0), lp(a));
+        assert_eq!(posted(), None);
+        reader.handle(hwnd, WM_MBUTTONUP, WPARAM(0), lp(b));
+        assert_eq!(posted(), None); // Release on another tab cancels.
+
+        reader.handle(hwnd, WM_MBUTTONDOWN, WPARAM(0), lp(a));
+        reader.handle(hwnd, WM_MBUTTONUP, WPARAM(0), lp(a));
+        assert_eq!(posted(), Some(2));
+        assert_eq!(reader.workspace.active, 1);
+        assert_eq!(reader.workspace.tabs.len(), 3); // Close remains async, including unsaved edits.
+
+        reader.handle(hwnd, WM_RBUTTONDOWN, WPARAM(0), lp(b));
+        reader.handle(hwnd, WM_RBUTTONUP, WPARAM(0), lp(b));
+        assert_eq!(reader.chrome_menu, Some(chrome::Menu::TabContext(1)));
+        assert!(reader.tab_context_card(&layout, strip, 1).is_some());
+        assert_eq!(posted(), None);
+        reader.event(hwnd, Event::CloseTab(1));
+        assert_eq!(posted(), Some(3));
+
+        reader.handle(hwnd, WM_RBUTTONDOWN, WPARAM(0), lp(a));
+        reader.handle(hwnd, WM_RBUTTONUP, WPARAM(0), lp(a));
+        reader.workspace.tabs.swap(0, 2);
+        assert!(reader.tab_context_card(&layout, strip, 0).is_none());
+        reader.event(hwnd, Event::CloseTab(0));
+        assert_eq!(posted(), None); // A changed target must not close a different tab.
+    }
+
+    #[test]
     fn held_tab_reorders_and_trash_posts_a_close_for_that_tab() {
         let hwnd = unsafe { CreateWindowExW(
             WINDOW_EX_STYLE::default(), w!("STATIC"), w!("ScoreDraw tab gesture test"),
@@ -984,7 +1310,7 @@ mod tests {
         assert!(end.right <= reader.tab_bar(strip).viewport.right);
         let id = 19;
         assert!(reader.document_contact(hwnd, WM_POINTERDOWN, id, center(start)));
-        reader.workspace.pointer.as_mut().unwrap().started -= Duration::from_millis(450);
+        reader.workspace.pointer.as_mut().unwrap().started -= TAB_HOLD_TIME;
         reader.document_tab_timer(hwnd);
         assert!(reader.workspace.pointer.is_some_and(|p| p.phase == TabPhase::Drag));
         assert!(reader.document_contact(hwnd, WM_POINTERUPDATE, id, center(end)));
@@ -994,7 +1320,7 @@ mod tests {
         assert_eq!(reader.workspace.tabs[reader.workspace.active].entries[0].path(), std::path::Path::new("b.pdf"));
 
         assert!(reader.document_contact(hwnd, WM_POINTERDOWN, id, center(end)));
-        reader.workspace.pointer.as_mut().unwrap().started -= Duration::from_millis(450);
+        reader.workspace.pointer.as_mut().unwrap().started -= TAB_HOLD_TIME;
         reader.document_tab_timer(hwnd);
         let zone = Reader::document_drag_target(&layout, strip, false);
         let trash = center(zone);

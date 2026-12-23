@@ -9,6 +9,7 @@ pub enum Menu {
     Edit,
     Annotations,
     Documents,
+    TabContext(usize),
     View,
     Tools,
     Help,
@@ -355,6 +356,7 @@ impl Reader {
         use Event as E;
         let strip = layout.strip?;
         if menu == Menu::Documents { return self.document_card(layout, strip); }
+        if let Menu::TabContext(index) = menu { return self.tab_context_card(layout, strip, index); }
         let parent = if menu == Menu::Annotations { Menu::Edit } else { menu };
         let (_, _, anchor) = strip.tabs().find(|(id, _, _)| *id == parent)?;
         let s = self.total > 0;
@@ -441,7 +443,7 @@ impl Reader {
                     true,
                 ),
             ],
-            Menu::Documents => unreachable!(),
+            Menu::Documents | Menu::TabContext(_) => unreachable!(),
             Menu::Annotations => &[
                 (
                     if self.annotations_hidden {

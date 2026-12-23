@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, InvalidateRect, P
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, ODT_BUTTON, ODT_LISTBOX, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::Pointer::{GetPointerInfo, GetPointerType, POINTER_INFO};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -28,10 +29,13 @@ const CANCEL: u16 = 2;
 const LISTS_PANEL: [i32; 4] = [12, 37, 119, 167];
 const SCORES_PANEL: [i32; 4] = [137, 37, 277, 167];
 
-pub fn show(owner: HWND, store: &Store) -> Result<Option<Setlist>, String> {
-    let lists = store.setlists().map_err(|error| error.to_string())?;
+pub fn show(owner: HWND, store: &Store, lists: Vec<Setlist>, open: Vec<String>, active: Option<String>) -> Result<Option<Setlist>, String> {
+    let list = active.as_ref().and_then(|id| lists.iter().position(|list| &list.id == id))
+        .or_else(|| (!lists.is_empty()).then_some(0));
     let state = RefCell::new(Library {
-        list: (!lists.is_empty()).then_some(0),
+        list,
+        open,
+        touch: None,
         score: None,
         lists,
         store: store.clone(),
@@ -85,6 +89,8 @@ struct Library {
     list: Option<usize>,
     score: Option<usize>,
     files: Option<Setlist>,
+    open: Vec<String>,
+    touch: Option<RowTouch>,
     missing: Vec<bool>,
     contact: Option<RowContact>,
     hovered_action: Option<(usize, u16)>,
@@ -97,6 +103,33 @@ struct Library {
 enum RowContact {
     Action { index: usize, action: u16 },
     Drag { from: usize, to: usize, grab_y: i32, y: i32 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TouchIntent { Handle, Action(u16), Body, Scroll }
+
+#[derive(Clone, Copy)]
+struct RowTouch {
+    id: u32,
+    index: usize,
+    origin: POINT,
+    last: POINT,
+    grab_y: i32,
+    top: isize,
+    intent: TouchIntent,
+    moved: bool,
+}
+
+impl RowTouch {
+    fn advance(&mut self, point: POINT, threshold: i32) {
+        self.last = point;
+        let dx = point.x.abs_diff(self.origin.x);
+        let dy = point.y.abs_diff(self.origin.y);
+        if dx.max(dy) >= threshold.max(1) as u32 {
+            self.moved = true;
+            if self.intent != TouchIntent::Handle { self.intent = TouchIntent::Scroll; }
+        }
+    }
 }
 
 impl Library {
@@ -144,6 +177,9 @@ impl Library {
             dialog::enable(hwnd, id, self.list.is_some());
         }
         dialog::enable(hwnd, PLAY, !scores.is_empty());
+        let updating = self.list.is_some_and(|index| self.open.contains(&self.lists[index].id));
+        dialog::set_value(hwnd, PLAY, if updating { tr!("Aggiorna scaletta", "Update setlist") }
+            else { tr!("Apri scaletta", "Open setlist") });
         self.status(hwnd);
     }
 
@@ -656,6 +692,136 @@ fn move_score(state: &mut Library, hwnd: HWND, from: usize, to: usize) -> Result
 
 const DRAG_TIMER: usize = 1;
 
+fn advance_drag(state: &mut Library, control: HWND, point: POINT, dpi: u32, count: usize, timer: bool) -> bool {
+    unsafe {
+                if let Some(RowContact::Drag { from, to, grab_y, .. }) = state.contact {
+                    let mut client = RECT::default();
+                    let _ = GetClientRect(control, &mut client);
+                    let threshold = (19 * dpi / 96) as i32;
+                    if timer
+                        && state.drag_autoscroll.is_none_or(|at| at.elapsed() >= Duration::from_millis(95))
+                    {
+                        state.drag_autoscroll = Some(Instant::now());
+                        let top = SendMessageW(control, LB_GETTOPINDEX, None, None).0.max(0);
+                        let next = if point.y < threshold {
+                            top.saturating_sub(1).max(0)
+                        } else if point.y >= client.bottom - threshold {
+                            (top + 1).min(count.saturating_sub(1) as isize)
+                        } else { top };
+                        if next != top {
+                            SendMessageW(control, LB_SETTOPINDEX, Some(WPARAM(next as usize)), None);
+                        }
+                    }
+                    let within = POINT { y: point.y.clamp(0, (client.bottom - 1).max(0)), ..point };
+                    let to = row_at(control, within, count).map_or(to, |(index, _)| index);
+                    state.contact = Some(RowContact::Drag { from, to, grab_y, y: within.y });
+                    if timer {
+                        for (index, shift) in state.drag_offsets.iter_mut().enumerate() {
+                            let target = if from < index && index <= to {
+                                -1.0
+                            } else if to <= index && index < from {
+                                1.0
+                            } else {
+                                0.0
+                            };
+                            let gap = target - *shift;
+                            *shift = if gap.abs() < 0.005 { target } else { *shift + gap * 0.28 };
+                        }
+                    }
+                    let _ = InvalidateRect(Some(control), None, false);
+                    return true;
+                }
+        false
+    }
+}
+
+fn touch_row(state: &mut Library, hwnd: HWND, control: HWND, message: u32, id: u32, dpi: u32) -> Option<Result<(), String>> {
+    unsafe {
+        if message == WM_POINTERCAPTURECHANGED {
+            if state.touch.is_some_and(|touch| touch.id == id) {
+                state.touch = None;
+                state.contact = None;
+                let _ = KillTimer(Some(control), DRAG_TIMER);
+                let _ = InvalidateRect(Some(control), None, false);
+                return Some(Ok(()));
+            }
+            return None;
+        }
+        let mut kind = PT_POINTER;
+        if GetPointerType(id, &mut kind).is_err() || kind != PT_TOUCH { return None; }
+        let mut info = POINTER_INFO::default();
+        if GetPointerInfo(id, &mut info).is_err() { return None; }
+        let mut point = info.ptPixelLocation;
+        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(control, &mut point);
+        let count = state.scores().len();
+        let hit = || row_at(control, point, count).filter(|(_, bounds)| inside(*bounds, point));
+        if message == WM_POINTERDOWN {
+            if state.touch.is_some() { return Some(Ok(())); }
+            let Some((index,bounds)) = hit() else { return Some(Ok(())); };
+            let intent = if let Some(action) = row_action(bounds,dpi,point) {
+                TouchIntent::Action(action)
+            } else if point.x < bounds.left + (44*dpi/96) as i32 && count > 1 {
+                TouchIntent::Handle
+            } else { TouchIntent::Body };
+            state.touch = Some(RowTouch { id, index, origin: point, last: point,
+                grab_y: point.y-bounds.top, top: SendMessageW(control, LB_GETTOPINDEX,None,None).0.max(0),
+                intent, moved: false });
+            state.contact = match intent { TouchIntent::Action(action) => Some(RowContact::Action { index, action }), _ => None };
+            state.score = Some(index);
+            let _ = SetFocus(Some(control));
+            SendMessageW(control, LB_SETCURSEL, Some(WPARAM(index)), None);
+            state.update_controls(hwnd);
+            if intent == TouchIntent::Handle {
+                dialog::set_value(hwnd, STATUS, tr!("Trascina per riordinare", "Drag to reorder"));
+            }
+            let _ = InvalidateRect(Some(control), None, false);
+            return Some(Ok(()));
+        }
+        let Some(mut touch) = state.touch.filter(|touch| touch.id == id) else { return Some(Ok(())); };
+        touch.advance(point, (8*dpi/96) as i32);
+        state.touch = Some(touch);
+        if touch.moved {
+            match touch.intent {
+                TouchIntent::Handle => {
+                    if !matches!(state.contact, Some(RowContact::Drag { .. })) {
+                        SetTimer(Some(control), DRAG_TIMER, 16, None);
+                        state.drag_offsets = vec![0.0; count];
+                        state.drag_buffer = None;
+                        state.drag_autoscroll = Some(Instant::now());
+                        state.contact = Some(RowContact::Drag { from: touch.index, to: touch.index, grab_y: touch.grab_y, y: point.y });
+                    }
+                    advance_drag(state,control,point,dpi,count,false);
+                }
+                TouchIntent::Scroll => {
+                    state.contact = None;
+                    let row_height = SendMessageW(control, LB_GETITEMHEIGHT, Some(WPARAM(0)), None).0.max(1);
+                    let delta = ((touch.origin.y-point.y) as f32 / row_height as f32).round() as isize;
+                    let top = (touch.top+delta).clamp(0, count.saturating_sub(1) as isize);
+                    SendMessageW(control, LB_SETTOPINDEX, Some(WPARAM(top as usize)), None);
+                    let _ = InvalidateRect(Some(control), None, false);
+                }
+                _ => {}
+            }
+        }
+        if message != WM_POINTERUP { return Some(Ok(())); }
+        state.touch = None;
+        let contact = state.contact.take();
+        let _ = KillTimer(Some(control), DRAG_TIMER);
+        let _ = InvalidateRect(Some(control), None, false);
+        match contact {
+            Some(RowContact::Action { index, action }) if !touch.moved &&
+                hit().is_some_and(|(row,bounds)| row == index && row_action(bounds,dpi,point)==Some(action)) =>
+                Some(state.command(hwnd,action,0)),
+            Some(RowContact::Drag { from,to,.. }) => {
+                let mut client = RECT::default();
+                let _ = GetClientRect(control,&mut client);
+                Some(if (client.left..client.right).contains(&point.x) { move_score(state,hwnd,from,to) } else { Ok(()) })
+            }
+            _ => Some(Ok(())),
+        }
+    }
+}
+
 unsafe extern "system" fn score_list_proc(
     control: HWND, message: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize,
 ) -> LRESULT {
@@ -664,7 +830,7 @@ unsafe extern "system" fn score_list_proc(
             let _ = windows::Win32::UI::Shell::RemoveWindowSubclass(control, Some(score_list_proc), 1);
             return DefSubclassProc(control, message, wp, lp);
         }
-        if !matches!(message, WM_PAINT | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_CAPTURECHANGED | WM_TIMER | WM_KEYDOWN) {
+        if !matches!(message, WM_PAINT | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_CAPTURECHANGED | WM_TIMER | WM_KEYDOWN | WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED) {
             return DefSubclassProc(control, message, wp, lp);
         }
         let Ok(hwnd) = GetParent(control) else { return DefSubclassProc(control, message, wp, lp) };
@@ -681,12 +847,25 @@ unsafe extern "system" fn score_list_proc(
         }
         let dpi = GetDpiForWindow(hwnd).max(96);
         let count = state.scores().len();
+        if matches!(message, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED) {
+            if let Some(result) = touch_row(&mut state, hwnd, control, message, (wp.0 & 0xffff) as u32, dpi) {
+                if let Err(error) = result { let _ = dialog::notice(hwnd, tr!("Scalette – ScoreDraw", "Setlists – ScoreDraw"), &error); }
+                return LRESULT(0);
+            }
+            drop(state);
+            return DefSubclassProc(control,message,wp,lp);
+        }
+        if state.touch.is_some() && matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED) {
+            return LRESULT(0);
+        }
         let mut point = point_from_mouse(lp);
         if message == WM_TIMER {
-            if wp.0 != DRAG_TIMER || GetCursorPos(&mut point).is_err() {
-                return DefSubclassProc(control, message, wp, lp);
+            if wp.0 != DRAG_TIMER { return DefSubclassProc(control,message,wp,lp); }
+            if let Some(touch) = state.touch { point = touch.last; }
+            else {
+                if GetCursorPos(&mut point).is_err() { return DefSubclassProc(control,message,wp,lp); }
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(control, &mut point);
             }
-            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(control, &mut point);
         }
         let hit = || row_at(control, point, count);
         let action = match message {
@@ -715,43 +894,7 @@ unsafe extern "system" fn score_list_proc(
                 None
             }
             WM_MOUSEMOVE | WM_TIMER => {
-                if let Some(RowContact::Drag { from, to, grab_y, .. }) = state.contact {
-                    let mut client = RECT::default();
-                    let _ = GetClientRect(control, &mut client);
-                    let threshold = (19 * dpi / 96) as i32;
-                    if message == WM_TIMER
-                        && state.drag_autoscroll.is_none_or(|at| at.elapsed() >= Duration::from_millis(95))
-                    {
-                        state.drag_autoscroll = Some(Instant::now());
-                        let top = SendMessageW(control, LB_GETTOPINDEX, None, None).0.max(0);
-                        let next = if point.y < threshold {
-                            top.saturating_sub(1).max(0)
-                        } else if point.y >= client.bottom - threshold {
-                            (top + 1).min(count.saturating_sub(1) as isize)
-                        } else { top };
-                        if next != top {
-                            SendMessageW(control, LB_SETTOPINDEX, Some(WPARAM(next as usize)), None);
-                        }
-                    }
-                    let within = POINT { y: point.y.clamp(0, (client.bottom - 1).max(0)), ..point };
-                    let to = row_at(control, within, count).map_or(to, |(index, _)| index);
-                    state.contact = Some(RowContact::Drag { from, to, grab_y, y: within.y });
-                    if message == WM_TIMER {
-                        for (index, shift) in state.drag_offsets.iter_mut().enumerate() {
-                            let target = if from < index && index <= to {
-                                -1.0
-                            } else if to <= index && index < from {
-                                1.0
-                            } else {
-                                0.0
-                            };
-                            let gap = target - *shift;
-                            *shift = if gap.abs() < 0.005 { target } else { *shift + gap * 0.28 };
-                        }
-                    }
-                    let _ = InvalidateRect(Some(control), None, false);
-                    return LRESULT(0);
-                }
+                if advance_drag(&mut state, control, point, dpi, count, message == WM_TIMER) { return LRESULT(0); }
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -824,5 +967,32 @@ unsafe extern "system" fn score_list_proc(
         }
         drop(state);
         DefSubclassProc(control, message, wp, lp)
+    }
+}
+
+#[cfg(test)]
+mod touch_tests {
+    use super::*;
+
+    fn contact(intent: TouchIntent) -> RowTouch {
+        RowTouch { id: 1, index: 0, origin: POINT { x: 10, y: 10 },
+            last: POINT { x: 10, y: 10 }, grab_y: 10, top: 0, intent, moved: false }
+    }
+
+    #[test]
+    fn touch_handle_reorders_after_threshold_but_action_tap_does_not() {
+        let mut handle = contact(TouchIntent::Handle);
+        let mut action = contact(TouchIntent::Action(REMOVE));
+        for touch in [&mut handle, &mut action] {
+            touch.advance(POINT { x: 11, y: 14 }, 8);
+            assert!(!touch.moved);
+            touch.advance(POINT { x: 10, y: 30 }, 8);
+            assert!(touch.moved);
+        }
+        assert_eq!(handle.intent, TouchIntent::Handle);
+        assert_eq!(action.intent, TouchIntent::Scroll);
+        let mut row = contact(TouchIntent::Body);
+        row.advance(POINT { x: 10, y: 42 }, 8);
+        assert_eq!(row.intent, TouchIntent::Scroll);
     }
 }

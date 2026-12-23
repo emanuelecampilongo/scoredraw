@@ -36,8 +36,8 @@ Pinch with two fingers on a touch screen or hold Ctrl while rolling the mouse wh
 <img src="images/09-tabs-session.png" width="800" alt="ScoreDraw's top bar with multiple PDF tabs and the document menu">
 
 1. Open another PDF from **File → Open PDF** (**Ctrl+O**). Select either tab to go back and forth. **Ctrl+Tab** and **Ctrl+Shift+Tab** cycle through open tabs.
-2. Scroll the tab strip or use the document dropdown when the tabs don't fit. Drag tabs to reorder them; on a touch screen, press and hold before dragging. With a mouse, start the drag directly.
-3. Choose **File → Close tab** (**Ctrl+W**) or drag the tab down to the bin. Both close the tab and use the same save/discard decision if you made changes. The bin does **not** delete the PDF.
+2. Scroll the tab strip or use the document dropdown when the tabs don't fit. Drag tabs to reorder them; on a touch screen, hold for about a quarter second before dragging. With a mouse, start the drag directly.
+3. Choose **File → Close tab** (**Ctrl+W**) or drag the tab down to the bin. You can also middle-click the desired tab, or right-click it and choose **Close tab**. All of these actions use the same save/discard decision if you made changes. The bin does **not** delete the PDF.
 
 **Go back to the same workspace:** **File → Go to Home** leaves your tabs open. On Home, **Resume previous session** returns to the active tab of that live workspace. If there are no live tabs, the button can restore a stored session instead. With neither, it is disabled.
 

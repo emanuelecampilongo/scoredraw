@@ -75,6 +75,7 @@ pub enum Event {
     DeleteAnnotations,
     ShowHome,
     CloseDocument,
+    CloseTab(usize),
     SelectDocument(usize),
     DocumentMenuStep(isize),
     DefaultPdf,

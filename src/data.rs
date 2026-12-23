@@ -105,6 +105,18 @@ pub struct ResumeSession {
     pub view: crate::view::View,
     #[serde(default)]
     pub label: Option<String>,
+    /// A named library setlist keeps its identity even when renamed or reordered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setlist_id: Option<String>,
+    /// The physical PDF page and entry slot, independent of global setlist offsets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setlist_position: Option<SetlistPosition>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SetlistPosition {
+    pub entry: usize,
+    pub pdf_page: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1017,6 +1029,8 @@ mod tests {
             concert: true,
             view: crate::view::View::default(),
             label: Some("Act I".into()),
+            setlist_id: Some("test-setlist".into()),
+            setlist_position: Some(SetlistPosition { entry: 0, pdf_page: 7 }),
         };
         let work = ResumeWorkspace { tabs: vec![session.clone(), session.clone()], active: 1, restore_on_launch: false };
         store.save_workspace(Some(&work)).unwrap();

@@ -136,7 +136,7 @@ pub(super) fn replace_detached_entries(mut session: crate::data::ResumeWorkspace
                 None => true,
             }
         });
-        if before != tab.entries.len() { tab.page = 0; }
+        if before != tab.entries.len() { tab.page = 0; tab.setlist_position = None; }
         let keep = !tab.entries.is_empty();
         if !keep && original_index < session.active { next_active = next_active.saturating_sub(1); }
         original_index += 1;

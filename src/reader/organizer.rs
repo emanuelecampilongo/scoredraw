@@ -371,7 +371,7 @@ pub(crate) fn add_dialog(hwnd:HWND,state:&RefCell<Reader>){
             "Insert a blank page? Choose No to import pages from another PDF."),MB_YESNOCANCEL|MB_ICONQUESTION);
     if choice==IDYES{
         let mut app=state.borrow_mut();if let Some(o)=&mut app.browser.organizer{o.plan.insert([Origin::Blank]);}
-        app.update_organizer_thumbnails(hwnd,&Layout::new(hwnd,app.fullscreen.is_some()));repaint(hwnd)
+        let layout=Layout::new(hwnd,app.fullscreen.is_some());app.update_organizer_thumbnails(hwnd,&layout);repaint(hwnd)
     }else if choice==IDNO{import_dialog(hwnd,state)}
 }
 pub(crate) fn import_dialog(hwnd:HWND,state:&RefCell<Reader>){
@@ -391,7 +391,6 @@ pub(crate) fn apply_dialog(hwnd:HWND,state:&RefCell<Reader>){
 }
 #[cfg(test)]mod tests{
     use super::*;
-use std::{collections::HashSet,path::Path};
     #[test]fn organizer_turn_thumbnail_matches_clockwise_orientation(){
         let frame=Frame{width:2,height:1,pixels:vec![1,0,0,255,2,0,0,255]};
         let turned=turn_frame(&frame,90);assert_eq!((turned.width,turned.height),(1,2));assert_eq!(turned.pixels,frame.pixels);

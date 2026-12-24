@@ -14,7 +14,7 @@
 6. Use **Placeholder +** to insert a piece for which you do not need a PDF (for example, *Orchestral intermezzo* with the note *Rest for 4 minutes*). Its title and optional text appear on a dashed virtual sheet. Each placeholder occupies one navigable page in the setlist and appears in **Go to page**. Use its pencil to edit it, drag it to reorder, or remove it like any other entry. No PDF, annotation sidecar or recent-file entry is created for a placeholder.
 7. Choose **Open setlist**. To edit a currently open setlist, return to **Setlists**, change the entries, then choose **Update setlist**. The existing tab is updated rather than duplicated. When possible, the current score and physical PDF page are retained. If a removed score has unsaved annotations, it remains open in a separate tab so the edits are not lost. Turn pages using the normal controls. Use the score navigation controls to go to the previous or next piece. Moving between PDFs stays in the same setlist, so you do not need to reopen each file. A PDF may still take a moment to render on first access.
 
-<img src="images/05-setlists.png" width="800" alt="ScoreDraw setlist editor showing setlists, scores and the open-setlist control">
+<img src="images/05-setlists.png" width="800" alt="ScoreDraw setlist editor showing custom titles, a placeholder and Update setlist">
 
 **Check before you start:** open the first score, then move to the next one. If the next file or first page is wrong, correct the order or page range in the editor. If a PDF has moved, use the row's folder icon, **Relink PDF**. This changes the file path without losing the entry's place or saved page range. Check that the range still points to the right music if the replacement is a different edition.
 

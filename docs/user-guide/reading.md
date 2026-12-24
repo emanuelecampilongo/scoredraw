@@ -30,6 +30,8 @@ Open a standalone PDF, then choose **Edit → Edit PDF** (or the **Edit PDF** bu
 
 Use **Add → Blank page** to insert a blank A4 page or **Add → Import from PDF** to import pages from another PDF (all pages are inserted after the last selection, or at the end if none is selected). The imported page names are shown until the new PDF is saved. Select pages, then use **Rotate** to choose 90° left or right, **Duplicate**, or **Delete**; at least one page must remain. Use the Undo and Redo arrow buttons beside the page-editing tools, or press Ctrl+Z and Ctrl+Y. These controls reverse changes in the current page-editing session before you apply them. Ctrl+A selects all pages. **Exit** (×) or Escape leaves the original unchanged. **Apply and save** (Ctrl+S) asks before atomically updating the original and returning to the score.
 
+<img src="images/11-page-organizer.png" width="800" alt="ScoreDraw Edit PDF organizer showing thumbnail selection and page-editing tools">
+
 ScoreDraw keeps annotations, including ordinary PDF annotations, attached to their physical pages. Links and bookmarks continue to point to moved pages; an edit is refused if deleting a page would leave a destination dangling. PDFs with protected, signed, tagged, form or unsupported document structures are refused rather than silently altered. For safety, close other open tabs containing the document and remove saved setlist page ranges referring to it (or use a separate copy). Quarter-turn rotation of an editable staff annotation is refused rather than changing its meaning.
 
 ## Build a small cue map

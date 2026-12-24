@@ -86,6 +86,8 @@ const OPEN_SPAN: f32 = 179.0;
 const FAN_SPRING: f32 = 1.3;
 const FAN_DURATION: f32 = 0.20;
 const MAX_FLING_SPEED: f32 = 5600.0;
+// Exponential velocity decay per second: 60% lower than the previous 3.9.
+const FLING_DRAG: f32 = 1.55;
 const HUB_MARGIN: f32 = 37.0;
 // Keep the full gradient and compatibility fallback inside the damage bounds.
 pub(crate) const SHADOW_SPREAD: f32 = 10.0;
@@ -558,8 +560,8 @@ impl Radial {
 
         if length(self.velocity) < 7.0 * scale { return changing; }
         let mut center = center;
-        let damping = (-3.9 * dt).exp();
-        let mut time = (1.0 - damping) / 3.9;
+        let damping = (-FLING_DRAG * dt).exp();
+        let mut time = (1.0 - damping) / FLING_DRAG;
         for _ in 0..4 {
             let motion = mul(self.velocity, time);
             if let Some(hit) = collision(center, motion, viewport, radius, obstacles) {
@@ -782,6 +784,21 @@ mod tests {
                 assert!((center.1 - b.top as f32).max(b.bottom as f32 - center.1) <= radius + 1.0);
             }
         }
+    }
+
+    #[test]
+    fn lower_fling_friction_keeps_momentum_without_changing_launch_cap() {
+        let viewport = RECT { right: 4000, bottom: 3000, ..Default::default() };
+        let mut radial = Radial { anchor: Some((0.5, 0.5)), velocity: (1000.0, 0.0), ..Default::default() };
+        let start = radial.center(viewport, 1.0);
+        for _ in 0..62 {
+            radial.reset_frame_time(); radial.tick(viewport, 1.0, &[]);
+        }
+        let speed = length(radial.velocity);
+        assert!((200.0..225.0).contains(&speed), "speed after one second: {speed}");
+        let travel = radial.center(viewport, 1.0).0 - start.0;
+        assert!((490.0..530.0).contains(&travel), "travel: {travel}");
+        assert_eq!(MAX_FLING_SPEED, 5600.0);
     }
 
     #[test]

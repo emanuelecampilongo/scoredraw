@@ -2792,7 +2792,7 @@ impl Reader {
             let Some(canvas) = Canvas::new(dc) else { return };
             canvas.clip(radial_bounds);
             let disc = |rect, fill, border, width| {
-                canvas.ellipse(rect, canvas::argb(fill, 255), canvas::argb(border, 255), width);
+                draw_radial_disc(&canvas, rect, fill, border, width);
             };
             let shadowed_disc = |rect, fill, border, width| {
                 let outer = crate::radial::shadow_rect(rect, scale, crate::radial::SHADOW_SPREAD);
@@ -2821,11 +2821,7 @@ impl Reader {
                     blend_color(PANEL, tone, match (selected, hot == Some(crate::radial::Target::Item(command))) {
                         (true, true) => 40, (true, false) => 28, (false, true) => 23, (false, false) => 9,
                     }),
-                    if selected || hot == Some(crate::radial::Target::Item(command)) {
-                        tone
-                    } else {
-                        blend_color(TEXT, tone, 62)
-                    },
+                    tone,
                     scale * 2.4,
                 );
                 let radius = (rect.bottom - rect.top) as f32 / 2.0;
@@ -3797,6 +3793,19 @@ fn icon_button(dc: HDC, rect: RECT, icon: Glyph, enabled: bool, scale: f32) {
     );
 }
 
+/// Draw a single color ring as an opaque outer silhouette and inset fill.
+/// Avoid stroking over a filled outer edge, which can produce a second pale
+/// antialiased rim. This keeps both backends and all radial discs consistent.
+fn draw_radial_disc(canvas: &Canvas, rect: RECT, fill: COLORREF, border: COLORREF, width: f32) {
+    canvas.ellipse(rect, canvas::argb(border, 255), 0, 0.0);
+    let inset = width.round().max(1.0) as i32;
+    let inner = RECT { left: rect.left + inset, top: rect.top + inset,
+        right: rect.right - inset, bottom: rect.bottom - inset };
+    if inner.left < inner.right && inner.top < inner.bottom {
+        canvas.ellipse(inner, canvas::argb(fill, 255), 0, 0.0);
+    }
+}
+
 fn radial_tint(command: Command) -> COLORREF {
     COLORREF(match command {
         Command::Tool(Tool::Pen) => 0xffae63,
@@ -3867,6 +3876,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn radial_disc_uses_one_opaque_border_with_inset_fill() {
+        let _drawing = canvas::Startup::new().unwrap();
+        let screen = unsafe { GetDC(None) };
+        let frame = Surface::new_pixels(screen, 120, 100).unwrap();
+        unsafe { ReleaseDC(None, screen); }
+        fill(frame.dc, RECT { right: 120, bottom: 100, ..Default::default() }, COLORREF(0xffffff));
+        let canvas = Canvas::new(frame.dc).unwrap();
+        let hub_border = blend_color(ACCENT, BACKGROUND, 24);
+        let pen = radial_tint(Command::Tool(Tool::Pen));
+        draw_radial_disc(&canvas, RECT { left: 10, top: 20, right: 60, bottom: 70 }, ACCENT, hub_border, 2.2);
+        draw_radial_disc(&canvas, RECT { left: 70, top: 20, right: 110, bottom: 70 }, PANEL, pen, 2.4);
+        drop(canvas);
+        unsafe { let _ = GdiFlush(); }
+        let pixel = |x, y| unsafe { GetPixel(frame.dc, x, y) };
+        assert_eq!(pixel(11, 45), hub_border);
+        assert_eq!(pixel(18, 45), ACCENT);
+        assert_eq!(pixel(71, 45), pen);
+        assert_eq!(pixel(77, 45), PANEL);
+        assert_eq!(pixel(7, 45), COLORREF(0xffffff));
+    }
+
+    #[test]
     fn gdi_radial_shadow_fades_smoothly_to_the_background() {
         let _drawing = canvas::Startup::new().unwrap();
         let screen = unsafe { GetDC(None) };
@@ -3877,7 +3908,7 @@ mod tests {
         let canvas = Canvas::new(frame.dc).unwrap();
         assert!(canvas.soft_shadow(RECT { left: 32, top: 32, right: 112, bottom: 112 }, 0.75));
         drop(canvas);
-        unsafe { GdiFlush(); }
+        unsafe { let _ = GdiFlush(); }
         let samples: Vec<_> = (102..=113).map(|x| unsafe { GetPixel(frame.dc, x, 72).0 & 255 }).collect();
         assert!(samples[0] < 235 && *samples.last().unwrap() == 255, "{:?}", samples);
         assert!(samples.windows(2).all(|pair| pair[0] <= pair[1]), "{:?}", samples);

@@ -3347,6 +3347,28 @@ impl Surface {
     }
 }
 
+// Localize only the known uncompressed synthetic fixture headers, not musical
+// content or user files. Equal-length replacement maintains the PDF offsets.
+#[cfg(test)]
+fn qa_english_pdf(folder: &std::path::Path) -> PathBuf {
+    let source = PathBuf::from(std::env::var_os("SCOREDRAW_QA_PDF").expect("synthetic QA PDF"));
+    let destination = folder.join("Concert program.pdf");
+    let mut bytes = std::fs::read(source).unwrap();
+    let old = b"BRANO A - PAGINA";
+    let new = b"SCORE A - PAGE  ";
+    assert_eq!(old.len(), new.len());
+    let mut replaced = 0;
+    for offset in 0..=bytes.len().saturating_sub(old.len()) {
+        if &bytes[offset..offset+old.len()] == old {
+            bytes[offset..offset+old.len()].copy_from_slice(new);
+            replaced += 1;
+        }
+    }
+    assert_eq!(replaced, 4);
+    std::fs::write(&destination, bytes).unwrap();
+    destination
+}
+
 // Opt-in native component snapshots for layout QA; not a desktop screenshot.
 #[cfg(test)]
 pub(crate) fn render_qa_preview(path:&std::path::Path,width:i32,height:i32,draw:impl FnOnce(HDC)){
@@ -3945,9 +3967,15 @@ mod tests {
             }
         });
         assert_eq!(reader.radial.hub_icon_poses().1.alpha, 255);
+        let fixture = qa_english_pdf(&folder);
+        let _lock = crate::pdf::TEST_ENGINE_LOCK.lock().unwrap();
+        let engine = crate::pdf::open_engine().unwrap();
+        let score = crate::pdf::Score::open(&engine, &fixture, 0).unwrap();
+        let page = score.render_page(0, 462, 444).unwrap();
         render_qa_preview(&folder.join("radial-open.bmp"), 650, 460, |dc| {
             let viewport = RECT { right: 650, bottom: 460, ..Default::default() };
-            fill(dc, RECT { left: 8, top: 8, right: 470, bottom: 452 }, COLORREF(0xffffff));
+            let page_area = RECT { left: 8, top: 8, right: 470, bottom: 452 };
+            draw_bitmap(dc, fit(&page, page_area), &page);
             let layout = Layout { client: viewport, viewport, strip: None, scale: 1.0, dpi: 1.0 };
             reader.draw_radial(dc, &layout, viewport, &SaveStatus::Idle);
         });

@@ -689,11 +689,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     // makes it visible; never take over an existing user window.
                     drop(state);
                     let mut bounds = RECT::default();
-                    GetClientRect(hwnd, &mut bounds).unwrap();
-                    crate::reader::render_qa_preview(&path, bounds.right, bounds.bottom, |dc| {
-                        if let Ok(state) = cell.data.try_borrow() { state.draw_backdrop(hwnd, dc); }
+                    GetWindowRect(hwnd, &mut bounds).unwrap();
+                    crate::reader::render_qa_preview(&path, bounds.right - bounds.left, bounds.bottom - bounds.top, |dc| {
                         SendMessageW(hwnd, WM_PRINT, Some(WPARAM(dc.0 as usize)),
-                            Some(LPARAM((PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND) as isize)));
+                            Some(LPARAM((PRF_NONCLIENT | PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND) as isize)));
                     });
                     let _ = EndDialog(hwnd, 0);
                     return 1;

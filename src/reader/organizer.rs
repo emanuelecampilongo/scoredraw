@@ -507,7 +507,7 @@ pub(crate) fn apply_dialog(hwnd:HWND,state:&RefCell<Reader>){
     fn render_page_editor_preview(){
         let folder=PathBuf::from(std::env::var_os("SCOREDRAW_QA_PREVIEW_DIR").expect("preview folder"));
         crate::language::apply(crate::language::LanguagePreference::English);
-        let fixture=PathBuf::from(std::env::var_os("SCOREDRAW_QA_PDF").expect("synthetic QA PDF"));
+        let fixture=crate::reader::qa_english_pdf(&folder);
         let _lock=crate::pdf::TEST_ENGINE_LOCK.lock().unwrap();
         let engine=crate::pdf::open_engine().unwrap();
         let score=crate::pdf::Score::open(&engine,&fixture,0).unwrap();

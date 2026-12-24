@@ -1856,6 +1856,7 @@ impl Reader {
         let old = self.radial.footprint(bounds, scale);
         let previous_cards = self.animated_card_bounds(&layout);
         let overlay = self.overlay.tick();
+        let organizer_menu = self.tick_organizer_menu(hwnd, &layout);
         let switched_drawer = if self.overlay.drawer_closed() {
             if let Some(sheet) = self.pending_drawer.take() {
                 self.open_sheet(hwnd, sheet);
@@ -1927,7 +1928,7 @@ impl Reader {
                 }
             }
         }
-        if !radial && !overlay && !switched_drawer && !zooming && !self.view_moving && !dragging_page && turn_frame.is_none()
+        if !radial && !overlay && !organizer_menu && !switched_drawer && !zooming && !self.view_moving && !dragging_page && turn_frame.is_none()
             && !scene_frame && !self.ink.is_drawing() {
             if let Some(clock) = &self.animation {
                 clock.stop();

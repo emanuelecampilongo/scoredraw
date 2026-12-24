@@ -413,8 +413,8 @@ impl Reader {
             ],
             Menu::Edit => &[
                 (
-                    tr!("Organizza pagine", "Organize pages"),
-                    Glyph::PageRange,
+                    tr!("Modifica PDF", "Edit PDF"),
+                    Glyph::EditPdf,
                     E::OrganizePages,
                     self.can_organize_pages(),
                 ),

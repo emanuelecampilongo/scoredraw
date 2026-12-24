@@ -348,6 +348,53 @@ pub fn background(hwnd: HWND, dc: HDC) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddPagesChoice { Blank, Import, Cancel }
+
+pub(crate) fn add_pages_choice(owner: HWND) -> Result<AddPagesChoice> {
+    let controls = [
+        Control::label(101, [14, 14, 286, 28],
+            tr!("Scegli quali pagine aggiungere al PDF.", "Choose which pages to add to the PDF.")),
+        Control::button(1, [14, 48, 139, 29], tr!("Pagina vuota", "Blank page")),
+        Control::button(3, [161, 48, 139, 29], tr!("Importa da PDF", "Import from PDF")),
+        Control::button(2, [220, 91, 80, 25], tr!("Annulla", "Cancel")),
+    ];
+    Ok(match show(owner, tr!("Aggiungi pagine", "Add pages"), [314, 130],
+        &controls, Some(choice_proc), LPARAM(0))? {
+        1 => AddPagesChoice::Blank,
+        3 => AddPagesChoice::Import,
+        _ => AddPagesChoice::Cancel,
+    })
+}
+
+pub(crate) fn confirm_page_structure(owner: HWND) -> Result<bool> {
+    let controls = [
+        Control::label(101, [14, 14, 306, 18],
+            tr!("Salvare le modifiche nel PDF originale?", "Save changes to the original PDF?")),
+        Control::label(102, [14, 36, 306, 30],
+            tr!("Dopo il salvataggio non sarà più possibile annullare le modifiche alle pagine.",
+                "After saving, page changes can no longer be undone.")),
+        Control::button(2, [14, 75, 96, 27], tr!("Annulla", "Cancel")),
+        Control::button(1, [190, 75, 130, 27], tr!("Applica e salva", "Apply and save")),
+    ];
+    show(owner, tr!("Applica e salva", "Apply and save"), [334, 116],
+        &controls, Some(safe_structure_proc), LPARAM(0)).map(|choice| choice == 1)
+}
+
+unsafe extern "system" fn safe_structure_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if msg == WM_INITDIALOG {
+        // Cancellation is the safe default even when pressing Enter immediately.
+        unsafe {
+            SendMessageW(hwnd, DM_SETDEFID, Some(WPARAM(2)), None);
+            if let Ok(cancel) = GetDlgItem(Some(hwnd), 2) {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(cancel));
+            }
+        }
+        return 0;
+    }
+    unsafe { choice_proc(hwnd, msg, wp, lp) }
+}
+
 pub fn confirm_setlist_delete(owner: HWND, name: &str) -> Result<bool> {
     let message = trf!(
         "Eliminare «{name}»?\r\nGli spartiti restano disponibili.",

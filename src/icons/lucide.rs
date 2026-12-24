@@ -35,6 +35,7 @@ pub enum Glyph {
     List,
     FileText,
     PageRange,
+    EditPdf,
     RotatePageLeft,
     RotatePageRight,
     Bookmark,
@@ -354,6 +355,13 @@ impl Glyph {
                 Line(5.0, 18.0),
                 Move(9.0, 18.0),
                 Line(21.0, 18.0),
+            ],
+            // ScoreDraw: document with a pencil, distinct from the page-range selector.
+            Self::EditPdf => &[
+                Move(12.0,3.0),Line(4.0,3.0),Line(4.0,21.0),Line(18.0,21.0),Line(18.0,16.0),
+                Move(12.0,3.0),Line(12.0,8.0),Line(16.0,8.0),Line(12.0,3.0),
+                Move(8.0,16.0),Line(9.0,12.5),Line(18.5,3.0),Line(22.0,6.5),Line(12.5,16.0),Close,
+                Move(16.5,5.0),Line(20.0,8.5),
             ],
             Self::PageRange => &[
                 Move(7.0, 4.0), Line(3.0, 4.0), Line(3.0, 20.0), Line(7.0, 20.0),

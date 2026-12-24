@@ -14,6 +14,8 @@ pub(super) struct Organizer {
     grab:Option<Grab>,
     gap:Option<usize>,
     rotate_menu:bool,
+    rotate_progress:f32,
+    rotate_frame:Instant,
     menu_press:Option<(u32,Action)>,
     job:Option<mpsc::Receiver<std::result::Result<JobResult,String>>>,
     rotated:RefCell<HashMap<(PageKey,i64),Arc<Frame>>>,
@@ -56,11 +58,28 @@ impl OrganizerLayout {
         grid.list.top=summary.bottom+px(5);Self{grid,buttons,title,summary}
     }
     fn hit(&self,p:POINT)->Option<Action>{self.buttons.iter().find(|(_,r)|inside(*r,p)).map(|(a,_)|*a)}
+    fn rotation_bounds(&self,layout:&Layout)->RECT {
+        let items=self.rotations(layout);
+        let px=layout.px(3);
+        RECT{left:items[0].1.left-px,top:items[0].1.top-px,right:items[0].1.right+px,bottom:items[1].1.bottom+px}
+    }
     fn rotations(&self,layout:&Layout)->[(Action,RECT);2]{
         let Some((_,button))=self.buttons.iter().find(|(a,_)|*a==Action::Rotate)else{unreachable!()};
         let width=layout.px(235).min(layout.viewport.right-layout.viewport.left-layout.px(20));
         let x=button.left.min(layout.viewport.right-width-layout.px(8));let y=button.bottom+layout.px(4);
         [(Action::Left,rect(x,y,width,layout.px(40))),(Action::Right,rect(x,y+layout.px(40),width,layout.px(40)))]
+    }
+}
+const ROTATE_MENU_TIME: f32 = 0.12;
+fn menu_reveal(bounds: RECT, progress: f32) -> RECT {
+    let ease = 1.0 - (1.0 - progress.clamp(0.0, 1.0)).powi(3);
+    RECT { bottom: bounds.top + ((bounds.bottom - bounds.top) as f32 * ease).round() as i32, ..bounds }
+}
+impl Organizer {
+    fn set_rotate_menu(&mut self, open: bool) {
+        self.rotate_menu = open;
+        self.rotate_frame = Instant::now();
+        if !open { self.menu_press = None; }
     }
 }
 fn controls_enabled(org:&Organizer,action:Action)->bool{
@@ -115,10 +134,23 @@ impl Reader {
         if let Err(error)=self.structure_guard(&source){self.notify(hwnd,error);return}
         self.ink.cancel_contact();
         self.overlay.dismiss_drawer();self.open_sheet(hwnd,Sheet::Page);
-        self.browser.organizer=Some(Organizer{plan:Plan::new(count),source,session:self.session,grab:None,gap:None,rotate_menu:false,menu_press:None,job:None,rotated:RefCell::new(HashMap::new())});
+        self.browser.organizer=Some(Organizer{plan:Plan::new(count),source,session:self.session,grab:None,gap:None,rotate_menu:false,rotate_progress:0.0,rotate_frame:Instant::now(),menu_press:None,job:None,rotated:RefCell::new(HashMap::new())});
         let layout=Layout::new(hwnd,self.fullscreen.is_some());self.hide_search(hwnd);
         let grid=OrganizerLayout::new(&layout).grid;self.browser.page_scroll=(self.selected as usize/grid.cols)as i32*grid.cell_height;
         self.update_thumbnails(hwnd,&layout);repaint(hwnd);
+    }
+    pub(in crate::reader) fn tick_organizer_menu(&mut self, hwnd: HWND, layout: &Layout) -> bool {
+        let Some(org) = &mut self.browser.organizer else { return false };
+        let target = if org.rotate_menu { 1.0 } else { 0.0 };
+        if org.rotate_progress == target { return false; }
+        let now = Instant::now();
+        let dt = now.duration_since(org.rotate_frame).as_secs_f32();
+        org.rotate_frame = now;
+        let delta = dt / ROTATE_MENU_TIME;
+        org.rotate_progress = if org.rotate_menu { (org.rotate_progress + delta).min(1.0) }
+            else { (org.rotate_progress - delta).max(0.0) };
+        repaint_rect(hwnd, OrganizerLayout::new(layout).rotation_bounds(layout));
+        true
     }
     pub(super) fn organizer_scroll(&mut self,hwnd:HWND,layout:&Layout,scroll:i32){
         let Some(org)=&self.browser.organizer else{return};
@@ -153,11 +185,13 @@ impl Reader {
         let index=self.organizer_index(grid,p);
         let Some(org)=&mut self.browser.organizer else{return false};
         if org.grab.as_ref().is_some_and(|g|g.id!=id){return true}
+        if !org.rotate_menu && org.rotate_progress > 0.0 && inside(arrangement.rotation_bounds(&layout),p) {return true}
         if org.rotate_menu {
-            let hit=arrangement.rotations(&layout).iter().find(|(_,r)|inside(*r,p)).map(|(a,_)|*a);
+            let visible = menu_reveal(arrangement.rotation_bounds(&layout),org.rotate_progress);
+            let hit=arrangement.rotations(&layout).iter().find(|(_,r)|inside(*r,p)&&inside(visible,p)).map(|(a,_)|*a);
             match msg {
-                WM_POINTERDOWN=>{org.menu_press=hit.map(|a|(id,a));if hit.is_none(){org.rotate_menu=false;repaint(hwnd);}},
-                WM_POINTERUP=>{let pressed=org.menu_press.take();org.rotate_menu=false;repaint(hwnd);
+                WM_POINTERDOWN=>{org.menu_press=hit.map(|a|(id,a));if hit.is_none(){org.set_rotate_menu(false);self.animate(hwnd);repaint(hwnd);}},
+                WM_POINTERUP=>{let pressed=org.menu_press.take();org.set_rotate_menu(false);self.animate(hwnd);repaint(hwnd);
                     if let Some((contact,a))=pressed&&contact==id&&hit==Some(a){self.organizer_action(hwnd,a);}},
                 _=>{}
             }
@@ -209,7 +243,7 @@ impl Reader {
         let Some(org)=&mut self.browser.organizer else{return};if !controls_enabled(org,action){return}
         match action{
             Action::Add=>post(hwnd,ADD),
-            Action::Rotate=>{org.rotate_menu=!org.rotate_menu;repaint(hwnd);return},
+            Action::Rotate=>{org.set_rotate_menu(!org.rotate_menu);self.animate(hwnd);repaint(hwnd);return},
             Action::Left=>{org.rotate_menu=false;org.plan.rotate(-90)},Action::Right=>{org.rotate_menu=false;org.plan.rotate(90)},
             Action::Duplicate=>org.plan.duplicate(),Action::Delete=>{org.plan.delete();},
             Action::Undo=>org.plan.undo(),Action::Redo=>org.plan.redo(),
@@ -221,7 +255,7 @@ impl Reader {
     pub(in crate::reader) fn organizer_key(&mut self,hwnd:HWND,key:usize){
         if self.organizer_busy(){return}
         if let Some(org)=&mut self.browser.organizer&&org.rotate_menu{
-            if key==0x1b{org.rotate_menu=false;org.menu_press=None;repaint(hwnd);}return;
+            if key==0x1b{org.set_rotate_menu(false);self.animate(hwnd);repaint(hwnd);}return;
         }
         let ctrl=unsafe{GetKeyState(VK_CONTROL.0.into())}<0;let shift=unsafe{GetKeyState(0x10)}<0;
         match key{
@@ -303,9 +337,12 @@ impl Reader {
             }
         });
         if let Some(bar)=scroll_bar(grid.list,count.div_ceil(grid.cols)as i32*grid.cell_height,scroll,layout){draw_scrollbar(dc,bar,layout.scale);}
-        if org.rotate_menu {
+        if org.rotate_progress > 0.0 {
+            let bounds=a.rotation_bounds(layout);
+            let visible=menu_reveal(bounds,org.rotate_progress);
+            if let Some(clip)=intersect(visible,damage) { with_clip(dc,clip,||{
             let items=a.rotations(layout);let area=RECT{bottom:items[1].1.bottom,..items[0].1};
-            rounded(dc,RECT{left:area.left-px(3),top:area.top-px(3),right:area.right+px(3),bottom:area.bottom+px(3)},BACKGROUND,px(10));
+            rounded(dc,bounds,BACKGROUND,px(10));
             rounded(dc,area,SURFACE,px(9));
             for (action,bounds) in items {
                 if org.menu_press.is_some_and(|(_,a)|a==action){rounded(dc,bounds,blend_color(SURFACE,ACCENT,20),px(8));}
@@ -313,6 +350,7 @@ impl Reader {
                 text_left(dc,RECT{left:icon.right,right:bounds.right-px(6),..bounds},action.label(),TEXT,px(14));
             }
             fill(dc,rect(area.left+px(7),items[0].1.bottom,area.right-area.left-px(14),px(1)),PANEL);
+            });}
         }
     }
     fn start_import(&mut self,hwnd:HWND,path:PathBuf){
@@ -366,13 +404,15 @@ impl Reader {
 }
 pub(crate) fn add_dialog(hwnd:HWND,state:&RefCell<Reader>){
     if !state.borrow().organizer_open()||state.borrow().organizer_busy(){return}
-    let choice=crate::dialog::message(hwnd,tr!("Aggiungi pagine","Add pages"),
-        tr!("Vuoi inserire una pagina vuota? Scegli No per importare le pagine di un altro PDF.",
-            "Insert a blank page? Choose No to import pages from another PDF."),MB_YESNOCANCEL|MB_ICONQUESTION);
-    if choice==IDYES{
-        let mut app=state.borrow_mut();if let Some(o)=&mut app.browser.organizer{o.plan.insert([Origin::Blank]);}
-        let layout=Layout::new(hwnd,app.fullscreen.is_some());app.update_organizer_thumbnails(hwnd,&layout);repaint(hwnd)
-    }else if choice==IDNO{import_dialog(hwnd,state)}
+    match crate::dialog::add_pages_choice(hwnd) {
+        Ok(crate::dialog::AddPagesChoice::Blank) => {
+            let mut app=state.borrow_mut();if let Some(o)=&mut app.browser.organizer{o.plan.insert([Origin::Blank]);}
+            let layout=Layout::new(hwnd,app.fullscreen.is_some());app.update_organizer_thumbnails(hwnd,&layout);repaint(hwnd)
+        },
+        Ok(crate::dialog::AddPagesChoice::Import) => import_dialog(hwnd,state),
+        Ok(crate::dialog::AddPagesChoice::Cancel) => {},
+        Err(e) => state.borrow_mut().notify(hwnd,e.to_string()),
+    }
 }
 pub(crate) fn import_dialog(hwnd:HWND,state:&RefCell<Reader>){
     if !state.borrow().organizer_open()||state.borrow().organizer_busy(){return}
@@ -383,10 +423,13 @@ pub(crate) fn import_dialog(hwnd:HWND,state:&RefCell<Reader>){
 }
 pub(crate) fn apply_dialog(hwnd:HWND,state:&RefCell<Reader>){
     let changed={let app=state.borrow();let Some(o)=&app.browser.organizer else{return};if o.job.is_some(){return}o.plan.changed()};
-    if changed&&crate::dialog::message(hwnd,tr!("Applica e salva","Apply and save"),
-        tr!("Salvare la nuova organizzazione nel PDF originale? Le modifiche alle pagine non saranno più annullabili dopo il salvataggio.",
-            "Save the new page organization to the original PDF? Page changes cannot be undone after saving."),
-        MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return}
+    if changed {
+        match crate::dialog::confirm_page_structure(hwnd) {
+            Ok(true) => {},
+            Ok(false) => return,
+            Err(e) => {state.borrow_mut().notify(hwnd,e.to_string());return},
+        }
+    }
     state.borrow_mut().apply_structure(hwnd)
 }
 #[cfg(test)]mod tests{
@@ -395,6 +438,15 @@ pub(crate) fn apply_dialog(hwnd:HWND,state:&RefCell<Reader>){
         let frame=Frame{width:2,height:1,pixels:vec![1,0,0,255,2,0,0,255]};
         let turned=turn_frame(&frame,90);assert_eq!((turned.width,turned.height),(1,2));assert_eq!(turned.pixels,frame.pixels);
         let turned=turn_frame(&frame,270);assert_eq!(&turned.pixels[..4],&frame.pixels[4..]);
+    }
+    #[test]fn organizer_rotation_reveal_is_bounded_and_monotonic(){
+        let bounds=rect(30,40,220,86);
+        assert_eq!(menu_reveal(bounds,0.0).bottom,bounds.top);
+        assert_eq!(menu_reveal(bounds,1.0),bounds);
+        let mid=menu_reveal(bounds,0.5);
+        assert!(mid.bottom>bounds.top && mid.bottom<bounds.bottom);
+        assert!(menu_reveal(bounds,0.75).bottom>=mid.bottom);
+        assert_eq!(menu_reveal(bounds,2.0),bounds);
     }
     #[test]fn organizer_toolbar_wraps_without_overlap(){
         for width in [410,600,1000]{let viewport=rect(0,0,width,850);let l=Layout{client:viewport,viewport,strip:None,scale:1.0,dpi:1.0};

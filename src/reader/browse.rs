@@ -134,6 +134,11 @@ impl Grid {
         }
     }
 
+    fn edit_pdf(self, layout: &Layout) -> RECT {
+        let w = layout.px(155).min((self.list.right - self.list.left).max(1));
+        rect(self.list.right - w, layout.viewport.top + layout.px(54), w, layout.px(37))
+    }
+
     fn cell(self, index: usize, scroll: i32) -> RECT {
         rect(
             self.list.left + (index % self.cols) as i32 * self.cell_width,
@@ -584,8 +589,7 @@ impl Reader {
 
     fn grid_click(&mut self, hwnd: HWND, grid: Grid, point: POINT, layout: &Layout) {
         if inside(grid.close, point) { self.close_drawer(hwnd); return; }
-        let organize=rect(grid.close.left-layout.px(51),grid.close.top,layout.px(44),layout.px(40));
-        if self.can_organize_pages() && inside(organize,point) {self.start_organizer(hwnd);return;}
+        if self.can_organize_pages() && inside(grid.edit_pdf(layout),point) {self.start_organizer(hwnd);return;}
         let step = if self.scores.len() < 2 { 0 } else if inside(grid.back, point) { -1 } else if inside(grid.next, point) { 1 } else { 0 };
         let score = self.browser.score.saturating_add_signed(step);
         if step != 0 && score != self.browser.score && score < self.scores.len() {
@@ -721,7 +725,7 @@ impl Reader {
                     let grid = Grid::new(&layout, self.scores.len() > 1);
                     let count = self.grid_pages().map_or(0, |(_, count)| count);
                     let scroll = self.grid_scroll(grid, count);
-                    [Some(grid.close), (self.browser.score > 0).then_some(grid.back),
+                    [Some(grid.close), self.can_organize_pages().then_some(grid.edit_pdf(&layout)), (self.browser.score > 0).then_some(grid.back),
                         (self.browser.score + 1 < self.scores.len()).then_some(grid.next)]
                         .into_iter().flatten()
                         .chain(grid.visible(count, scroll)
@@ -836,9 +840,20 @@ impl Reader {
                 px(17) as f32, MUTED);
             browse_icon(dc, grid.close, Glyph::X,
                 self.browser.hover.is_some_and(|point| inside(grid.close, point)), ACCENT, layout.scale);
-            if self.can_organize_pages(){let organize=rect(grid.close.left-px(51),grid.close.top,px(44),px(40));browse_icon(dc,organize,Glyph::PageRange,self.browser.hover.is_some_and(|point|inside(organize,point)),ACCENT,layout.scale);}
-            text(dc, RECT { top: v.top + px(56), bottom: v.top + px(89), ..grid.list },
-                &score.title, MUTED, px(15));
+            let mut title_bounds = RECT { top: v.top + px(56), bottom: v.top + px(89), ..grid.list };
+            if self.can_organize_pages() {
+                let edit = grid.edit_pdf(layout);
+                let hot = self.browser.hover.is_some_and(|point| inside(edit, point));
+                rounded(dc, edit, if hot { blend_color(SURFACE, ACCENT, 26) } else { SURFACE }, px(14));
+                let icon = RECT { right: edit.left + px(35), ..edit };
+                icons::draw(dc, Glyph::EditPdf, icon, px(21) as f32, ACCENT);
+                text_left(dc, RECT { left: icon.right, right: edit.right - px(8), ..edit },
+                    tr!("Modifica PDF", "Edit PDF"), TEXT, px(15));
+                title_bounds.right = edit.left - px(8);
+                text_left(dc, title_bounds, &score.title, MUTED, px(15));
+            } else {
+                text(dc, title_bounds, &score.title, MUTED, px(15));
+            }
             fill(dc, RECT { top: grid.list.top - px(5), bottom: grid.list.top - px(4), ..grid.list }, SURFACE);
             if self.scores.len() > 1 {
                 let previous = self.browser.score.checked_sub(1).and_then(|index| self.scores.get(index));
@@ -1048,6 +1063,23 @@ mod tests {
         let first = browser.cells.borrow().front().unwrap().1.id;
         browser.paint_cell(target.dc, &layout, rect(6, 88, 170, 210), style, Some(&frame), 1);
         assert_eq!(browser.cells.borrow().front().unwrap().1.id, first);
+    }
+
+    #[test]
+    fn edit_pdf_button_does_not_overlap_search_close_or_thumbnails() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for width in [340.0, 410.0, 650.0, 1000.0] {
+                let area = rect(0, 0, (width * scale) as i32, (800.0 * scale) as i32);
+                let layout = Layout { client: area, viewport: area, strip: None, scale, dpi: scale };
+                let grid = Grid::new(&layout, false);
+                let edit = grid.edit_pdf(&layout);
+                assert!(edit.left >= area.left && edit.right <= area.right);
+                assert!(edit.bottom < grid.list.top);
+                assert!(intersect(edit, grid.search).is_none());
+                assert!(intersect(edit, grid.close).is_none());
+                assert!(edit.right - edit.left >= layout.px(140));
+            }
+        }
     }
 
     #[test]

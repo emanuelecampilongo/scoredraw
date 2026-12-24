@@ -9,7 +9,7 @@ This guide covers the Windows version of ScoreDraw. The instructions use the Eng
 3. [Annotate a score: pen, highlighter, staff, and notation](annotations.md)
 4. [Save, share, and recover: PDFs and sessions](saving.md)
 5. [Setlists and practice: prepare a programme, set a tempo, and tune](practice.md)
-6. [Settings and troubleshooting](troubleshooting.md)
+6. [Settings, updates, and keyboard shortcuts](troubleshooting.md)
 
 ![A score open in ScoreDraw, with PDF tabs along the top and the radial menu beside the page](images/01-radial-menu.png)
 

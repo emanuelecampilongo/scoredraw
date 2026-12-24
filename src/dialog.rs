@@ -991,7 +991,7 @@ pub(crate) fn close_session_choice(owner: HWND) -> Result<Option<(bool, bool)>> 
         Control::label(102, [14, 35, 316, 28],
             tr!("Potrai riaprire queste schede, comprese le scalette, dal pulsante «Riprendi sessione».",
                 "You can reopen these tabs, including setlists, using Resume session.")),
-        Control { id: REMEMBER_CLOSE_SESSION, class: BUTTON, rect: [14, 66, 316, 19],
+        Control { id: REMEMBER_CLOSE_SESSION, class: BUTTON, rect: [14, 65, 316, 24],
             title: tr!("Ricorda la scelta (modificabile nelle Preferenze)", "Remember my choice (change it in Settings)"),
             style: WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32 },
         Control::button(1, [14, 99, 102, 27], tr!("Conserva sessione", "Keep session")),
@@ -1040,24 +1040,26 @@ unsafe extern "system" fn checkbox_paint_proc(
                 draw_control_frame(dc, area, |dc| {
                     use crate::icons::{self, Glyph};
                     fill(dc, area, BACKGROUND);
-                    let top = (area.bottom - px(18)) / 2;
-                    let mark = RECT { left: px(1), top, right: px(19), bottom: top + px(18) };
+                    let size = px(34).min(area.bottom - area.top);
+                    let top = area.top + (area.bottom - area.top - size) / 2;
+                    let left = area.left + px(1);
+                    let mark = RECT { left, top, right: left + size, bottom: top + size };
                     let border = if pressed || focused || (enabled && checked) { ACCENT }
                         else if hovered { COLORREF(0x9fdcc7) } else if enabled { COLORREF(0x6b796b) }
                         else { DISABLED_TEXT };
-                    rounded(dc, mark, border, px(6));
+                    rounded(dc, mark, border, px(10));
                     let inset = px(1);
                     let interior = RECT { left: mark.left + inset, top: mark.top + inset,
                         right: mark.right - inset, bottom: mark.bottom - inset };
                     let shade = if enabled && checked {
                         if hovered { COLORREF(0x9fdcc7) } else { ACCENT }
                     } else if hovered || pressed { COLORREF(0x485746) } else { SURFACE };
-                    rounded(dc, interior, shade, px(5));
+                    rounded(dc, interior, shade, px(9));
                     if checked {
-                        icons::draw(dc, Glyph::Check, mark, px(15) as f32,
+                        icons::draw(dc, Glyph::Check, mark, px(25) as f32,
                             if enabled { BACKGROUND } else { DISABLED_TEXT });
                     }
-                    let bounds = RECT { left: px(28), ..area };
+                    let bounds = RECT { left: mark.right + px(11), ..area };
                     crate::reader::text_left(dc, bounds, &title,
                         if !enabled { DISABLED_TEXT } else if hovered { ACCENT } else { TEXT }, px(14));
                 });
@@ -1708,15 +1710,13 @@ const SETTINGS_COMBO_SUBCLASS: usize = 1;
 
 fn paint_settings_combo(combo: HWND, dc: HDC, bounds: RECT) {
     use crate::icons::Glyph;
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
     let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(combo) }.max(96);
     let px = |n: u32| (n * dpi / 96).max(1) as i32;
     let opened = unsafe { SendMessageW(combo, CB_GETDROPPEDSTATE, None, None).0 != 0 };
-    let focused = unsafe { GetFocus() == combo };
     let selected = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 };
     let id = unsafe { GetDlgCtrlID(combo) } as u16;
     fill(dc, bounds, BACKGROUND);
-    let surface = if opened || focused {
+    let surface = if opened {
         rounded(dc, bounds, ACCENT, px(16));
         RECT { left: bounds.left + px(1), top: bounds.top + px(1),
             right: bounds.right - px(1), bottom: bounds.bottom - px(1) }
@@ -1841,8 +1841,16 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 if item.itemState.0 & ODS_COMBOBOXEDIT.0 != 0
                     && GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) == 1
                 {
-                    let _ = InvalidateRect(Some(item.hwndItem), None, false);
-                    return 1;
+                    // Win32 also paints the collapsed selection synchronously while
+                    // handing capture to another dropdown. The native field has
+                    // already cleared its content, so postponing the draw produces
+                    // an empty frame, even when WM_PAINT itself is buffered.
+                    let mut bounds = RECT::default();
+                    if !item.hDC.is_invalid() && GetClientRect(item.hwndItem, &mut bounds).is_ok() {
+                        draw_control_frame(item.hDC, bounds, |dc| paint_settings_combo(item.hwndItem, dc, bounds));
+                        return 1;
+                    }
+                    return 0;
                 }
                 let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
                 let focus = item.itemState.0 & ODS_FOCUS.0 != 0;
@@ -1929,5 +1937,50 @@ mod button_frame_tests {
         assert_eq!(unsafe { GetPixel(target.dc, 68, 50) }, final_color);
         drop(target);
         unsafe { ReleaseDC(None, desktop); }
+    }
+}
+
+#[cfg(test)]
+mod combo_handoff_regression {
+    use super::*;
+    use windows::Win32::UI::Controls::{ODA_DRAWENTIRE, ODS_COMBOBOXEDIT, ODT_COMBOBOX};
+    use windows::core::w;
+
+    #[test]
+    fn native_collapsed_combo_handoff_paints_the_selected_label() {
+        let _canvas = crate::canvas::Startup::new().unwrap();
+        unsafe {
+            let frame = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP,
+                0, 0, 360, 140, None, None, None, None,
+            ).unwrap();
+            let combo = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("COMBOBOX"), None,
+                WS_CHILD | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32),
+                0, 0, 270, 110, Some(frame), Some(HMENU(SETTINGS_LANG as usize as _)), None, None,
+            ).unwrap();
+            fill_settings_combo(frame, SETTINGS_LANG, 2);
+            let mut bounds = RECT::default();
+            GetClientRect(combo, &mut bounds).unwrap();
+            let dc = GetDC(None);
+            let raster = crate::reader::Surface::new(dc, bounds.right, bounds.bottom).unwrap();
+            fill(raster.dc, bounds, COLORREF(0x00ff00ff));
+            let item = DRAWITEMSTRUCT {
+                CtlType: ODT_COMBOBOX, CtlID: SETTINGS_LANG.into(), itemID: 2,
+                itemAction: ODA_DRAWENTIRE, itemState: ODS_COMBOBOXEDIT,
+                hwndItem: combo, hDC: raster.dc, rcItem: bounds, itemData: 0,
+            };
+            assert_eq!(settings_proc(
+                frame, WM_DRAWITEM, WPARAM(SETTINGS_LANG.into()), LPARAM((&raw const item) as isize),
+            ), 1);
+            let has_label = (3..bounds.bottom - 3).any(|y| (12..100).any(|x| {
+                let rgb = GetPixel(raster.dc, x, y).0;
+                rgb != u32::MAX && rgb & 0xff > 150 && (rgb >> 8) & 0xff > 150 && (rgb >> 16) & 0xff > 130
+            }));
+            drop(raster);
+            ReleaseDC(None, dc);
+            DestroyWindow(frame).unwrap();
+            assert!(has_label, "native combo selection repaint erased its label");
+        }
     }
 }

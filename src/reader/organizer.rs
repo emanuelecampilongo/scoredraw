@@ -47,43 +47,30 @@ impl OrganizerLayout {
         let mut apply=rect(close.left-apply_width-gap,close.top,apply_width,h);
         let title=RECT{left,right:if narrow{close.left-gap}else{apply.left-gap},top:close.top,bottom:close.bottom};
         let mut buttons=vec![(Action::Cancel,close)];
-        // Editing functions stay together; history is a separate, compact group
-        // aligned to the right instead of distributing six oversized buttons.
-        let mut history_divider=None;
-        let bottom=if width>=px(700) {
+        // A compact, adjacent icon-only history group, separated by a rule.
+        let (bottom,history_divider)=if width>=px(570) {
             let mut x=left;
             for (action,w) in [(Action::Add,105),(Action::Rotate,121),(Action::Duplicate,111),(Action::Delete,106)] {
                 let bw=px(w);buttons.push((action,rect(x,y,bw,h)));x+=bw+gap;
             }
-            let undo=rect(right-px(210)-gap,y,px(102),h);
-            let redo=rect(right-px(102),y,px(102),h);
-            history_divider=Some(rect(undo.left-px(11),y+px(6),px(1),h-px(12)));
-            buttons.extend([(Action::Undo,undo),(Action::Redo,redo)]);
-            y+h
-        }else if width>=px(500){
-            let bw=(width-3*gap)/4;
-            for (i,action) in [Action::Add,Action::Rotate,Action::Duplicate,Action::Delete].into_iter().enumerate(){
-                buttons.push((action,rect(left+i as i32*(bw+gap),y,bw,h)));
-            }
-            let second=y+h+gap;
-            buttons.extend([(Action::Undo,rect(right-px(210)-gap,second,px(102),h)),
-                (Action::Redo,rect(right-px(102),second,px(102),h))]);
-            second+h
+            let history=x+px(11);
+            buttons.extend([(Action::Undo,rect(history,y,h,h)),(Action::Redo,rect(history+h+gap,y,h,h))]);
+            (y+h,Some(rect(x+px(2),y+px(6),px(1),h-px(12))))
         }else{
-            // The first two columns are mutations; the third is history.
-            let bw=(width-3*gap)/3;
-            for (col,actions) in [[Action::Add,Action::Duplicate],[Action::Rotate,Action::Delete],[Action::Undo,Action::Redo]].into_iter().enumerate(){
-                let x=left+col as i32*(bw+gap)+if col==2{gap}else{0};
+            // On narrow layouts keep the icons right beside the two editing columns.
+            let bw=((width-h-4*gap)/2).min(px(145)).max(1);
+            for (col,actions) in [[Action::Add,Action::Duplicate],[Action::Rotate,Action::Delete]].into_iter().enumerate(){
+                let x=left+col as i32*(bw+gap);
                 for (row,action) in actions.into_iter().enumerate(){
                     buttons.push((action,rect(x,y+row as i32*(h+gap),bw,h)));
                 }
             }
-            history_divider=Some(rect(left+2*(bw+gap)+gap/2,y+px(6),px(1),2*h+gap-px(12)));
-            y+2*h+gap
+            let end=left+2*bw+gap;
+            let history=end+3*gap;
+            buttons.extend([(Action::Undo,rect(history,y,h,h)),(Action::Redo,rect(history,y+h+gap,h,h))]);
+            (y+2*h+gap,Some(rect(end+gap+gap/2,y+px(6),px(1),2*h+gap-px(12))))
         };
-        let mut summary=if width>=px(500)&&width<px(700) {
-            rect(left,bottom-h,(width-px(210)-2*gap).max(1),h)
-        }else{rect(left,bottom+px(5),width,px(31))};
+        let mut summary=rect(left,bottom+px(5),width,px(31));
         if narrow {
             apply=rect(right-apply_width,bottom+px(5),apply_width,h);
             summary.right=apply.left-gap;summary.bottom=apply.bottom;
@@ -336,7 +323,7 @@ impl Reader {
                     else if enabled {if hot||active{blend_color(SURFACE,ACCENT,24)}else{SURFACE}}else{PANEL};
                 rounded(dc,*bounds,background,px(19));
                 // On narrow windows, direction labels remain legible as concise 90° labels.
-                let label=if *action==Action::Cancel{""}else{action.label()};
+                let label=if matches!(*action,Action::Cancel|Action::Undo|Action::Redo){""}else{action.label()};
                 let icon_only=label.is_empty()||bounds.right-bounds.left<px(90);
                 let icon_bounds=if icon_only{*bounds}else{RECT{right:bounds.left+px(33),..*bounds}};
                 icons::draw(dc,action.glyph(),icon_bounds,px(20)as f32,color);
@@ -550,6 +537,14 @@ pub(crate) fn apply_dialog(hwnd:HWND,state:&RefCell<Reader>){
             let l=Layout{client:viewport,viewport,strip:None,scale,dpi:scale};
             let a=OrganizerLayout::new(&l);
             assert!(a.title.right>a.title.left&&a.summary.right>a.summary.left);
+            let undo=a.buttons.iter().find(|(action,_)|*action==Action::Undo).unwrap().1;
+            let redo=a.buttons.iter().find(|(action,_)|*action==Action::Redo).unwrap().1;
+            let last_edit=a.buttons.iter().filter(|(action,_)|matches!(action,Action::Add|Action::Rotate|Action::Duplicate|Action::Delete))
+                .map(|(_,r)|r.right).max().unwrap();
+            let divider=a.history_divider.unwrap();
+            assert!(undo.right-undo.left==l.px(40)&&redo.right-redo.left==l.px(40));
+            assert!(last_edit<divider.left && divider.right<undo.left&&undo.left-last_edit<=l.px(21));
+            assert!(undo.top==redo.top||undo.left==redo.left);
             for(i,(_,r))in a.buttons.iter().enumerate(){
                 assert!(r.left>=0&&r.right<=viewport.right&&r.bottom<a.grid.list.top);
                 assert!(intersect(*r,a.title).is_none()&&intersect(*r,a.summary).is_none(),"overlap at {width} {scale}");

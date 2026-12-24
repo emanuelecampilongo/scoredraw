@@ -2795,9 +2795,13 @@ impl Reader {
                 canvas.ellipse(rect, canvas::argb(fill, 255), canvas::argb(border, 255), width);
             };
             let shadowed_disc = |rect, fill, border, width| {
-                for (spread, alpha) in crate::radial::SHADOW_LAYERS {
-                    canvas.ellipse(crate::radial::shadow_rect(rect, scale, spread),
-                        canvas::argb(COLORREF(0), alpha), 0, 0.0);
+                let outer = crate::radial::shadow_rect(rect, scale, crate::radial::SHADOW_SPREAD);
+                let ratio = (rect.right - rect.left) as f32 / (outer.right - outer.left).max(1) as f32;
+                if !canvas.soft_shadow(outer, ratio) {
+                    for (spread, alpha) in crate::radial::SHADOW_LAYERS {
+                        canvas.ellipse(crate::radial::shadow_rect(rect, scale, spread),
+                            canvas::argb(COLORREF(0), alpha), 0, 0.0);
+                    }
                 }
                 disc(rect, fill, border, width);
             };
@@ -3861,6 +3865,24 @@ pub(crate) fn choose_files(hwnd: HWND, multiple: bool) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gdi_radial_shadow_fades_smoothly_to_the_background() {
+        let _drawing = canvas::Startup::new().unwrap();
+        let screen = unsafe { GetDC(None) };
+        let frame = Surface::new_pixels(screen, 144, 144).unwrap();
+        unsafe { ReleaseDC(None, screen); }
+        let bounds = RECT { right: 144, bottom: 144, ..Default::default() };
+        fill(frame.dc, bounds, COLORREF(0xffffff));
+        let canvas = Canvas::new(frame.dc).unwrap();
+        assert!(canvas.soft_shadow(RECT { left: 32, top: 32, right: 112, bottom: 112 }, 0.75));
+        drop(canvas);
+        unsafe { GdiFlush(); }
+        let samples: Vec<_> = (102..=113).map(|x| unsafe { GetPixel(frame.dc, x, 72).0 & 255 }).collect();
+        assert!(samples[0] < 235 && *samples.last().unwrap() == 255, "{:?}", samples);
+        assert!(samples.windows(2).all(|pair| pair[0] <= pair[1]), "{:?}", samples);
+        assert!(samples.windows(2).filter(|pair| pair[0] != pair[1]).count() >= 7, "{:?}", samples);
+    }
 
     #[test]
     #[ignore = "native visual preview"]

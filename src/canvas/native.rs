@@ -36,6 +36,7 @@ pub(crate) struct Context {
     stroke: ID2D1StrokeStyle,
     layer: ID2D1Layer,
     formats: RefCell<HashMap<(i32, bool), IDWriteTextFormat>>,
+    shadow_brushes: RefCell<HashMap<u8, ID2D1RadialGradientBrush>>,
 }
 
 impl Context {
@@ -51,7 +52,7 @@ impl Context {
                 miterLimit: 10.0,
                 ..Default::default()
             }, None)?;
-            Ok(Rc::new(Self { target, factory, write, brush, stroke, layer, formats: RefCell::default() }))
+            Ok(Rc::new(Self { target, factory, write, brush, stroke, layer, formats: RefCell::default(), shadow_brushes: RefCell::default() }))
         }
     }
 
@@ -98,6 +99,39 @@ impl Context {
                 rect: rect(bounds), radiusX: radius, radiusY: radius,
             }, &self.brush);
         }
+    }
+
+    pub(super) fn soft_shadow(&self, bounds: RECT, inner: f32) -> bool {
+        let r = rect(bounds);
+        let shape = D2D1_ELLIPSE {
+            point: Vector2 { X: (r.left + r.right) / 2.0, Y: (r.top + r.bottom) / 2.0 },
+            radiusX: (r.right - r.left) / 2.0,
+            radiusY: (r.bottom - r.top) / 2.0,
+        };
+        if shape.radiusX <= 0.0 || shape.radiusY <= 0.0 { return true; }
+        // Bucket only the ratio, not the position or size. At most 64 GPU
+        // brushes exist per render target; moving the menu creates no brushes.
+        let key = (inner.clamp(0.0, 0.98) * 64.0).round() as u8;
+        let mut brushes = self.shadow_brushes.borrow_mut();
+        unsafe {
+            if let std::collections::hash_map::Entry::Vacant(slot) = brushes.entry(key) {
+                let stops = super::shadow_profile(f32::from(key) / 64.0).map(|(position, alpha)|
+                    D2D1_GRADIENT_STOP { position, color: color(argb(COLORREF(0), alpha)) });
+                let Ok(collection) = self.target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return false; };
+                let properties = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: shape.point, gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+                    radiusX: shape.radiusX, radiusY: shape.radiusY,
+                };
+                let Ok(brush) = self.target.CreateRadialGradientBrush(&properties, None, &collection) else { return false; };
+                slot.insert(brush);
+            }
+            let brush = &brushes[&key];
+            brush.SetCenter(shape.point);
+            brush.SetRadiusX(shape.radiusX);
+            brush.SetRadiusY(shape.radiusY);
+            self.target.FillEllipse(&shape, brush);
+        }
+        true
     }
 
     pub(super) fn ellipse(&self, bounds: RECT, fill: u32, outline: u32, width: f32) {
@@ -278,6 +312,37 @@ mod tests {
         Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
         Gdi::{GetDC, GetPixel, ReleaseDC},
     };
+
+    #[test]
+    fn native_radial_shadow_fades_continuously_and_reuses_brush() {
+        let _startup = canvas::Startup::new().unwrap();
+        let bounds = RECT { right: 144, bottom: 144, ..Default::default() };
+        unsafe {
+            let screen = GetDC(None);
+            let buffer = Surface::new(screen, 144, 144).unwrap();
+            ReleaseDC(None, screen);
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+            let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                dpiX: 96.0, dpiY: 96.0, ..Default::default()
+            }).unwrap();
+            target.BindDC(buffer.dc, &bounds).unwrap();
+            use windows::core::Interface;
+            let context = Context::new(target.cast().unwrap(), factory).unwrap();
+            let shadow = RECT { left: 32, top: 32, right: 112, bottom: 112 };
+            target.BeginDraw();
+            target.Clear(Some(&color(0xffffffff)));
+            assert!(context.soft_shadow(shadow, 0.75));
+            assert!(context.soft_shadow(RECT { left: 2, top: 2, right: 22, bottom: 22 }, 0.75));
+            assert_eq!(context.shadow_brushes.borrow().len(), 1);
+            target.EndDraw(None, None).unwrap();
+            let samples: Vec<_> = (102..=113).map(|x| GetPixel(buffer.dc, x, 72).0 & 255).collect();
+            assert!(samples[0] < 235 && *samples.last().unwrap() == 255, "{:?}", samples);
+            assert!(samples.windows(2).all(|pair| pair[0] <= pair[1]), "{:?}", samples);
+            assert!(samples.windows(2).filter(|pair| pair[0] != pair[1]).count() >= 7, "{:?}", samples);
+        }
+    }
 
     #[test]
     fn native_canvas_draws_geometry_transparency_and_text() {

@@ -36,6 +36,15 @@ impl Drop for Startup {
     }
 }
 
+/// A continuous radial alpha profile. The visible halo starts at the disc
+/// edge, drops gently, and reaches zero at the outer boundary.
+pub(crate) fn shadow_profile(inner: f32) -> [(f32, u8); 6] {
+    let edge = inner.clamp(0.0, 0.98);
+    let at = |t: f32| edge + (1.0 - edge) * t;
+    [(0.0, 38), (edge, 35), (at(0.23), 25), (at(0.48), 14),
+        (at(0.73), 5), (1.0, 0)]
+}
+
 pub struct Canvas(
     *mut GpGraphics,
     Option<std::rc::Rc<native::Context>>,
@@ -168,6 +177,29 @@ impl Canvas {
         self.brush(color, |brush| unsafe {
             GdipFillRectangle(self.0, brush, x, y, w, h);
         });
+    }
+
+    /// Draw a true radial gradient without allocating an offscreen bitmap.
+    /// Direct2D retains reusable brushes; GDI+ uses its native path gradient.
+    pub(crate) fn soft_shadow(&self, rect: RECT, inner: f32) -> bool {
+        if let Some(context) = &self.1 { return context.soft_shadow(rect, inner); }
+        let (x, y) = (rect.left as f32, rect.top as f32);
+        let (w, h) = ((rect.right - rect.left) as f32, (rect.bottom - rect.top) as f32);
+        if w <= 0.0 || h <= 0.0 { return true; }
+        let Some(path) = Path::new() else { return false; };
+        unsafe {
+            if GdipAddPathEllipse(path.0, x, y, w, h) != gdi::Ok { return false; }
+            let mut brush = null_mut();
+            if GdipCreatePathGradientFromPath(path.0, &mut brush) != gdi::Ok { return false; }
+            let profile = shadow_profile(inner);
+            // GDI+ positions run boundary to center, opposite to Direct2D.
+            let positions = std::array::from_fn::<_, 6, _>(|i| 1.0 - profile[5 - i].0);
+            let colors = std::array::from_fn::<_, 6, _>(|i| argb(COLORREF(0), profile[5 - i].1));
+            let success = GdipSetPathGradientPresetBlend(brush, colors.as_ptr(), positions.as_ptr(), 6) == gdi::Ok
+                && GdipFillEllipse(self.0, brush.cast(), x, y, w, h) == gdi::Ok;
+            GdipDeleteBrush(brush.cast());
+            success
+        }
     }
 
     pub fn ellipse(&self, rect: RECT, fill: u32, outline: u32, width: f32) {

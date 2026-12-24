@@ -80,12 +80,18 @@ const STUDIO: [Command; 8] = [
 ];
 
 const SHAPES: [Command; 2] = [Command::Tool(Tool::Rectangle), Command::Back];
-const OPEN_SPAN: f32 = 168.0;
-const HUB_MARGIN: f32 = 35.0;
-// A small, bounded set of alpha ellipses avoids an offscreen blur allocation
-// on every animation frame. Keep outer bounds and damage in sync with them.
+// Reserve the peak fan extent, including options badges and the shadow.
+// At the settled endpoint the ring and buttons keep their existing dimensions.
+const OPEN_SPAN: f32 = 179.0;
+const FAN_SPRING: f32 = 1.3;
+const FAN_DURATION: f32 = 0.20;
+const MAX_FLING_SPEED: f32 = 5600.0;
+const HUB_MARGIN: f32 = 37.0;
+// Keep the full gradient and compatibility fallback inside the damage bounds.
+pub(crate) const SHADOW_SPREAD: f32 = 10.0;
+// Compatibility fallback only if a native gradient brush cannot be created.
 pub(crate) const SHADOW_LAYERS: [(f32, u8); 5] =
-    [(9.0, 3), (7.0, 5), (5.0, 7), (3.0, 10), (1.0, 12)];
+    [(10.0, 3), (7.0, 5), (5.0, 7), (3.0, 10), (1.0, 12)];
 
 pub(crate) fn shadow_rect(rect: RECT, scale: f32, spread: f32) -> RECT {
     let spread = (spread * scale).ceil() as i32;
@@ -99,7 +105,7 @@ pub(crate) fn shadow_rect(rect: RECT, scale: f32, spread: f32) -> RECT {
 }
 
 pub(crate) fn paint_bounds(rect: RECT, scale: f32) -> RECT {
-    let shadow = shadow_rect(rect, scale, SHADOW_LAYERS[0].0);
+    let shadow = shadow_rect(rect, scale, SHADOW_SPREAD);
     RECT {
         left: rect.left.min(shadow.left) - 1,
         top: rect.top.min(shadow.top) - 1,
@@ -155,7 +161,7 @@ fn connector_dots(hub: RECT, item: RECT, scale: f32) -> Option<([(f32, f32, f32)
     let alpha = (f32::from(CONNECTOR_ALPHA) * smoothstep((gap / scale - 28.0) / 26.0)).round() as u8;
     (alpha > 0).then_some((points, alpha))
 }
-const RESTITUTION: f32 = 0.68;
+const RESTITUTION: f32 = 0.84;
 
 #[derive(Default)]
 enum Group {
@@ -211,11 +217,14 @@ impl Radial {
     }
 
     fn margin(&self, scale: f32) -> f32 {
-        (HUB_MARGIN + (OPEN_SPAN - HUB_MARGIN) * self.expansion()) * scale
+        (HUB_MARGIN + (OPEN_SPAN - HUB_MARGIN) * self.expansion().min(1.0)) * scale
     }
 
     fn expansion(&self) -> f32 {
-        1.0 - (1.0 - self.progress).powi(3)
+        // A bounded ease-out-back (about 6% overshoot). On closing, reversing
+        // this same curve provides a brief outward anticipation before collapse.
+        let p = self.progress.clamp(0.0, 1.0) - 1.0;
+        1.0 + (FAN_SPRING + 1.0) * p.powi(3) + FAN_SPRING * p.powi(2)
     }
 
     fn center(&self, viewport: RECT, scale: f32) -> (f32, f32) {
@@ -381,7 +390,7 @@ impl Radial {
         if grab.drag {
             let gain = (-8.0 * grab.stamp.elapsed().as_secs_f32()).exp();
             let speed = grab.velocity.0.hypot(grab.velocity.1).max(1.0);
-            let factor = gain * (4100.0 * scale / speed).min(1.0);
+            let factor = gain * (MAX_FLING_SPEED * scale / speed).min(1.0);
             let velocity = mul(grab.velocity, factor);
             self.velocity = grab.contact.map_or(velocity, |normal| reflect(velocity, normal));
             self.frame = Some(Instant::now());
@@ -502,7 +511,7 @@ impl Radial {
             self.group_progress = (self.group_progress - dt / 0.115).max(0.0);
         }
         let direction = if self.open { 1.0 } else { -1.0 };
-        self.progress = (self.progress + direction * dt / 0.18).clamp(0.0, 1.0);
+        self.progress = (self.progress + direction * dt / FAN_DURATION).clamp(0.0, 1.0);
         let radius = self.margin(scale) + 1.0;
         let changing = self.progress != previous || scale != previous_scale || self.group_progress != old_group_progress;
 
@@ -734,6 +743,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn elastic_open_and_close_have_bounded_overshoot_and_exact_endpoints() {
+        let viewport = RECT { right: 900, bottom: 700, ..Default::default() };
+        let mut radial = Radial { anchor: Some((0.5, 0.5)), open: true, ..Default::default() };
+        assert!(radial.expansion().abs() < 0.00001);
+        let mut peak: f32 = 0.0;
+        for _ in 0..15 {
+            radial.reset_frame_time(); radial.tick(viewport, 1.0, &[]);
+            peak = peak.max(radial.expansion());
+        }
+        assert!((1.05..1.07).contains(&peak));
+        assert_eq!(radial.expansion(), 1.0);
+        radial.open = false;
+        let mut closing_peak: f32 = 0.0;
+        for _ in 0..15 {
+            radial.reset_frame_time(); radial.tick(viewport, 1.0, &[]);
+            closing_peak = closing_peak.max(radial.expansion());
+        }
+        assert!((1.05..1.07).contains(&closing_peak));
+        assert!(radial.expansion().abs() < 0.00001);
+        assert!(radial.items(viewport, 1.0).next().is_none());
+    }
+
+    #[test]
+    fn elastic_fan_peak_stays_inside_minimum_viewport_and_collision_margin() {
+        for requested_scale in [0.75, 1.0, 1.5, 2.0, 3.0] {
+            let viewport = RECT { right: 360, bottom: 340, ..Default::default() };
+            let scale = Radial::fit_scale(viewport, requested_scale);
+            let mut radial = Radial { anchor: Some((0.5, 0.5)), open: true, ..Default::default() };
+            let center = radial.center(viewport, scale);
+            for step in 0..=100 {
+                radial.progress = step as f32 / 100.0;
+                let b = radial.footprint(viewport, scale);
+                assert!(b.left >= viewport.left && b.top >= viewport.top && b.right <= viewport.right && b.bottom <= viewport.bottom,
+                    "clipped at progress {}: {:?}", radial.progress, b);
+                let radius = radial.margin(scale) + 1.0;
+                assert!((center.0 - b.left as f32).max(b.right as f32 - center.0) <= radius + 1.0);
+                assert!((center.1 - b.top as f32).max(b.bottom as f32 - center.1) <= radius + 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn launch_speed_is_bounded_and_rebound_keeps_more_normal_momentum() {
+        let viewport = RECT { right: 900, bottom: 700, ..Default::default() };
+        let mut radial = Radial { anchor: Some((0.5, 0.5)), ..Default::default() };
+        let hub = radial.hub(viewport, 1.0);
+        let point = POINT { x: (hub.left + hub.right) / 2, y: (hub.top + hub.bottom) / 2 };
+        assert!(radial.begin(viewport, 1.0, 1, point));
+        {
+            let grab = radial.grab.as_mut().unwrap();
+            grab.drag = true;
+            grab.velocity = (100000.0, 100000.0);
+            grab.stamp = Instant::now();
+        }
+        radial.finish(viewport, 1.0, 1, point);
+        assert!(length(radial.velocity) > 5400.0 && length(radial.velocity) <= MAX_FLING_SPEED + 0.01);
+        let bounced = reflect((-1000.0, 200.0), (1.0, 0.0));
+        assert!((bounced.0 - 840.0).abs() < 0.01 && bounced.1 == 200.0);
+        // Stress the maximum-speed path with slow frames and several rebounds.
+        for _ in 0..120 {
+            radial.frame = Some(Instant::now() - std::time::Duration::from_millis(50));
+            radial.tick(viewport, 1.0, &[]);
+            let b = radial.footprint(viewport, 1.0);
+            assert!(b.left >= 0 && b.top >= 0 && b.right <= viewport.right && b.bottom <= viewport.bottom);
+        }
+        assert!(length(radial.velocity) < 7.0);
+    }
+
+    #[test]
     fn connector_dots_are_uniform_evenly_spaced_and_not_hit_targets() {
         let viewport = RECT { right: 1800, bottom: 1400, ..Default::default() };
         for scale in [0.75, 1.0, 1.5, 2.0, 3.0] {
@@ -845,7 +923,7 @@ mod tests {
             let radial = Radial { anchor: Some((0.5, 0.5)), ..Radial::default() };
             let hub = radial.hub(viewport, scale);
             let damage = radial.footprint(viewport, scale);
-            let outer = shadow_rect(hub, scale, SHADOW_LAYERS[0].0);
+            let outer = shadow_rect(hub, scale, SHADOW_SPREAD);
             assert!(damage.left < outer.left && damage.right > outer.right);
             assert!(damage.top < outer.top && damage.bottom > outer.bottom);
             let shadow_only = POINT { x: (hub.left + hub.right) / 2, y: hub.bottom + 1 };
@@ -860,7 +938,7 @@ mod tests {
         let panel = RECT { left: 340, top: 100, right: 440, bottom: 350 };
         let mut radial = Radial {
             anchor: Some((300.0 / 900.0, 0.4)),
-            velocity: (4100.0, 0.0),
+            velocity: (MAX_FLING_SPEED, 0.0),
             frame: Some(Instant::now() - std::time::Duration::from_millis(48)),
             ..Radial::default()
         };

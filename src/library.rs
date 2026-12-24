@@ -45,7 +45,7 @@ pub fn show(owner: HWND, store: &Store, lists: Vec<Setlist>, open: Vec<String>, 
         contact: None,
         hovered_action: None,
         drag_offsets: Vec::new(),
-        drag_buffer: None,
+        score_buffer: None,
         drag_autoscroll: None,
     });
     let list = |id, rect| Control {
@@ -97,7 +97,7 @@ struct Library {
     contact: Option<RowContact>,
     hovered_action: Option<(usize, u16)>,
     drag_offsets: Vec<f32>,
-    drag_buffer: Option<Surface>,
+    score_buffer: Option<(Surface, i32, i32)>,
     drag_autoscroll: Option<Instant>,
 }
 
@@ -196,7 +196,7 @@ impl Library {
             (Some(_), 1) => tr!("1 brano", "1 score").into(),
             (Some(_), count) => trf!("{count} brani", "{count} scores"),
         };
-        dialog::set_value(hwnd, STATUS, &label);
+        set_status(hwnd, &label);
     }
 
     fn command(&mut self, hwnd: HWND, id: u16, notification: u16) -> Result<(), String> {
@@ -415,44 +415,39 @@ impl Library {
         );
     }
 
-    fn paint_drag(&mut self, hwnd: HWND, control: HWND, from: usize, top: i32) {
-        let mut paint = PAINTSTRUCT::default();
-        let mut bounds = RECT::default();
+    // One complete buffered paint path for idle, hover and drag. Native
+    // partial row redraws cannot clear a floating row in the empty area.
+    fn paint_scores(&mut self, hwnd: HWND, control: HWND, dc: HDC) {
         unsafe {
-            let dc = BeginPaint(control, &mut paint);
-            let _ = GetClientRect(control, &mut bounds);
-            if self.drag_buffer.is_none() {
-                self.drag_buffer = Surface::new(dc, bounds.right, bounds.bottom);
+            let mut bounds = RECT::default();
+            if dc.is_invalid() || GetClientRect(control, &mut bounds).is_err() { return; }
+            let width = bounds.right - bounds.left;
+            let height = bounds.bottom - bounds.top;
+            if width <= 0 || height <= 0 { return; }
+            if self.score_buffer.as_ref().is_none_or(|(_, w, h)| *w != width || *h != height) {
+                self.score_buffer = Surface::new(dc, width, height).map(|buffer| (buffer, width, height));
             }
-            let target = self.drag_buffer.as_ref().map_or(dc, |buffer| buffer.dc);
+            let target = self.score_buffer.as_ref().map_or(dc, |(buffer, _, _)| buffer.dc);
             let first = SendMessageW(control, LB_GETTOPINDEX, None, None).0.max(0) as usize;
-            let height = SendMessageW(control, LB_GETITEMHEIGHT, Some(WPARAM(0)), None).0.max(1) as i32;
+            let row_height = SendMessageW(control, LB_GETITEMHEIGHT, Some(WPARAM(0)), None).0.max(1) as i32;
+            let selected = usize::try_from(SendMessageW(control, LB_GETCURSEL, None, None).0).ok();
+            let focused = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == control
+                && SendMessageW(control, WM_QUERYUISTATE, None, None).0 & UISF_HIDEFOCUS as isize == 0;
             fill(target, bounds, PANEL);
-            let draw = |index: usize, y: i32| {
+            for (index, y) in score_row_positions(self.scores().len(), first, row_height, height,
+                self.contact, &self.drag_offsets) {
+                let mut flags = if selected == Some(index) { ODS_SELECTED } else { Default::default() };
+                if focused && selected == Some(index) { flags |= ODS_FOCUS; }
                 let item = DRAWITEMSTRUCT {
-                    CtlID: u32::from(SCORES),
-                    itemID: index as u32,
-                    itemState: if index == from { ODS_SELECTED } else { Default::default() },
-                    hDC: target,
-                    rcItem: RECT { top: y, bottom: y + height, ..bounds },
+                    CtlID: u32::from(SCORES), itemID: index as u32, itemState: flags,
+                    hDC: target, rcItem: RECT { top: y, bottom: y + row_height, ..bounds },
                     ..Default::default()
                 };
                 self.draw_row(hwnd, &item);
-            };
-            let last = first + (bounds.bottom / height + 3) as usize;
-            for index in first.saturating_sub(1)..last.min(self.scores().len()) {
-                if index != from {
-                    let shift = self.drag_offsets.get(index).copied().unwrap_or(0.0);
-                    let y = ((index as f32 - first as f32 + shift) * height as f32).round() as i32;
-                    draw(index, y);
-                }
             }
-            draw(from, top.clamp(0, (bounds.bottom - height).max(0)));
-            if let Some(buffer) = &self.drag_buffer {
-                let rect = paint.rcPaint;
-                buffer.copy_to(dc, rect, rect.left, rect.top);
+            if let Some((buffer, _, _)) = &self.score_buffer {
+                buffer.copy_to(dc, bounds, bounds.left, bounds.top);
             }
-            let _ = EndPaint(control, &paint);
         }
     }
 
@@ -535,6 +530,44 @@ impl Library {
     }
 }
 
+fn max_score_top(count: usize, height: i32, bottom: i32) -> usize {
+    count.saturating_sub((bottom / height.max(1)).max(1) as usize)
+}
+
+fn score_row_positions(count: usize, first: usize, height: i32, bottom: i32,
+    contact: Option<RowContact>, offsets: &[f32]) -> Vec<(usize, i32)> {
+    let drag = match contact {
+        Some(RowContact::Drag { from, grab_y, y, .. }) if from < count => Some((from, y - grab_y)),
+        _ => None,
+    };
+    let mut positions = Vec::new();
+    let start = if drag.is_some() { first.saturating_sub(1) } else { first };
+    let last = first.saturating_add((bottom / height.max(1) + 3) as usize).min(count);
+    for index in start..last {
+        if drag.is_some_and(|(from, _)| from == index) { continue; }
+        let shift = if drag.is_some() { offsets.get(index).copied().unwrap_or(0.0) } else { 0.0 };
+        let y = ((index as f32 - first as f32 + shift) * height as f32).round() as i32;
+        if y < bottom && y + height > 0 { positions.push((index, y)); }
+    }
+    if let Some((from, top)) = drag { positions.push((from, top.clamp(0, (bottom - height).max(0)))); }
+    positions
+}
+
+fn set_status(hwnd: HWND, label: &str) {
+    if dialog::value(hwnd, STATUS) != label { dialog::set_value(hwnd, STATUS, label); }
+}
+
+fn clear_score_contact(state: &mut Library, control: HWND) -> Option<RowContact> {
+    let contact = state.contact.take();
+    state.drag_offsets.clear();
+    state.drag_autoscroll = None;
+    unsafe {
+        let _ = KillTimer(Some(control), DRAG_TIMER);
+        let _ = InvalidateRect(Some(control), None, false);
+    }
+    contact
+}
+
 fn show_list(hwnd: HWND, id: u16, visible: bool) {
     if let Ok(control) = unsafe { GetDlgItem(Some(hwnd), i32::from(id)) } {
         let _ = unsafe { ShowWindow(control, if visible { SW_SHOW } else { SW_HIDE }) };
@@ -575,6 +608,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         if msg == WM_DRAWITEM {
             let item = &*(lp.0 as *const DRAWITEMSTRUCT);
+            // Synchronous native selection changes may request drawing
+            // while Library is borrowed. Queue the frame instead.
+            if item.CtlType == ODT_LISTBOX && item.CtlID == u32::from(SCORES) {
+                let _ = InvalidateRect(Some(item.hwndItem), None, false);
+                return 1;
+            }
             if item.CtlType == ODT_BUTTON {
                 return isize::from(draw_toolbar_button(hwnd, item));
             }
@@ -680,7 +719,7 @@ fn update_score_action_hover(
 ) {
     if state.hovered_action == next { return; }
     let old = std::mem::replace(&mut state.hovered_action, next);
-    for (index, _) in old.into_iter().chain(next) {
+    for (index, _) in old.into_iter().chain(next.filter(|(index, _)| old.is_none_or(|(previous, _)| previous != *index))) {
         let mut row = RECT::default();
         let result = unsafe {
             SendMessageW(control, LB_GETITEMRECT, Some(WPARAM(index)), Some(LPARAM((&mut row as *mut RECT) as isize)))
@@ -710,11 +749,16 @@ fn row_action(bounds: RECT, dpi: u32, point: POINT, entry: &ScoreEntry) -> Optio
         .find_map(|(action, slot)| inside(row_action_rect(row_body(bounds, dpi), dpi, slot), point).then_some(action))
 }
 
+fn reorder_entries(entries: &mut [ScoreEntry], from: usize, to: usize) {
+    if from >= entries.len() || to >= entries.len() { return; }
+    if from < to { entries[from..=to].rotate_left(1); }
+    else if from > to { entries[to..=from].rotate_right(1); }
+}
+
 fn move_score(state: &mut Library, hwnd: HWND, from: usize, to: usize) -> Result<(), String> {
     if let Some(index) = state.list && from != to && from < state.scores().len() && to < state.scores().len() {
         let mut list = state.lists[index].clone();
-        let entry = list.scores.remove(from);
-        list.scores.insert(to, entry);
+        reorder_entries(&mut list.scores, from, to);
         state.update(hwnd, index, list, Some(to))?;
     }
     Ok(())
@@ -733,17 +777,21 @@ fn advance_drag(state: &mut Library, control: HWND, point: POINT, dpi: u32, coun
                     {
                         state.drag_autoscroll = Some(Instant::now());
                         let top = SendMessageW(control, LB_GETTOPINDEX, None, None).0.max(0);
+                        let row_height = SendMessageW(control, LB_GETITEMHEIGHT, Some(WPARAM(0)), None).0.max(1) as i32;
+                        let maximum = max_score_top(count, row_height, client.bottom) as isize;
                         let next = if point.y < threshold {
                             top.saturating_sub(1).max(0)
                         } else if point.y >= client.bottom - threshold {
-                            (top + 1).min(count.saturating_sub(1) as isize)
+                            (top + 1).min(maximum)
                         } else { top };
                         if next != top {
                             SendMessageW(control, LB_SETTOPINDEX, Some(WPARAM(next as usize)), None);
                         }
                     }
                     let within = POINT { y: point.y.clamp(0, (client.bottom - 1).max(0)), ..point };
-                    let to = row_at(control, within, count).map_or(to, |(index, _)| index);
+                    let first = SendMessageW(control, LB_GETTOPINDEX, None, None).0.max(0) as usize;
+                    let height = SendMessageW(control, LB_GETITEMHEIGHT, Some(WPARAM(0)), None).0.max(1) as i32;
+                    let to = if count > 0 { first.saturating_add((within.y / height) as usize).min(count - 1) } else { to };
                     state.contact = Some(RowContact::Drag { from, to, grab_y, y: within.y });
                     if timer {
                         for (index, shift) in state.drag_offsets.iter_mut().enumerate() {
@@ -770,9 +818,8 @@ fn touch_row(state: &mut Library, hwnd: HWND, control: HWND, message: u32, id: u
         if message == WM_POINTERCAPTURECHANGED {
             if state.touch.is_some_and(|touch| touch.id == id) {
                 state.touch = None;
-                state.contact = None;
-                let _ = KillTimer(Some(control), DRAG_TIMER);
-                let _ = InvalidateRect(Some(control), None, false);
+                clear_score_contact(state, control);
+                state.status(hwnd);
                 return Some(Ok(()));
             }
             return None;
@@ -802,7 +849,7 @@ fn touch_row(state: &mut Library, hwnd: HWND, control: HWND, message: u32, id: u
             SendMessageW(control, LB_SETCURSEL, Some(WPARAM(index)), None);
             state.update_controls(hwnd);
             if intent == TouchIntent::Handle {
-                dialog::set_value(hwnd, STATUS, tr!("Trascina per riordinare", "Drag to reorder"));
+                set_status(hwnd, tr!("Trascina per riordinare", "Drag to reorder"));
             }
             let _ = InvalidateRect(Some(control), None, false);
             return Some(Ok(()));
@@ -816,7 +863,6 @@ fn touch_row(state: &mut Library, hwnd: HWND, control: HWND, message: u32, id: u
                     if !matches!(state.contact, Some(RowContact::Drag { .. })) {
                         SetTimer(Some(control), DRAG_TIMER, 16, None);
                         state.drag_offsets = vec![0.0; count];
-                        state.drag_buffer = None;
                         state.drag_autoscroll = Some(Instant::now());
                         state.contact = Some(RowContact::Drag { from: touch.index, to: touch.index, grab_y: touch.grab_y, y: point.y });
                     }
@@ -826,7 +872,10 @@ fn touch_row(state: &mut Library, hwnd: HWND, control: HWND, message: u32, id: u
                     state.contact = None;
                     let row_height = SendMessageW(control, LB_GETITEMHEIGHT, Some(WPARAM(0)), None).0.max(1);
                     let delta = ((touch.origin.y-point.y) as f32 / row_height as f32).round() as isize;
-                    let top = (touch.top+delta).clamp(0, count.saturating_sub(1) as isize);
+                    let mut client = RECT::default();
+                    let _ = GetClientRect(control, &mut client);
+                    let maximum = max_score_top(count, row_height as i32, client.bottom) as isize;
+                    let top = (touch.top+delta).clamp(0, maximum);
                     SendMessageW(control, LB_SETTOPINDEX, Some(WPARAM(top as usize)), None);
                     let _ = InvalidateRect(Some(control), None, false);
                 }
@@ -835,9 +884,8 @@ fn touch_row(state: &mut Library, hwnd: HWND, control: HWND, message: u32, id: u
         }
         if message != WM_POINTERUP { return Some(Ok(())); }
         state.touch = None;
-        let contact = state.contact.take();
-        let _ = KillTimer(Some(control), DRAG_TIMER);
-        let _ = InvalidateRect(Some(control), None, false);
+        let contact = clear_score_contact(state, control);
+        state.status(hwnd);
         match contact {
             Some(RowContact::Action { index, action }) if !touch.moved &&
                 hit().is_some_and(|(row,bounds)| row == index && row_action(bounds,dpi,point,&state.scores()[index])==Some(action)) =>
@@ -860,21 +908,26 @@ unsafe extern "system" fn score_list_proc(
             let _ = windows::Win32::UI::Shell::RemoveWindowSubclass(control, Some(score_list_proc), 1);
             return DefSubclassProc(control, message, wp, lp);
         }
-        if !matches!(message, WM_PAINT | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_CAPTURECHANGED | WM_TIMER | WM_KEYDOWN | WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED) {
+        if message == WM_ERASEBKGND { return LRESULT(1); }
+        if !matches!(message, WM_PAINT | WM_PRINTCLIENT | WM_CANCELMODE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_CAPTURECHANGED | WM_TIMER | WM_KEYDOWN | WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED) {
             return DefSubclassProc(control, message, wp, lp);
         }
         let Ok(hwnd) = GetParent(control) else { return DefSubclassProc(control, message, wp, lp) };
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Library>;
         let Some(cell) = ptr.as_ref() else { return DefSubclassProc(control, message, wp, lp) };
-        let Ok(mut state) = cell.try_borrow_mut() else { return DefSubclassProc(control, message, wp, lp) };
-        if message == WM_PAINT {
-            if let Some(RowContact::Drag { from, grab_y, y, .. }) = state.contact {
-                state.paint_drag(hwnd, control, from, y - grab_y);
-                return LRESULT(0);
+        if matches!(message, WM_PAINT | WM_PRINTCLIENT) {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = if message == WM_PAINT { BeginPaint(control, &mut paint) } else { HDC(wp.0 as _) };
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.paint_scores(hwnd, control, dc);
+            } else {
+                // In nested paints retain the last frame and schedule repaint.
+                let _ = InvalidateRect(Some(control), None, false);
             }
-            drop(state);
-            return DefSubclassProc(control, message, wp, lp);
+            if message == WM_PAINT { let _ = EndPaint(control, &paint); }
+            return LRESULT(0);
         }
+        let Ok(mut state) = cell.try_borrow_mut() else { return DefSubclassProc(control, message, wp, lp) };
         let dpi = GetDpiForWindow(hwnd).max(96);
         let count = state.scores().len();
         if matches!(message, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED) {
@@ -906,7 +959,6 @@ unsafe extern "system" fn score_list_proc(
                     } else if point.x < bounds.left + (44 * dpi / 96) as i32 && count > 1 {
                         SetTimer(Some(control), DRAG_TIMER, 16, None);
                         state.drag_offsets = vec![0.0; count];
-                        state.drag_buffer = None;
                         state.drag_autoscroll = Some(Instant::now());
                         Some(RowContact::Drag { from: index, to: index, grab_y: point.y - bounds.top, y: point.y })
                     } else {
@@ -946,13 +998,14 @@ unsafe extern "system" fn score_list_proc(
                         _ => None,
                     };
                     if let Some(hint) = hint {
-                        dialog::set_value(hwnd, STATUS, hint);
+                        set_status(hwnd, hint);
                     } else {
                         state.status(hwnd);
                     }
                 } else {
                     state.status(hwnd);
                 }
+                if message == WM_TIMER || wp.0 & 1 == 0 { return LRESULT(0); }
                 None
             }
             WM_MOUSELEAVE => {
@@ -960,18 +1013,18 @@ unsafe extern "system" fn score_list_proc(
                 state.status(hwnd);
                 None
             }
-            WM_CAPTURECHANGED => {
-                let _ = KillTimer(Some(control), DRAG_TIMER);
-                if state.contact.take().is_some() {
-                    let _ = InvalidateRect(Some(control), None, false);
-                }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                if message == WM_CANCELMODE { state.touch = None; }
+                clear_score_contact(&mut state, control);
+                state.status(hwnd);
                 None
             }
             WM_LBUTTONUP => {
-                let Some(contact) = state.contact.take() else { return DefSubclassProc(control, message, wp, lp) };
-                let _ = KillTimer(Some(control), DRAG_TIMER);
+                // Recompute the drop target from the final mouse position.
+                advance_drag(&mut state, control, point, dpi, count, false);
+                let Some(contact) = clear_score_contact(&mut state, control) else { return DefSubclassProc(control, message, wp, lp) };
                 let _ = ReleaseCapture();
-                let _ = InvalidateRect(Some(control), None, false);
+                state.status(hwnd);
                 let result = match contact {
                     RowContact::Action { index, action }
                         if hit().is_some_and(|(row, bounds)| row == index && row_action(bounds, dpi, point, &state.scores()[index]) == Some(action)) =>
@@ -1008,6 +1061,37 @@ mod touch_tests {
     fn contact(intent: TouchIntent) -> RowTouch {
         RowTouch { id: 1, index: 0, origin: POINT { x: 10, y: 10 },
             last: POINT { x: 10, y: 10 }, grab_y: 10, top: 0, intent, moved: false }
+    }
+
+    #[test]
+    fn drag_and_release_never_leave_a_duplicate_floating_row() {
+        let drag = Some(RowContact::Drag { from: 1, to: 1, grab_y: 10, y: 318 });
+        assert_eq!(score_row_positions(2, 0, 43, 344, drag, &[0.0, 0.0]), vec![(0, 0), (1, 301)]);
+        assert_eq!(score_row_positions(2, 0, 43, 344, None, &[1.0, -1.0]), vec![(0, 0), (1, 43)]);
+        assert_eq!(max_score_top(2, 43, 344), 0);
+        assert_eq!(max_score_top(10, 43, 344), 2);
+        let down = Some(RowContact::Drag { from: 0, to: 2, grab_y: 10, y: 340 });
+        assert_eq!(score_row_positions(3, 0, 43, 344, down, &[0.0, -1.0, -1.0]), vec![(1, 0), (2, 43), (0, 301)]);
+        assert_eq!(score_row_positions(3, 0, 43, 344, None, &[0.0, -1.0, -1.0]), vec![(0, 0), (1, 43), (2, 86)]);
+    }
+
+    #[test]
+    fn reorder_persists_exact_entries_even_for_matching_titles() {
+        let scratch = crate::data::Scratch::new();
+        let store = Store::at(scratch.0.clone());
+        let mut list = Setlist::new("Test".into());
+        let a = ScoreEntry::with_pdf("one.pdf".into(), Some((1, 2)), "Same title");
+        let b = ScoreEntry::with_pdf("two.pdf".into(), None, "Same title");
+        let c = ScoreEntry::placeholder("Pause".into(), "Rest".into());
+        list.scores = vec![a.clone(), b.clone(), c.clone()];
+        reorder_entries(&mut list.scores, 0, 2);
+        assert_eq!(list.scores, vec![b.clone(), c.clone(), a.clone()]);
+        store.save_setlist(&list).unwrap();
+        assert_eq!(store.setlists().unwrap()[0].scores, list.scores);
+        reorder_entries(&mut list.scores, 2, 0);
+        reorder_entries(&mut list.scores, 1, 1);
+        reorder_entries(&mut list.scores, 1, 99);
+        assert_eq!(list.scores, vec![a, b, c]);
     }
 
     #[test]

@@ -33,7 +33,7 @@ const SCORES_PANEL: [i32; 4] = [137, 37, 277, 167];
 pub fn show(owner: HWND, store: &Store, lists: Vec<Setlist>, open: Vec<String>, active: Option<String>) -> Result<Option<Setlist>, String> {
     let list = active.as_ref().and_then(|id| lists.iter().position(|list| &list.id == id))
         .or_else(|| (!lists.is_empty()).then_some(0));
-    let state = RefCell::new(Library {
+    let state = LibraryHost::new(Library {
         list,
         open,
         touch: None,
@@ -45,7 +45,6 @@ pub fn show(owner: HWND, store: &Store, lists: Vec<Setlist>, open: Vec<String>, 
         contact: None,
         hovered_action: None,
         drag_offsets: Vec::new(),
-        score_buffer: None,
         drag_autoscroll: None,
     });
     let list = |id, rect| Control {
@@ -82,7 +81,67 @@ pub fn show(owner: HWND, store: &Store, lists: Vec<Setlist>, open: Vec<String>, 
         LPARAM((&raw const state) as isize),
     )
     .map_err(|e| e.to_string())?;
-    Ok(state.into_inner().files)
+    Ok(state.data.into_inner().files)
+}
+
+/// A modal child can pump messages while a command holds Library mutably.
+/// Keep the last complete frame independent of that borrow so parent paints
+/// remain finite, and never invalidate again from a paint which cannot draw.
+struct LibraryHost {
+    data: RefCell<Library>,
+    score_buffer: RefCell<Option<(Surface, i32, i32)>>,
+}
+
+impl LibraryHost {
+    fn new(data: Library) -> Self {
+        Self { data: RefCell::new(data), score_buffer: RefCell::new(None) }
+    }
+
+    fn paint_frame(&self, dc: HDC, bounds: RECT, draw: impl FnOnce(&Library, HDC)) {
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
+        if dc.is_invalid() || width <= 0 || height <= 0 { return; }
+        let Ok(mut cache) = self.score_buffer.try_borrow_mut() else { return; };
+        if let Ok(state) = self.data.try_borrow() {
+            if cache.as_ref().is_none_or(|(_, w, h)| *w != width || *h != height) {
+                *cache = Surface::new(dc, width, height).map(|buffer| (buffer, width, height));
+            }
+            let target = cache.as_ref().map_or(dc, |(buffer, _, _)| buffer.dc);
+            draw(&state, target);
+            if let Some((buffer, _, _)) = cache.as_ref() {
+                buffer.copy_to(dc, bounds, bounds.left, bounds.top);
+            }
+        } else if let Some((buffer, w, h)) = cache.as_ref()
+            && *w == width && *h == height {
+            // The parent dialog can be exposed while its modal child is open.
+            // Reuse the complete frame; do not queue another WM_PAINT.
+            buffer.copy_to(dc, bounds, bounds.left, bounds.top);
+        } else {
+            // A modal opened before the first paint (or after a size change).
+            fill(dc, bounds, PANEL);
+        }
+    }
+
+    fn paint_scores(&self, hwnd: HWND, control: HWND, dc: HDC) {
+        unsafe {
+            let mut bounds = RECT::default();
+            if GetClientRect(control, &mut bounds).is_err() { return; }
+            self.paint_frame(dc, bounds, |state, target| {
+                let first = SendMessageW(control, LB_GETTOPINDEX, None, None).0.max(0) as usize;
+                let row_height = SendMessageW(control, LB_GETITEMHEIGHT, Some(WPARAM(0)), None).0.max(1) as i32;
+                let selected = usize::try_from(SendMessageW(control, LB_GETCURSEL, None, None).0).ok();
+                let focused = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == control
+                    && SendMessageW(control, WM_QUERYUISTATE, None, None).0 & UISF_HIDEFOCUS as isize == 0;
+                state.draw_score_frame(hwnd, target, bounds, first, row_height, selected, focused);
+            });
+        }
+    }
+}
+
+fn repaint_scores(hwnd: HWND) {
+    if let Ok(control) = unsafe { GetDlgItem(Some(hwnd), SCORES.into()) } {
+        let _ = unsafe { InvalidateRect(Some(control), None, false) };
+    }
 }
 
 struct Library {
@@ -97,7 +156,6 @@ struct Library {
     contact: Option<RowContact>,
     hovered_action: Option<(usize, u16)>,
     drag_offsets: Vec<f32>,
-    score_buffer: Option<(Surface, i32, i32)>,
     drag_autoscroll: Option<Instant>,
 }
 
@@ -415,31 +473,6 @@ impl Library {
         );
     }
 
-    // One complete buffered paint path for idle, hover and drag. Native
-    // partial row redraws cannot clear a floating row in the empty area.
-    fn paint_scores(&mut self, hwnd: HWND, control: HWND, dc: HDC) {
-        unsafe {
-            let mut bounds = RECT::default();
-            if dc.is_invalid() || GetClientRect(control, &mut bounds).is_err() { return; }
-            let width = bounds.right - bounds.left;
-            let height = bounds.bottom - bounds.top;
-            if width <= 0 || height <= 0 { return; }
-            if self.score_buffer.as_ref().is_none_or(|(_, w, h)| *w != width || *h != height) {
-                self.score_buffer = Surface::new(dc, width, height).map(|buffer| (buffer, width, height));
-            }
-            let target = self.score_buffer.as_ref().map_or(dc, |(buffer, _, _)| buffer.dc);
-            let first = SendMessageW(control, LB_GETTOPINDEX, None, None).0.max(0) as usize;
-            let row_height = SendMessageW(control, LB_GETITEMHEIGHT, Some(WPARAM(0)), None).0.max(1) as i32;
-            let selected = usize::try_from(SendMessageW(control, LB_GETCURSEL, None, None).0).ok();
-            let focused = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == control
-                && SendMessageW(control, WM_QUERYUISTATE, None, None).0 & UISF_HIDEFOCUS as isize == 0;
-            self.draw_score_frame(hwnd, target, bounds, first, row_height, selected, focused);
-            if let Some((buffer, _, _)) = &self.score_buffer {
-                buffer.copy_to(dc, bounds, bounds.left, bounds.top);
-            }
-        }
-    }
-
     fn draw_score_frame(&self, hwnd: HWND, target: HDC, bounds: RECT, first: usize,
         row_height: i32, selected: Option<usize>, focused: bool) {
         fill(target, bounds, PANEL);
@@ -623,9 +656,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return isize::from(draw_toolbar_button(hwnd, item));
             }
         }
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Library>;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const LibraryHost;
         let Some(cell) = ptr.as_ref() else { return 0 };
-        let Ok(mut state) = cell.try_borrow_mut() else {
+        let Ok(mut state) = cell.data.try_borrow_mut() else {
             return 0;
         };
         match msg {
@@ -654,6 +687,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         &error,
                     );
                 }
+                // Restore a fresh frame after returning from any modal command.
+                repaint_scores(hwnd);
             }
             WM_ERASEBKGND => state.draw_backdrop(hwnd, HDC(wp.0 as _)),
             WM_DRAWITEM => {
@@ -918,26 +953,22 @@ unsafe extern "system" fn score_list_proc(
             return DefSubclassProc(control, message, wp, lp);
         }
         let Ok(hwnd) = GetParent(control) else { return DefSubclassProc(control, message, wp, lp) };
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Library>;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const LibraryHost;
         let Some(cell) = ptr.as_ref() else { return DefSubclassProc(control, message, wp, lp) };
         if matches!(message, WM_PAINT | WM_PRINTCLIENT) {
             let mut paint = PAINTSTRUCT::default();
             let dc = if message == WM_PAINT { BeginPaint(control, &mut paint) } else { HDC(wp.0 as _) };
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                state.paint_scores(hwnd, control, dc);
-            } else {
-                // In nested paints retain the last frame and schedule repaint.
-                let _ = InvalidateRect(Some(control), None, false);
-            }
+            cell.paint_scores(hwnd, control, dc);
             if message == WM_PAINT { let _ = EndPaint(control, &paint); }
             return LRESULT(0);
         }
-        let Ok(mut state) = cell.try_borrow_mut() else { return DefSubclassProc(control, message, wp, lp) };
+        let Ok(mut state) = cell.data.try_borrow_mut() else { return DefSubclassProc(control, message, wp, lp) };
         let dpi = GetDpiForWindow(hwnd).max(96);
         let count = state.scores().len();
         if matches!(message, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED) {
             if let Some(result) = touch_row(&mut state, hwnd, control, message, (wp.0 & 0xffff) as u32, dpi) {
                 if let Err(error) = result { let _ = dialog::notice(hwnd, tr!("Scalette – ScoreDraw", "Setlists – ScoreDraw"), &error); }
+                if matches!(message, WM_POINTERUP | WM_POINTERCAPTURECHANGED) { repaint_scores(hwnd); }
                 return LRESULT(0);
             }
             drop(state);
@@ -1052,6 +1083,7 @@ unsafe extern "system" fn score_list_proc(
             if let Err(error) = result {
                 let _ = dialog::notice(hwnd, tr!("Scalette · ScoreDraw", "Setlists · ScoreDraw"), &error);
             }
+            repaint_scores(hwnd);
             return LRESULT(0);
         }
         drop(state);
@@ -1089,7 +1121,7 @@ mod touch_tests {
         let mut state = Library { list: Some(0), open: vec![], touch: None, score: Some(1),
             lists: vec![list], store: Store::at(scratch.0.clone()), files: None,
             missing: vec![false; 2], contact: None, hovered_action: None,
-            drag_offsets: vec![0.0; 2], score_buffer: None, drag_autoscroll: None };
+            drag_offsets: vec![0.0; 2], drag_autoscroll: None };
         let screen = unsafe { GetDC(None) };
         let frame = Surface::new(screen, 400, 344).unwrap();
         unsafe { ReleaseDC(None, screen); }
@@ -1107,6 +1139,39 @@ mod touch_tests {
             state.draw_score_frame(HWND::default(), frame.dc, bounds, 0, 43, Some(1), false);
             assert_eq!(unsafe { GetPixel(frame.dc, 180, 320) }, PANEL);
         }
+    }
+
+    #[test]
+    fn reentrant_modal_paints_reuse_the_frame_until_the_command_releases_state() {
+        use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, GetPixel};
+        let scratch = crate::data::Scratch::new();
+        let mut list = Setlist::new("Open setlist".into());
+        list.scores = vec![ScoreEntry::placeholder("Pause".into(), "Rest".into())];
+        let host = LibraryHost::new(Library { list: Some(0), open: vec![list.id.clone()],
+            touch: None, score: Some(0), lists: vec![list], store: Store::at(scratch.0.clone()),
+            files: None, missing: vec![false], contact: None, hovered_action: None,
+            drag_offsets: vec![], drag_autoscroll: None });
+        let screen = unsafe { GetDC(None) };
+        let frame = Surface::new(screen, 400, 344).unwrap();
+        unsafe { ReleaseDC(None, screen); }
+        let bounds = RECT { right: 400, bottom: 344, ..Default::default() };
+        let paint = |state: &Library, dc: HDC| state.draw_score_frame(
+            HWND::default(), dc, bounds, 0, 43, state.score, false);
+        host.paint_frame(frame.dc, bounds, paint);
+        assert_eq!(unsafe { GetPixel(frame.dc, 250, 20) }, SURFACE);
+        {
+            // Equivalent to Library::command while placeholder_fields is modal.
+            let mut command = host.data.borrow_mut();
+            command.score = None;
+            for _ in 0..24 {
+                fill(frame.dc, bounds, BACKGROUND);
+                host.paint_frame(frame.dc, bounds, |_, _| panic!("Nested paint must not borrow the command model"));
+                assert_eq!(unsafe { GetPixel(frame.dc, 250, 20) }, SURFACE);
+            }
+        }
+        host.paint_frame(frame.dc, bounds, paint);
+        assert_eq!(unsafe { GetPixel(frame.dc, 250, 20) }, PANEL);
+        assert_eq!(unsafe { GetPixel(frame.dc, 180, 320) }, PANEL);
     }
 
     #[test]

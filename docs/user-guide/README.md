@@ -1,6 +1,6 @@
 # ScoreDraw user guide
 
-This guide covers ScoreDraw 0.4.27 on Windows. The instructions use the English interface labels. To open this guide from ScoreDraw, choose **? → User manual**.
+This guide covers the Windows version of ScoreDraw. The instructions use the English interface labels. To open this guide from ScoreDraw, choose **? → User manual**.
 
 ## Contents
 
@@ -13,7 +13,7 @@ This guide covers ScoreDraw 0.4.27 on Windows. The instructions use the English 
 
 ![A score open in ScoreDraw, with PDF tabs along the top and the radial menu beside the page](images/01-radial-menu.png)
 
-*The PDF tabs switch between scores. The radial menu gives you access to reading and annotation tools without leaving the page.*
+*The PDF tabs switch between scores. Open the radial hub to reach reading and annotation tools without leaving the page. Dotted connectors link the hub to its buttons; they are visual guides, not separate controls.*
 
 > [!TIP]
 > Use **PDF tabs** for independent scores you want open together, and a **setlist** for pieces you want to read in a fixed order.

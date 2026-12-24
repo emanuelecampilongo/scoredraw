@@ -1,6 +1,6 @@
 # Mark your first entrance
 
-[← User guide](README.md) · ScoreDraw 0.4.26
+[← User guide](README.md)
 
 **Goal:** take a page from your rehearsal score, mark one breath or entrance, and create a cue that takes you back to that page.
 

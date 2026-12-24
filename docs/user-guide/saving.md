@@ -41,7 +41,7 @@ A changed PDF tab shows an unsaved marker. This can mean annotations, bookmarks,
 
 **Remember my choice** applies only to the session prompt, never to PDF edits. To see the prompt again, open **Edit → Settings → Session on exit** and select **Ask every time**.
 
-**Closing a single tab** only asks about unsaved edits in that tab; it does not ask whether to remember the session. Dragging the tab to the bin follows the same rules as **File → Close tab**.
+**Closing a single tab** only asks about unsaved edits in that tab; it does not ask whether to remember the session. Middle-clicking a tab or choosing **Close tab** from its right-click menu follows the same rule. Dragging the tab to the bin follows the same rules as **File → Close tab**.
 
 If a PDF goes missing while open and ScoreDraw offers to save a recovered copy to a new location, save it before discarding anything.
 

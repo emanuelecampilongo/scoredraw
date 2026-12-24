@@ -2804,6 +2804,11 @@ impl Reader {
             let hot = self.overlay_hover.and_then(|p| self.radial.hover(radial_bounds, scale, p)).map(|(target, _)| target);
             let mut labels = Vec::with_capacity(12);
             let hub = self.radial.hub(radial_bounds, scale);
+            // B1: paint only the decorative dots, behind all discs and shadows.
+            let tint = blend_color(ACCENT, BACKGROUND, 24);
+            for (dots, alpha) in self.radial.connectors(radial_bounds, scale) {
+                canvas.opaque_stroke::<3>(std::iter::empty(), dots.into_iter(), canvas::argb(tint, alpha));
+            }
             for (command, rect) in self.radial.items(radial_bounds, scale) {
                 let selected = command == Command::Tool(self.tool);
                 let tone = radial_tint(command);
@@ -2843,9 +2848,7 @@ impl Reader {
                 shadowed_disc(rect, fill, ACCENT, 1.7 * scale);
                 labels.push((rect, "⋯", (15.0 * scale).round() as i32));
             }
-            let glyph = if self.radial.open {
-                Glyph::X
-            } else if self.sound.running(0) {
+            let glyph = if self.sound.running(0) {
                 Glyph::Music
             } else {
                 Command::Tool(self.tool).icon()
@@ -2860,8 +2863,12 @@ impl Reader {
                 },
                 scale * 2.2,
             );
-            icons::draw_on(&canvas, glyph, hub, 25.0 * scale, BACKGROUND);
-            if !self.radial.open && !self.sound.running(0) {
+            let (closed_pose, open_pose) = self.radial.hub_icon_poses();
+            icons::draw_on_transformed(&canvas, glyph, hub, 25.0 * scale, BACKGROUND,
+                closed_pose.angle, closed_pose.alpha);
+            icons::draw_on_transformed(&canvas, Glyph::X, hub, 25.0 * scale, BACKGROUND,
+                open_pose.angle, open_pose.alpha);
+            if closed_pose.alpha > 0 && !self.sound.running(0) {
                 let settings = self.settings;
                 let accent = match self.tool {
                     Tool::Pen => Some(settings.pen.color),
@@ -2878,7 +2885,8 @@ impl Reader {
                         right: hub.right - dot,
                         bottom: hub.bottom - dot,
                     };
-                    disc(rect, COLORREF(accent), PANEL, scale);
+                    canvas.ellipse(rect, canvas::argb(COLORREF(accent), closed_pose.alpha),
+                        canvas::argb(PANEL, closed_pose.alpha), scale);
                 }
             }
             drop(canvas);
@@ -3853,6 +3861,37 @@ pub(crate) fn choose_files(hwnd: HWND, multiple: bool) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "native visual preview"]
+    fn render_radial_menu_preview() {
+        let folder = std::path::PathBuf::from(std::env::var_os("SCOREDRAW_QA_PREVIEW_DIR").expect("preview folder"));
+        let area = RECT { right: 420, bottom: 420, ..Default::default() };
+        let key = PageKey { session: 1, index: 0, width: 4, height: 5 };
+        let mut reader = Reader { session: 1, tool: Tool::Pen,
+            visible: Some((key, Arc::new(Frame { width: 4, height: 5, pixels: vec![255; 80] }))),
+            ..Default::default() };
+        reader.radial.present_document(area, 1.0, &[]);
+        let hub = reader.radial.hub(area, 1.0);
+        let point = POINT { x: (hub.left + hub.right) / 2, y: (hub.top + hub.bottom) / 2 };
+        assert!(reader.radial.begin(area, 1.0, 1, point));
+        reader.radial.finish(area, 1.0, 1, point);
+        for _ in 0..15 { reader.radial.reset_frame_time(); reader.radial.tick(area, 1.0, &[]); }
+        assert_eq!(reader.radial.hub_icon_poses().0.alpha, 255);
+        assert!(reader.radial.begin(area, 1.0, 2, point));
+        reader.radial.finish(area, 1.0, 2, point);
+        render_qa_preview(&folder.join("radial-transition.bmp"), 1260, 420, |dc| {
+            for (panel, frames) in [(0, 0), (1, 5), (2, 10)] {
+                for _ in 0..frames { reader.radial.reset_frame_time(); reader.radial.tick(area, 1.0, &[]); }
+                let left = panel * 420;
+                let viewport = RECT { left, right: left + 420, ..area };
+                fill(dc, RECT { left: left + 8, top: 8, right: left + 290, bottom: 412 }, COLORREF(0x00ffffff));
+                let layout = Layout { client: viewport, viewport, strip: None, scale: 1.0, dpi: 1.0 };
+                reader.draw_radial(dc, &layout, viewport, &SaveStatus::Idle);
+            }
+        });
+        assert_eq!(reader.radial.hub_icon_poses().1.alpha, 255);
+    }
 
     #[test]
     fn executable_embeds_separate_icons_for_the_app_and_pdfs() {

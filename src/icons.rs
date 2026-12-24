@@ -58,16 +58,26 @@ pub fn draw(dc: HDC, glyph: Glyph, rect: RECT, size: f32, color: COLORREF) {
 }
 
 pub fn draw_on(canvas: &Canvas, glyph: Glyph, rect: RECT, size: f32, color: COLORREF) {
+    draw_on_transformed(canvas, glyph, rect, size, color, 0.0, 255);
+}
+
+/// Rotate the vector geometry about its own center and fade the stroke.
+/// No intermediate bitmap or world transform shared with other controls.
+pub(crate) fn draw_on_transformed(canvas: &Canvas, glyph: Glyph, rect: RECT,
+    size: f32, color: COLORREF, angle: f32, alpha: u8) {
+    if alpha == 0 { return; }
     let Some(path) = Path::new() else { return };
     let size = size.min((rect.right - rect.left).min(rect.bottom - rect.top) as f32);
     if size <= 0.0 {
         return;
     }
-    let origin = (
-        (rect.left + rect.right) as f32 / 2.0 - size / 2.0,
-        (rect.top + rect.bottom) as f32 / 2.0 - size / 2.0,
-    );
-    let point = |x, y| (origin.0 + x * size / 24.0, origin.1 + y * size / 24.0);
+    let center = ((rect.left + rect.right) as f32 / 2.0, (rect.top + rect.bottom) as f32 / 2.0);
+    let (sin, cos) = if angle == 0.0 { (0.0, 1.0) } else { angle.sin_cos() };
+    let point = |x, y| {
+        if angle == 0.0 { return (center.0 - size / 2.0 + x * size / 24.0, center.1 - size / 2.0 + y * size / 24.0); }
+        let (x, y) = ((x - 12.0) * size / 24.0, (y - 12.0) * size / 24.0);
+        (center.0 + x * cos - y * sin, center.1 + x * sin + y * cos)
+    };
     let mut current = (0.0, 0.0);
     for &segment in glyph.path() {
         match segment {
@@ -88,6 +98,6 @@ pub fn draw_on(canvas: &Canvas, glyph: Glyph, rect: RECT, size: f32, color: COLO
             Segment::Close => path.close(),
         }
     }
-    let color = canvas::argb(color, 255);
+    let color = canvas::argb(color, alpha);
     canvas.stroke_path(&path, color, (size / 12.0).max(1.25));
 }

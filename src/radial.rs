@@ -108,6 +108,53 @@ pub(crate) fn paint_bounds(rect: RECT, scale: f32) -> RECT {
     }
 }
 const RING_RADIUS: f32 = 116.0;
+pub(crate) const CONNECTOR_ALPHA: u8 = 148; // 58%, matching B1
+const CONNECTOR_RADIUS: f32 = 2.0;
+const CONNECTOR_COUNT: usize = 4;
+const HUB_ICON_TURN: f32 = TAU / 10.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct IconPose {
+    pub angle: f32,
+    pub alpha: u8,
+}
+
+fn smoothstep(value: f32) -> f32 {
+    let v = value.clamp(0.0, 1.0);
+    v * v * (3.0 - 2.0 * v)
+}
+
+/// Share the fan's progress so interrupted/reversed clicks never jump icons.
+/// The two glyphs rotate through a short overlapping dissolve; the hub stays still.
+fn hub_poses(progress: f32) -> (IconPose, IconPose) {
+    let outgoing = smoothstep(progress / 0.62);
+    let incoming = smoothstep((progress - 0.38) / 0.62);
+    (
+        IconPose { angle: HUB_ICON_TURN * outgoing, alpha: ((1.0 - outgoing) * 255.0).round() as u8 },
+        IconPose { angle: -HUB_ICON_TURN * (1.0 - incoming), alpha: (incoming * 255.0).round() as u8 },
+    )
+}
+
+/// Four evenly spaced dots in the free radial gap. Use float coordinates,
+/// not rounded rectangles, to retain a constant diameter and spacing at all DPI.
+fn connector_dots(hub: RECT, item: RECT, scale: f32) -> Option<([(f32, f32, f32); CONNECTOR_COUNT], u8)> {
+    let center = |r: RECT| ((r.left + r.right) as f32 * 0.5, (r.top + r.bottom) as f32 * 0.5);
+    let radius = |r: RECT| (r.right - r.left).min(r.bottom - r.top) as f32 * 0.5;
+    let (a, b) = (center(hub), center(item));
+    let delta = sub(b, a);
+    let distance = length(delta);
+    let gap = distance - radius(hub) - radius(item);
+    // Do not crowd the icons while the ring opens, closes or swaps its group.
+    if scale <= 0.0 || gap < 28.0 * scale { return None; }
+    let direction = mul(delta, 1.0 / distance);
+    let points = std::array::from_fn(|i| {
+        let along = radius(hub) + gap * (i + 1) as f32 / (CONNECTOR_COUNT + 1) as f32;
+        let (x, y) = add(a, mul(direction, along));
+        (x, y, CONNECTOR_RADIUS * scale)
+    });
+    let alpha = (f32::from(CONNECTOR_ALPHA) * smoothstep((gap / scale - 28.0) / 26.0)).round() as u8;
+    (alpha > 0).then_some((points, alpha))
+}
 const RESTITUTION: f32 = 0.68;
 
 #[derive(Default)]
@@ -209,6 +256,16 @@ impl Radial {
             bounds.bottom = bounds.bottom.max(paint.bottom);
         }
         bounds
+    }
+
+    pub(crate) fn hub_icon_poses(&self) -> (IconPose, IconPose) {
+        hub_poses(self.progress)
+    }
+
+    pub(crate) fn connectors(&self, viewport: RECT, scale: f32)
+        -> impl Iterator<Item = ([(f32, f32, f32); CONNECTOR_COUNT], u8)> {
+        let hub = self.hub(viewport, scale);
+        self.items(viewport, scale).filter_map(move |(_, item)| connector_dots(hub, item, scale))
     }
 
     pub fn items(&self, viewport: RECT, scale: f32) -> impl Iterator<Item = (Command, RECT)> {
@@ -675,6 +732,61 @@ fn hit(rect: RECT, point: POINT) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connector_dots_are_uniform_evenly_spaced_and_not_hit_targets() {
+        let viewport = RECT { right: 1800, bottom: 1400, ..Default::default() };
+        for scale in [0.75, 1.0, 1.5, 2.0, 3.0] {
+            let radial = Radial { anchor: Some((0.5, 0.5)), open: true, progress: 1.0, ..Default::default() };
+            let groups: Vec<_> = radial.connectors(viewport, scale).collect();
+            assert_eq!(groups.len(), 8);
+            for (dots, alpha) in groups {
+                assert_eq!(alpha, CONNECTOR_ALPHA);
+                let spacing = (dots[1].0 - dots[0].0).hypot(dots[1].1 - dots[0].1);
+                for (i, &(x, y, radius)) in dots.iter().enumerate() {
+                    assert_eq!(radius, CONNECTOR_RADIUS * scale);
+                    if i > 0 {
+                        let previous = dots[i - 1];
+                        assert!(((x - previous.0).hypot(y - previous.1) - spacing).abs() < 0.001);
+                    }
+                    assert!(radial.target(viewport, scale, POINT { x: x.round() as i32, y: y.round() as i32 }).is_none());
+                    let bounds = radial.footprint(viewport, scale);
+                    assert!(x - radius >= bounds.left as f32 && x + radius <= bounds.right as f32);
+                    assert!(y - radius >= bounds.top as f32 && y + radius <= bounds.bottom as f32);
+                }
+            }
+        }
+        let closed = Radial::default();
+        assert_eq!(closed.connectors(viewport, 1.0).count(), 0);
+        let opening = Radial { progress: 0.1, open: true, ..Default::default() };
+        assert_eq!(opening.connectors(viewport, 1.0).count(), 0);
+    }
+
+    #[test]
+    fn hub_click_uses_reversible_icon_transition_with_stable_geometry() {
+        let viewport = RECT { right: 900, bottom: 700, ..Default::default() };
+        let mut radial = Radial { anchor: Some((0.5, 0.5)), ..Default::default() };
+        let hub = radial.hub(viewport, 1.0);
+        let point = POINT { x: (hub.left + hub.right) / 2, y: (hub.top + hub.bottom) / 2 };
+        assert_eq!(radial.hub_icon_poses().0, IconPose { angle: 0.0, alpha: 255 });
+        assert_eq!(radial.hub_icon_poses().1.alpha, 0);
+        assert!(radial.begin(viewport, 1.0, 1, point));
+        assert!(radial.finish(viewport, 1.0, 1, point).is_none());
+        assert!(radial.open);
+        assert_eq!(radial.hub_icon_poses().0.alpha, 255);
+        radial.progress = 0.5;
+        let middle = radial.hub_icon_poses();
+        assert!(middle.0.angle > 0.0 && middle.1.angle < 0.0);
+        assert!(middle.0.alpha > 0 && middle.0.alpha < 128 && middle.1.alpha > 0 && middle.1.alpha < 128);
+        assert!(radial.begin(viewport, 1.0, 2, point));
+        assert!(radial.finish(viewport, 1.0, 2, point).is_none());
+        assert!(!radial.open);
+        assert_eq!(radial.hub_icon_poses(), middle);
+        assert_eq!(radial.hub(viewport, 1.0), hub);
+        radial.progress = 1.0;
+        assert_eq!(radial.hub_icon_poses().0.alpha, 0);
+        assert_eq!(radial.hub_icon_poses().1, IconPose { angle: 0.0, alpha: 255 });
+    }
 
     #[test]
     fn first_document_opens_radial_without_reopening_a_closed_menu_on_switch() {

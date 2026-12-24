@@ -433,21 +433,26 @@ impl Library {
             let selected = usize::try_from(SendMessageW(control, LB_GETCURSEL, None, None).0).ok();
             let focused = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == control
                 && SendMessageW(control, WM_QUERYUISTATE, None, None).0 & UISF_HIDEFOCUS as isize == 0;
-            fill(target, bounds, PANEL);
-            for (index, y) in score_row_positions(self.scores().len(), first, row_height, height,
-                self.contact, &self.drag_offsets) {
-                let mut flags = if selected == Some(index) { ODS_SELECTED } else { Default::default() };
-                if focused && selected == Some(index) { flags |= ODS_FOCUS; }
-                let item = DRAWITEMSTRUCT {
-                    CtlID: u32::from(SCORES), itemID: index as u32, itemState: flags,
-                    hDC: target, rcItem: RECT { top: y, bottom: y + row_height, ..bounds },
-                    ..Default::default()
-                };
-                self.draw_row(hwnd, &item);
-            }
+            self.draw_score_frame(hwnd, target, bounds, first, row_height, selected, focused);
             if let Some((buffer, _, _)) = &self.score_buffer {
                 buffer.copy_to(dc, bounds, bounds.left, bounds.top);
             }
+        }
+    }
+
+    fn draw_score_frame(&self, hwnd: HWND, target: HDC, bounds: RECT, first: usize,
+        row_height: i32, selected: Option<usize>, focused: bool) {
+        fill(target, bounds, PANEL);
+        for (index, y) in score_row_positions(self.scores().len(), first, row_height, bounds.bottom - bounds.top,
+            self.contact, &self.drag_offsets) {
+            let mut flags = if selected == Some(index) { ODS_SELECTED } else { Default::default() };
+            if focused && selected == Some(index) { flags.0 |= ODS_FOCUS.0; }
+            let item = DRAWITEMSTRUCT {
+                CtlID: u32::from(SCORES), itemID: index as u32, itemState: flags,
+                hDC: target, rcItem: RECT { top: y, bottom: y + row_height, ..bounds },
+                ..Default::default()
+            };
+            self.draw_row(hwnd, &item);
         }
     }
 
@@ -1073,6 +1078,35 @@ mod touch_tests {
         let down = Some(RowContact::Drag { from: 0, to: 2, grab_y: 10, y: 340 });
         assert_eq!(score_row_positions(3, 0, 43, 344, down, &[0.0, -1.0, -1.0]), vec![(1, 0), (2, 43), (0, 301)]);
         assert_eq!(score_row_positions(3, 0, 43, 344, None, &[0.0, -1.0, -1.0]), vec![(0, 0), (1, 43), (2, 86)]);
+    }
+
+    #[test]
+    fn buffered_score_frame_clears_the_unused_list_area_after_release() {
+        use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, GetPixel};
+        let scratch = crate::data::Scratch::new();
+        let mut list = Setlist::new("Test".into());
+        list.scores = vec![ScoreEntry::Whole("one.pdf".into()), ScoreEntry::Whole("two.pdf".into())];
+        let mut state = Library { list: Some(0), open: vec![], touch: None, score: Some(1),
+            lists: vec![list], store: Store::at(scratch.0.clone()), files: None,
+            missing: vec![false; 2], contact: None, hovered_action: None,
+            drag_offsets: vec![0.0; 2], score_buffer: None, drag_autoscroll: None };
+        let screen = unsafe { GetDC(None) };
+        let frame = Surface::new(screen, 400, 344).unwrap();
+        unsafe { ReleaseDC(None, screen); }
+        let bounds = RECT { right: 400, bottom: 344, ..Default::default() };
+        state.contact = Some(RowContact::Drag { from: 1, to: 1, grab_y: 10, y: 318 });
+        state.draw_score_frame(HWND::default(), frame.dc, bounds, 0, 43, Some(1), false);
+        assert_eq!(unsafe { GetPixel(frame.dc, 180, 320) }, SURFACE);
+        state.contact = None;
+        state.draw_score_frame(HWND::default(), frame.dc, bounds, 0, 43, Some(1), false);
+        assert_eq!(unsafe { GetPixel(frame.dc, 180, 320) }, PANEL);
+        assert_eq!(unsafe { GetPixel(frame.dc, 180, 64) }, SURFACE);
+        // Repeated hover updates must keep the blank area fully painted.
+        for action in [EDIT_ENTRY, RANGE, LOCATE, REMOVE, EDIT_ENTRY] {
+            state.hovered_action = Some((0, action));
+            state.draw_score_frame(HWND::default(), frame.dc, bounds, 0, 43, Some(1), false);
+            assert_eq!(unsafe { GetPixel(frame.dc, 180, 320) }, PANEL);
+        }
     }
 
     #[test]

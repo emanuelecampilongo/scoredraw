@@ -10,7 +10,8 @@ I built ScoreDraw after years of reading music on a Surface. I wanted to mark up
 
 - **Read:** Turn pages with a swipe, jump with thumbnails or bookmarks, and keep the score in view.
 - **Annotate:** Use the radial menu to reach the pen, highlighter, eraser and staff tool without leaving the page.
-- **Rehearse and perform:** Use the built-in metronome and tuner, and move between PDFs in a setlist without reopening each file.
+- **Organize PDFs:** Rearrange, rotate, duplicate, delete and insert pages, or import pages from another PDF using the thumbnail editor.
+- **Rehearse and perform:** Use the built-in metronome and tuner, and move between PDFs in a setlist without reopening each file. Give each piece its own display title and insert placeholders for pieces without a PDF.
 
 **User guide:** [Learn to read, annotate and organise scores](docs/user-guide/README.md).
 

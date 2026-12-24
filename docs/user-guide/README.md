@@ -11,9 +11,9 @@ This guide covers the Windows version of ScoreDraw. The instructions use the Eng
 5. [Setlists and practice: prepare a programme, set a tempo, and tune](practice.md)
 6. [Settings, updates, and keyboard shortcuts](troubleshooting.md)
 
-![The radial menu open beside a sample PDF page in ScoreDraw](images/01-radial-menu.png)
+![ScoreDraw showing a full-screen portrait score with the radial menu and page navigation controls open](images/01-radial-menu.png)
 
-*The PDF tabs switch between scores. Open the radial hub to reach reading and annotation tools without leaving the page. Dotted connectors link the hub to its buttons; they are visual guides, not separate controls.*
+*In full-screen reading, the score fills the display. PDF tabs are available in the regular workspace. Open the radial hub to reach reading and annotation tools without leaving the page. Dotted connectors link the hub to its buttons; they are visual guides, not separate controls.*
 
 > [!TIP]
 > Use **PDF tabs** for independent scores you want open together, and a **setlist** for pieces you want to read in a fixed order.

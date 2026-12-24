@@ -3918,6 +3918,7 @@ mod tests {
     #[test]
     #[ignore = "native visual preview"]
     fn render_radial_menu_preview() {
+        crate::language::apply(crate::language::LanguagePreference::English);
         let folder = std::path::PathBuf::from(std::env::var_os("SCOREDRAW_QA_PREVIEW_DIR").expect("preview folder"));
         let area = RECT { right: 420, bottom: 420, ..Default::default() };
         let key = PageKey { session: 1, index: 0, width: 4, height: 5 };
@@ -3944,6 +3945,12 @@ mod tests {
             }
         });
         assert_eq!(reader.radial.hub_icon_poses().1.alpha, 255);
+        render_qa_preview(&folder.join("radial-open.bmp"), 650, 460, |dc| {
+            let viewport = RECT { right: 650, bottom: 460, ..Default::default() };
+            fill(dc, RECT { left: 8, top: 8, right: 470, bottom: 452 }, COLORREF(0xffffff));
+            let layout = Layout { client: viewport, viewport, strip: None, scale: 1.0, dpi: 1.0 };
+            reader.draw_radial(dc, &layout, viewport, &SaveStatus::Idle);
+        });
     }
 
     #[test]

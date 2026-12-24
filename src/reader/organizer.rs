@@ -506,16 +506,20 @@ pub(crate) fn apply_dialog(hwnd:HWND,state:&RefCell<Reader>){
     #[ignore="manual native UI preview"]
     fn render_page_editor_preview(){
         let folder=PathBuf::from(std::env::var_os("SCOREDRAW_QA_PREVIEW_DIR").expect("preview folder"));
-        let fixture=folder.join("fixture.pdf");
-        std::fs::write(&fixture,b"synthetic test document identity").unwrap();
-        let(source,_)=ScoreFile::open(&fixture).unwrap();
-        let frame=Arc::new(Frame{width:180,height:240,pixels:vec![255;180*240*4]});
+        crate::language::apply(crate::language::LanguagePreference::English);
+        let fixture=PathBuf::from(std::env::var_os("SCOREDRAW_QA_PDF").expect("synthetic QA PDF"));
+        let _lock=crate::pdf::TEST_ENGINE_LOCK.lock().unwrap();
+        let engine=crate::pdf::open_engine().unwrap();
+        let score=crate::pdf::Score::open(&engine,&fixture,0).unwrap();
+        let source=score.source.clone();
+        assert_eq!(score.count,4);
+        let frame=Arc::new(score.render_page(0,180,240).unwrap());
         let key=PageKey{session:1,index:0,width:300,height:380};
         let mut reader=Reader{session:1,total:4,visible:Some((key,frame.clone())),
-            scores:vec![ScoreInfo{title:"Programma di prova".into(),source:Some(source.clone()),retained:None,
+            scores:vec![ScoreInfo{title:"Concert program".into(),source:Some(source.clone()),retained:None,
                 first_page:0,count:4,pdf_start:0,pdf_count:4,entry:ScoreEntry::new(fixture,None)}],
             ..Reader::default()};
-        for n in 0..4{reader.browser.previews.insert(reader.grid_key(n),Some(frame.clone()));}
+        for n in 0..4{reader.browser.previews.insert(reader.grid_key(n),Some(Arc::new(score.render_page(n,180,240).unwrap())));}
         assert!(reader.can_organize_pages());
         for width in [460,1000] {
             let area=rect(0,0,width,560);let layout=Layout{client:area,viewport:area,strip:None,scale:1.0,dpi:1.0};

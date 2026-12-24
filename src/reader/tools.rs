@@ -953,7 +953,8 @@ impl Reader {
     }
 
     pub(super) fn notify(&mut self, hwnd: HWND, message: String) {
-        self.notify_for(hwnd, message, 6500);
+        let hold = toast_hold_ms(&message);
+        self.notify_for(hwnd, message, hold);
     }
 
     pub(super) fn notify_for(&mut self, hwnd: HWND, message: String, milliseconds: u32) {
@@ -1204,6 +1205,11 @@ impl Reader {
     }
 }
 
+// Short status messages disappear quickly; longer instructions keep enough
+// reading time. Explicit notify_for callers retain their chosen durations.
+fn toast_hold_ms(message: &str) -> u32 {
+    (950u32.saturating_add((message.chars().count().min(250) as u32) * 28)).clamp(1800, 6500)
+}
 const TOAST_FADE_IN: Duration = Duration::from_millis(180);
 const TOAST_FADE_OUT: Duration = Duration::from_millis(260);
 const TOAST_REPLACE: Duration = Duration::from_millis(140);
@@ -2004,6 +2010,14 @@ pub(super) fn settings_dialog(hwnd: HWND, state: &RefCell<Reader>) {
 #[cfg(test)]
 mod toast_tests {
     use super::*;
+
+    #[test]
+    fn short_toasts_have_a_brief_hold_but_long_instructions_remain_readable() {
+        assert_eq!(toast_hold_ms("Chiusura delle bozze."), 1800);
+        assert_eq!(toast_hold_ms("Discarding drafts."), 1800);
+        assert!(toast_hold_ms("A longer explanation requiring the reader to see the details.") > 1800);
+        assert_eq!(toast_hold_ms(&"long ".repeat(100)), 6500);
+    }
 
     #[test]
     fn toast_fades_in_holds_fades_out_and_fades_before_replacement() {

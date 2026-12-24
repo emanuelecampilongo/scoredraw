@@ -402,6 +402,7 @@ unsafe extern "system" fn add_pages_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
 #[test]
 #[ignore="manual native UI preview"]
 fn render_add_pages_preview(){
+    crate::language::apply(crate::language::LanguagePreference::English);
     let folder=std::path::PathBuf::from(std::env::var_os("SCOREDRAW_QA_PREVIEW_DIR").expect("preview folder"));
     crate::reader::render_qa_preview(&folder.join("add-pages.bmp"),425,250,|dc|{
         for (id,top) in [(1usize,20),(3usize,102)]{

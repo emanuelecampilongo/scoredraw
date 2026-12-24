@@ -30,6 +30,11 @@ const CANCEL: u16 = 2;
 const LISTS_PANEL: [i32; 4] = [12, 37, 119, 167];
 const SCORES_PANEL: [i32; 4] = [137, 37, 277, 167];
 
+#[cfg(test)]
+thread_local! {
+    static SETLIST_PREVIEW: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+}
+
 pub fn show(owner: HWND, store: &Store, lists: Vec<Setlist>, open: Vec<String>, active: Option<String>) -> Result<Option<Setlist>, String> {
     let list = active.as_ref().and_then(|id| lists.iter().position(|list| &list.id == id))
         .or_else(|| (!lists.is_empty()).then_some(0));
@@ -678,6 +683,21 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 state.refresh_lists(hwnd);
                 state.refresh_scores(hwnd);
+                #[cfg(test)]
+                if let Some(path) = SETLIST_PREVIEW.with(|preview| preview.borrow_mut().take()) {
+                    // Render the actual initialized native dialog before Windows
+                    // makes it visible; never take over an existing user window.
+                    drop(state);
+                    let mut bounds = RECT::default();
+                    GetClientRect(hwnd, &mut bounds).unwrap();
+                    crate::reader::render_qa_preview(&path, bounds.right, bounds.bottom, |dc| {
+                        if let Ok(state) = cell.data.try_borrow() { state.draw_backdrop(hwnd, dc); }
+                        SendMessageW(hwnd, WM_PRINT, Some(WPARAM(dc.0 as usize)),
+                            Some(LPARAM((PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND) as isize)));
+                    });
+                    let _ = EndDialog(hwnd, 0);
+                    return 1;
+                }
             }
             WM_COMMAND => {
                 if let Err(error) = state.command(hwnd, wp.0 as u16, (wp.0 >> 16) as u16) {
@@ -1098,6 +1118,30 @@ mod touch_tests {
     fn contact(intent: TouchIntent) -> RowTouch {
         RowTouch { id: 1, index: 0, origin: POINT { x: 10, y: 10 },
             last: POINT { x: 10, y: 10 }, grab_y: 10, top: 0, intent, moved: false }
+    }
+
+    #[test]
+    #[ignore = "native visual preview"]
+    fn render_setlist_editor_preview() {
+        crate::language::apply(crate::language::LanguagePreference::English);
+        let folder = std::path::PathBuf::from(std::env::var_os("SCOREDRAW_QA_PREVIEW_DIR").expect("preview folder"));
+        let scratch = crate::data::Scratch::new();
+        let store = Store::at(scratch.0.clone());
+        let first = scratch.0.join("opening.pdf");
+        let last = scratch.0.join("closing.pdf");
+        std::fs::write(&first, b"synthetic file identity").unwrap();
+        std::fs::write(&last, b"synthetic file identity").unwrap();
+        let mut concert = Setlist::new("Evening concert".into());
+        concert.scores = vec![
+            ScoreEntry::with_pdf(first, Some((1, 3)), "Opening selection"),
+            ScoreEntry::placeholder("Intermission".into(), "15 minutes".into()),
+            ScoreEntry::with_pdf(last, None, "Closing selection"),
+        ];
+        let id = concert.id.clone();
+        let other = Setlist::new("Rehearsal".into());
+        SETLIST_PREVIEW.with(|preview| *preview.borrow_mut() = Some(folder.join("setlist-editor.bmp")));
+        assert!(show(HWND::default(), &store, vec![concert, other], vec![id.clone()], Some(id)).unwrap().is_none());
+        assert!(folder.join("setlist-editor.bmp").is_file());
     }
 
     #[test]

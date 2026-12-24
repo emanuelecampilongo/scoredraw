@@ -36,6 +36,7 @@ pub enum Glyph {
     FileText,
     PageRange,
     EditPdf,
+    PagePlus,
     RotatePageLeft,
     RotatePageRight,
     Bookmark,
@@ -362,6 +363,11 @@ impl Glyph {
                 Move(12.0,3.0),Line(12.0,8.0),Line(16.0,8.0),Line(12.0,3.0),
                 Move(8.0,16.0),Line(9.0,12.5),Line(18.5,3.0),Line(22.0,6.5),Line(12.5,16.0),Close,
                 Move(16.5,5.0),Line(20.0,8.5),
+            ],
+            Self::PagePlus => &[
+                Move(12.0,3.0),Line(5.0,3.0),Line(5.0,21.0),Line(19.0,21.0),Line(19.0,10.0),Line(12.0,3.0),
+                Move(12.0,3.0),Line(12.0,10.0),Line(19.0,10.0),
+                Move(8.5,15.0),Line(15.5,15.0),Move(12.0,11.5),Line(12.0,18.5),
             ],
             Self::PageRange => &[
                 Move(7.0, 4.0), Line(3.0, 4.0), Line(3.0, 20.0), Line(7.0, 20.0),

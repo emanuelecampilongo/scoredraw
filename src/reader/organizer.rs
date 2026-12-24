@@ -34,28 +34,63 @@ impl Action {
         Self::Rotate=>Glyph::RotatePageRight,Self::Duplicate=>Glyph::Copy,Self::Delete=>Glyph::Trash,Self::Undo=>Glyph::Undo,Self::Redo=>Glyph::Redo,
         Self::Apply=>Glyph::Save,Self::Cancel=>Glyph::X}}
 }
-struct OrganizerLayout{grid:Grid,buttons:Vec<(Action,RECT)>,title:RECT,summary:RECT}
+struct OrganizerLayout{grid:Grid,buttons:Vec<(Action,RECT)>,title:RECT,summary:RECT,history_divider:Option<RECT>}
 impl OrganizerLayout {
     fn new(layout:&Layout)->Self{
         let v=layout.viewport;let px=|n|layout.px(n);
-        let width=(v.right-v.left-px(28)).max(1);let mut grid=Grid::new(layout,false);
-        let y=v.top+px(59);
-        let close=rect(v.right-px(47),v.top+px(9),px(36),px(40));
-        let apply_width=px(142).min(width/2);
-        let apply=rect(close.left-apply_width-px(5),close.top,apply_width,px(40));
-        let title=RECT{left:v.left+px(14),right:apply.left-px(7),top:v.top+px(7),bottom:v.top+px(51)};
-        let mut buttons=vec![(Action::Apply,apply),(Action::Cancel,close)];
-        // Responsive wrapping: text remains legible; narrow portrait windows use two toolbar rows.
-        let actions=[Action::Add,Action::Rotate,Action::Duplicate,Action::Delete,Action::Undo,Action::Redo];
-        let cols=if width>=px(850){6}else if width>=px(570){4}else{3};
-        let gap=px(5);let bw=(width-(cols-1)*gap)/cols;
-        for (i,action) in actions.into_iter().enumerate(){
-            let i=i as i32;
-            buttons.push((action,rect(v.left+px(14)+(i%cols)*(bw+gap),y+(i/cols)*px(44),bw,px(39))));
+        let left=v.left+px(14);let right=v.right-px(14);
+        let width=(right-left).max(1);let mut grid=Grid::new(layout,false,false);
+        let y=v.top+px(59);let h=px(40);let gap=px(6);
+        let close=rect(right-px(40),v.top+px(11),px(40),h);
+        let narrow=width<px(385);
+        let apply_width=px(150).min(width/2);
+        let mut apply=rect(close.left-apply_width-gap,close.top,apply_width,h);
+        let title=RECT{left,right:if narrow{close.left-gap}else{apply.left-gap},top:close.top,bottom:close.bottom};
+        let mut buttons=vec![(Action::Cancel,close)];
+        // Editing functions stay together; history is a separate, compact group
+        // aligned to the right instead of distributing six oversized buttons.
+        let mut history_divider=None;
+        let bottom=if width>=px(700) {
+            let mut x=left;
+            for (action,w) in [(Action::Add,105),(Action::Rotate,121),(Action::Duplicate,111),(Action::Delete,106)] {
+                let bw=px(w);buttons.push((action,rect(x,y,bw,h)));x+=bw+gap;
+            }
+            let undo=rect(right-px(210)-gap,y,px(102),h);
+            let redo=rect(right-px(102),y,px(102),h);
+            history_divider=Some(rect(undo.left-px(11),y+px(6),px(1),h-px(12)));
+            buttons.extend([(Action::Undo,undo),(Action::Redo,redo)]);
+            y+h
+        }else if width>=px(500){
+            let bw=(width-3*gap)/4;
+            for (i,action) in [Action::Add,Action::Rotate,Action::Duplicate,Action::Delete].into_iter().enumerate(){
+                buttons.push((action,rect(left+i as i32*(bw+gap),y,bw,h)));
+            }
+            let second=y+h+gap;
+            buttons.extend([(Action::Undo,rect(right-px(210)-gap,second,px(102),h)),
+                (Action::Redo,rect(right-px(102),second,px(102),h))]);
+            second+h
+        }else{
+            // The first two columns are mutations; the third is history.
+            let bw=(width-3*gap)/3;
+            for (col,actions) in [[Action::Add,Action::Duplicate],[Action::Rotate,Action::Delete],[Action::Undo,Action::Redo]].into_iter().enumerate(){
+                let x=left+col as i32*(bw+gap)+if col==2{gap}else{0};
+                for (row,action) in actions.into_iter().enumerate(){
+                    buttons.push((action,rect(x,y+row as i32*(h+gap),bw,h)));
+                }
+            }
+            history_divider=Some(rect(left+2*(bw+gap)+gap/2,y+px(6),px(1),2*h+gap-px(12)));
+            y+2*h+gap
+        };
+        let mut summary=if width>=px(500)&&width<px(700) {
+            rect(left,bottom-h,(width-px(210)-2*gap).max(1),h)
+        }else{rect(left,bottom+px(5),width,px(31))};
+        if narrow {
+            apply=rect(right-apply_width,bottom+px(5),apply_width,h);
+            summary.right=apply.left-gap;summary.bottom=apply.bottom;
         }
-        let bottom=y+((6+cols-1)/cols)*px(44);
-        let summary=rect(v.left+px(14),bottom+px(2),width,px(31));
-        grid.list.top=summary.bottom+px(5);Self{grid,buttons,title,summary}
+        buttons.push((Action::Apply,apply));
+        grid.list.top=summary.bottom.max(bottom)+px(8);
+        Self{grid,buttons,title,summary,history_divider}
     }
     fn hit(&self,p:POINT)->Option<Action>{self.buttons.iter().find(|(_,r)|inside(*r,p)).map(|(a,_)|*a)}
     fn rotation_bounds(&self,layout:&Layout)->RECT {
@@ -111,9 +146,11 @@ fn same_path(a:&Path,b:&Path)->bool{
 impl Reader {
     pub(in crate::reader) fn organizer_open(&self)->bool{self.browser.organizer.is_some()}
     pub(in crate::reader) fn organizer_busy(&self)->bool{self.browser.organizer.as_ref().is_some_and(|o|o.job.is_some())}
-    pub(in crate::reader) fn can_organize_pages(&self)->bool{
+    pub(in crate::reader) fn has_page_editor(&self)->bool {
         !self.concert&&self.scores.len()==1&&self.current_score().is_some_and(|score|score.source.is_some()&&score.pdf_count>0&&score.count==score.pdf_count)
-            &&self.can_save_annotations()&&!self.organizer_open()
+    }
+    pub(in crate::reader) fn can_organize_pages(&self)->bool{
+        self.has_page_editor()&&self.can_save_annotations()&&!self.organizer_open()
     }
     fn structure_guard(&self,source:&ScoreFile)->std::result::Result<(),String>{
         if self.workspace.tabs.iter().enumerate().any(|(i,tab)|i!=self.workspace.active&&tab.entries.iter().any(|e|e.pdf_path().is_some_and(|p|same_path(p,&source.path)))) {
@@ -151,6 +188,20 @@ impl Reader {
             else { (org.rotate_progress - delta).max(0.0) };
         repaint_rect(hwnd, OrganizerLayout::new(layout).rotation_bounds(layout));
         true
+    }
+    pub(super) fn organizer_hover(&mut self,hwnd:HWND,point:Option<POINT>){
+        let Some(org)=&self.browser.organizer else{return};
+        if self.browser.hover==point{return}
+        let old=std::mem::replace(&mut self.browser.hover,point);
+        let layout=Layout::new(hwnd,self.fullscreen.is_some());let arrangement=OrganizerLayout::new(&layout);
+        let hit=|p:POINT|->Option<RECT>{
+            if org.rotate_menu {
+                return arrangement.rotations(&layout).iter().find(|(_,r)|inside(*r,p)).map(|(_,r)|*r);
+            }
+            arrangement.buttons.iter().find(|(action,r)|controls_enabled(org,*action)&&inside(*r,p)).map(|(_,r)|*r)
+        };
+        let previous=old.and_then(hit);let next=point.and_then(hit);
+        if previous!=next{for r in previous.into_iter().chain(next){repaint_rect(hwnd,r);}}
     }
     pub(super) fn organizer_scroll(&mut self,hwnd:HWND,layout:&Layout,scroll:i32){
         let Some(org)=&self.browser.organizer else{return};
@@ -279,7 +330,11 @@ impl Reader {
                 let enabled=controls_enabled(org,*action);
                 let primary=*action==Action::Apply&&org.plan.changed()&&enabled;
                 let color=if primary{BACKGROUND}else if enabled{TEXT}else{DISABLED_TEXT};
-                rounded(dc,*bounds,if primary{ACCENT}else if enabled{SURFACE}else{PANEL},px(11));
+                let active=*action==Action::Rotate&&org.rotate_menu;
+                let hot=enabled&&self.browser.hover.is_some_and(|p|inside(*bounds,p));
+                let background=if primary {if hot{blend_color(ACCENT,TEXT,25)}else{ACCENT}}
+                    else if enabled {if hot||active{blend_color(SURFACE,ACCENT,24)}else{SURFACE}}else{PANEL};
+                rounded(dc,*bounds,background,px(19));
                 // On narrow windows, direction labels remain legible as concise 90° labels.
                 let label=if *action==Action::Cancel{""}else{action.label()};
                 let icon_only=label.is_empty()||bounds.right-bounds.left<px(90);
@@ -287,13 +342,25 @@ impl Reader {
                 icons::draw(dc,action.glyph(),icon_bounds,px(20)as f32,color);
                 if !icon_only{text_left(dc,RECT{left:icon_bounds.right,right:bounds.right-px(if *action==Action::Rotate{24}else{4}),..*bounds},label,color,px(13));}
                 if *action==Action::Rotate{icons::draw(dc,Glyph::ChevronDown,RECT{left:bounds.right-px(22),..*bounds},px(14)as f32,color);}
-                if *action==Action::Undo&&a.buttons.iter().find(|(a,_)|*a==Action::Delete).is_some_and(|(_,r)|r.top==bounds.top){fill(dc,rect(bounds.left-px(3),bounds.top+px(5),px(1),bounds.bottom-bounds.top-px(10)),MUTED);}
             }
+            if let Some(divider)=a.history_divider {fill(dc,divider,MENU_BORDER);}
             let name=org.source.path.file_stem().unwrap_or_default().to_string_lossy();
             let count=org.plan.pages.len();let selected=org.plan.selected.len();
-            let summary=if org.job.is_some(){tr!("Elaborazione del PDF…","Processing PDF…").into()}
-                else{trf!("{name}  ·  {count} pagine  ·  {selected} selezionate","{name}  ·  {count} pages  ·  {selected} selected")};
-            text(dc,a.summary,&summary,MUTED,px(13));
+            if org.job.is_some(){
+                text_left(dc,a.summary,tr!("Elaborazione del PDF…","Processing PDF…"),MUTED,px(13));
+            }else{
+                let counts=trf!("{count} pagine  ·  {selected} selezionate","{count} pages  ·  {selected} selected");
+                if a.summary.right-a.summary.left>=px(440){
+                    let split=a.summary.right-px(225);
+                    text_left(dc,RECT{right:split-px(8),..a.summary},&name,MUTED,px(14));
+                    text(dc,RECT{left:split,..a.summary},&counts,MUTED,px(13));
+                }else{
+                    let mid=(a.summary.top+a.summary.bottom)/2;
+                    let concise=trf!("{count} pagine · {selected} sel.","{count} pages · {selected} sel.");
+                    text_left(dc,RECT{bottom:mid,..a.summary},&name,MUTED,px(13));
+                    text_left(dc,RECT{top:mid,..a.summary},&concise,MUTED,px(12));
+                }
+            }
         }
         let count=org.plan.pages.len();let scroll=self.browser.page_scroll;
         with_clip(dc,grid.list,||{
@@ -345,7 +412,7 @@ impl Reader {
             rounded(dc,bounds,BACKGROUND,px(10));
             rounded(dc,area,SURFACE,px(9));
             for (action,bounds) in items {
-                if org.menu_press.is_some_and(|(_,a)|a==action){rounded(dc,bounds,blend_color(SURFACE,ACCENT,20),px(8));}
+                if org.menu_press.is_some_and(|(_,a)|a==action)||self.browser.hover.is_some_and(|p|inside(bounds,p)){rounded(dc,bounds,blend_color(SURFACE,ACCENT,20),px(8));}
                 let icon=RECT{right:bounds.left+px(38),..bounds};icons::draw(dc,action.glyph(),icon,px(21)as f32,TEXT);
                 text_left(dc,RECT{left:icon.right,right:bounds.right-px(6),..bounds},action.label(),TEXT,px(14));
             }
@@ -448,9 +515,47 @@ pub(crate) fn apply_dialog(hwnd:HWND,state:&RefCell<Reader>){
         assert!(menu_reveal(bounds,0.75).bottom>=mid.bottom);
         assert_eq!(menu_reveal(bounds,2.0),bounds);
     }
-    #[test]fn organizer_toolbar_wraps_without_overlap(){
-        for width in [410,600,1000]{let viewport=rect(0,0,width,850);let l=Layout{client:viewport,viewport,strip:None,scale:1.0,dpi:1.0};
-            let a=OrganizerLayout::new(&l);for(i,(_,r))in a.buttons.iter().enumerate(){assert!(r.left>=0&&r.right<=width);assert!(r.bottom<a.grid.list.top);for(_,q)in a.buttons.iter().skip(i+1){assert!(intersect(*r,*q).is_none());}}
+    #[test]
+    #[ignore="manual native UI preview"]
+    fn render_page_editor_preview(){
+        let folder=PathBuf::from(std::env::var_os("SCOREDRAW_QA_PREVIEW_DIR").expect("preview folder"));
+        let fixture=folder.join("fixture.pdf");
+        std::fs::write(&fixture,b"synthetic test document identity").unwrap();
+        let(source,_)=ScoreFile::open(&fixture).unwrap();
+        let frame=Arc::new(Frame{width:180,height:240,pixels:vec![255;180*240*4]});
+        let key=PageKey{session:1,index:0,width:300,height:380};
+        let mut reader=Reader{session:1,total:4,visible:Some((key,frame.clone())),
+            scores:vec![ScoreInfo{title:"Programma di prova".into(),source:Some(source.clone()),retained:None,
+                first_page:0,count:4,pdf_start:0,pdf_count:4,entry:ScoreEntry::new(fixture,None)}],
+            ..Reader::default()};
+        for n in 0..4{reader.browser.previews.insert(reader.grid_key(n),Some(frame.clone()));}
+        assert!(reader.can_organize_pages());
+        for width in [460,1000] {
+            let area=rect(0,0,width,560);let layout=Layout{client:area,viewport:area,strip:None,scale:1.0,dpi:1.0};
+            crate::reader::render_qa_preview(&folder.join(format!("navigator-{width}.bmp")),width,560,
+                |dc|reader.draw_page_grid(dc,&layout,area));
         }
+        let mut plan=Plan::new(4);plan.select(0,false,false);plan.rotate(90);
+        reader.browser.organizer=Some(Organizer{plan,source,session:1,grab:None,gap:None,rotate_menu:false,
+            rotate_progress:0.0,rotate_frame:Instant::now(),menu_press:None,job:None,rotated:RefCell::new(HashMap::new())});
+        for width in [460,1000] {
+            let area=rect(0,0,width,560);let layout=Layout{client:area,viewport:area,strip:None,scale:1.0,dpi:1.0};
+            crate::reader::render_qa_preview(&folder.join(format!("organizer-{width}.bmp")),width,560,
+                |dc|reader.draw_organizer(dc,&layout,area));
+        }
+    }
+    #[test]fn organizer_toolbar_wraps_without_overlap(){
+        for scale in [1.0,1.25,1.5,2.0]{for width in [340.0,410.0,530.0,600.0,740.0,1000.0]{
+            let viewport=rect(0,0,(width*scale)as i32,(850.0*scale)as i32);
+            let l=Layout{client:viewport,viewport,strip:None,scale,dpi:scale};
+            let a=OrganizerLayout::new(&l);
+            assert!(a.title.right>a.title.left&&a.summary.right>a.summary.left);
+            for(i,(_,r))in a.buttons.iter().enumerate(){
+                assert!(r.left>=0&&r.right<=viewport.right&&r.bottom<a.grid.list.top);
+                assert!(intersect(*r,a.title).is_none()&&intersect(*r,a.summary).is_none(),"overlap at {width} {scale}");
+                for(_,q)in a.buttons.iter().skip(i+1){assert!(intersect(*r,*q).is_none(),"button overlap {width} {scale}");}
+            }
+        }}
+
     }
 }

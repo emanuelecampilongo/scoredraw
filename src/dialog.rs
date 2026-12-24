@@ -353,19 +353,69 @@ pub(crate) enum AddPagesChoice { Blank, Import, Cancel }
 
 pub(crate) fn add_pages_choice(owner: HWND) -> Result<AddPagesChoice> {
     let controls = [
-        Control::label(101, [14, 14, 286, 28],
-            tr!("Scegli quali pagine aggiungere al PDF.", "Choose which pages to add to the PDF.")),
-        Control::button(1, [14, 48, 139, 29], tr!("Pagina vuota", "Blank page")),
-        Control::button(3, [161, 48, 139, 29], tr!("Importa da PDF", "Import from PDF")),
-        Control::button(2, [220, 91, 80, 25], tr!("Annulla", "Cancel")),
+        Control::button(1, [12, 10, 260, 42], tr!("Pagina vuota", "Blank page")),
+        Control::button(3, [12, 58, 260, 42], tr!("Importa da PDF", "Import from PDF")),
+        Control::button(2, [194, 110, 78, 25], tr!("Annulla", "Cancel")),
     ];
-    Ok(match show(owner, tr!("Aggiungi pagine", "Add pages"), [314, 130],
-        &controls, Some(choice_proc), LPARAM(0))? {
+    Ok(match show(owner, tr!("Aggiungi pagine", "Add pages"), [284, 147],
+        &controls, Some(add_pages_proc), LPARAM(0))? {
         1 => AddPagesChoice::Blank,
         3 => AddPagesChoice::Import,
         _ => AddPagesChoice::Cancel,
     })
 }
+
+unsafe extern "system" fn add_pages_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if msg==WM_DRAWITEM && matches!(wp.0,1|3) {
+        use crate::icons::{self,Glyph};
+        use crate::reader::{MUTED,text_left};
+        let item=unsafe{&*(lp.0 as *const DRAWITEMSTRUCT)};
+        let bounds=item.rcItem;
+        let dpi=unsafe{windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd)}.max(96) as i32;
+        let px=|n:i32|(n*dpi+48)/96;
+        let pressed=item.itemState.0&ODS_SELECTED.0!=0;
+        let focused=item.itemState.0&ODS_FOCUS.0!=0&&item.itemState.0&ODS_NOFOCUSRECT.0==0;
+        let hovered=button_hovered(item.hwndItem);
+        let (title,description,glyph)=if wp.0==1 {
+            (tr!("Pagina vuota","Blank page"),tr!("Inserisci un foglio bianco A4","Insert a blank A4 sheet"),Glyph::PagePlus)
+        }else{
+            (tr!("Importa da PDF","Import from PDF"),tr!("Aggiungi le pagine di un altro file","Add pages from another file"),Glyph::FolderOpen)
+        };
+        fill(item.hDC,bounds,BACKGROUND);
+        let body=RECT{left:bounds.left+px(1),right:bounds.right-px(1),top:bounds.top+px(1),bottom:bounds.bottom-px(1)};
+        let border=if focused{ACCENT}else{COLORREF(0x465147)};
+        rounded(item.hDC,bounds,border,px(18));
+        rounded(item.hDC,body,if pressed{COLORREF(0x465747)}else if hovered{COLORREF(0x39463b)}else{SURFACE},px(16));
+        let icon=RECT{left:body.left+px(11),right:body.left+px(47),..body};
+        icons::draw(item.hDC,glyph,icon,px(25)as f32,ACCENT);
+        let middle=(body.top+body.bottom)/2;
+        let words=RECT{left:icon.right+px(5),right:body.right-px(35),..body};
+        text_left(item.hDC,RECT{top:middle-px(20),bottom:middle+px(2),..words},title,TEXT,px(16));
+        text_left(item.hDC,RECT{top:middle+px(1),bottom:middle+px(19),..words},description,MUTED,px(12));
+        icons::draw(item.hDC,Glyph::ChevronRight,RECT{left:body.right-px(30),right:body.right-px(7),..body},px(17)as f32,MUTED);
+        return 1;
+    }
+    unsafe {choice_proc(hwnd,msg,wp,lp)}
+}
+
+#[cfg(test)]
+#[test]
+#[ignore="manual native UI preview"]
+fn render_add_pages_preview(){
+    let folder=std::path::PathBuf::from(std::env::var_os("SCOREDRAW_QA_PREVIEW_DIR").expect("preview folder"));
+    crate::reader::render_qa_preview(&folder.join("add-pages.bmp"),425,250,|dc|{
+        for (id,top) in [(1usize,20),(3usize,102)]{
+            let item=DRAWITEMSTRUCT{CtlType:ODT_BUTTON,CtlID:id as u32,hDC:dc,
+                rcItem:RECT{left:18,top,right:407,bottom:top+70},..Default::default()};
+            assert_eq!(unsafe{add_pages_proc(HWND(std::ptr::null_mut()),WM_DRAWITEM,WPARAM(id),LPARAM((&raw const item)as isize))},1);
+        }
+        let cancel=RECT{left:290,top:193,right:407,bottom:232};
+        rounded(dc,cancel,SURFACE,px_for_qa());
+        text(dc,cancel,tr!("Annulla","Cancel"),TEXT,14);
+    });
+}
+#[cfg(test)]
+fn px_for_qa()->i32{26}
 
 pub(crate) fn confirm_page_structure(owner: HWND) -> Result<bool> {
     let controls = [

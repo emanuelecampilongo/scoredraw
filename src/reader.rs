@@ -3339,6 +3339,28 @@ impl Surface {
     }
 }
 
+// Opt-in native component snapshots for layout QA; not a desktop screenshot.
+#[cfg(test)]
+pub(crate) fn render_qa_preview(path:&std::path::Path,width:i32,height:i32,draw:impl FnOnce(HDC)){
+    let _drawing=canvas::Startup::new().unwrap();
+    let target=unsafe{GetDC(None)};
+    let surface=Surface::new_pixels(target,width,height).unwrap();
+    unsafe{ReleaseDC(None,target);}
+    fill(surface.dc,RECT{left:0,top:0,right:width,bottom:height},BACKGROUND);
+    draw(surface.dc);
+    let _=unsafe{GdiFlush()};
+    let len=(width*height*4)as usize;
+    let pixels=unsafe{std::slice::from_raw_parts(surface.pixels.unwrap().as_ptr(),len)};
+    let mut bmp=Vec::with_capacity(len+54);
+    bmp.extend_from_slice(b"BM");bmp.extend_from_slice(&((len+54)as u32).to_le_bytes());
+    bmp.extend_from_slice(&[0;4]);bmp.extend_from_slice(&54u32.to_le_bytes());bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&width.to_le_bytes());bmp.extend_from_slice(&(-height).to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());bmp.extend_from_slice(&32u16.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());bmp.extend_from_slice(&(len as u32).to_le_bytes());
+    bmp.extend_from_slice(&[0;16]);bmp.extend_from_slice(pixels);
+    std::fs::write(path,bmp).unwrap();
+}
+
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {

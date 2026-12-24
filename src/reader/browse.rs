@@ -103,6 +103,9 @@ impl Home {
 #[derive(Clone, Copy)]
 struct Grid {
     search: RECT,
+    title: RECT,
+    subtitle: RECT,
+    edit_pdf: Option<RECT>,
     close: RECT,
     back: RECT,
     next: RECT,
@@ -113,30 +116,48 @@ struct Grid {
 }
 
 impl Grid {
-    fn new(layout: &Layout, multi: bool) -> Self {
+    fn new(layout: &Layout, multi: bool, editable: bool) -> Self {
         let v = layout.viewport;
         let px = |value| layout.px(value);
-        let close = rect(v.right - px(50), v.top + px(11), px(40), px(40));
-        let search = rect(close.left - px(255), v.top + px(14), px(190), px(33));
-        let list = RECT {
-            left: v.left + px(14), right: v.right - px(16),
-            top: v.top + px(if multi { 152 } else { 103 }), bottom: v.bottom - px(6),
+        let left = v.left + px(14);
+        let right = v.right - px(14);
+        let width = (right - left).max(1);
+        let gap = px(8);
+        let close = rect(right - px(40), v.top + px(11), px(40), px(40));
+        let row = v.top + px(11);
+        let edit_width = px(150).min(width * 52 / 100);
+        // Keep navigation and editing in a single, aligned command row.
+        // On portrait/narrow windows both actions move to a shared second row,
+        // never over the document title or the native search field.
+        let wrapped = editable && width < px(580);
+        let (search, edit_pdf, title_right, subtitle_y) = if wrapped {
+            let second = row + px(47);
+            let edit = rect(right - edit_width, second, edit_width, px(40));
+            let search = rect(left, second, (edit.left - gap - left).max(1), px(40));
+            (search, Some(edit), close.left - gap, second + px(45))
+        } else {
+            let edit = editable.then(|| rect(close.left - gap - edit_width, row, edit_width, px(40)));
+            let search_right = edit.map_or(close.left - gap, |r| r.left - gap);
+            let search_width = px(190).min((search_right - left - px(150)).max(px(76)));
+            let search = rect(search_right - search_width, row, search_width, px(40));
+            (search, edit, search.left - gap, row + px(45))
         };
-        let width = (list.right - list.left).max(1);
-        let cols = (width / px(206).max(1)).max(1) as usize;
-        let nav_width = ((width - px(10)) / 2).min(px(268));
+        let subtitle = rect(left, subtitle_y, width, px(34));
+        let extra = if wrapped { px(47) } else { 0 };
+        let list = RECT { left, right: v.right - px(16),
+            top: v.top + px(if multi { 152 } else { 103 }) + extra,
+            bottom: v.bottom - px(6) };
+        let list_width = (list.right - list.left).max(1);
+        let cols = (list_width / px(206).max(1)).max(1) as usize;
+        let nav_width = ((list_width - px(10)) / 2).min(px(268));
         Self {
-            close, search, list, cols,
-            back: rect(list.left, v.top + px(93), nav_width, px(47)),
-            next: rect(list.right - nav_width, v.top + px(93), nav_width, px(47)),
-            cell_width: width / cols as i32,
+            close, search, edit_pdf, subtitle, list, cols,
+            title: RECT { left, right:title_right, top:row, bottom:row+px(40) },
+            back: rect(list.left, v.top + px(93) + extra, nav_width, px(47)),
+            next: rect(list.right - nav_width, v.top + px(93) + extra, nav_width, px(47)),
+            cell_width: list_width / cols as i32,
             cell_height: px(262).max(1),
         }
-    }
-
-    fn edit_pdf(self, layout: &Layout) -> RECT {
-        let w = layout.px(155).min((self.list.right - self.list.left).max(1));
-        rect(self.list.right - w, layout.viewport.top + layout.px(54), w, layout.px(37))
     }
 
     fn cell(self, index: usize, scroll: i32) -> RECT {
@@ -217,6 +238,10 @@ fn scroll_bar(bounds: RECT, height: i32, scroll: i32, layout: &Layout) -> Option
 }
 
 impl Reader {
+    fn grid_layout(&self, layout: &Layout) -> Grid {
+        Grid::new(layout, self.scores.len() > 1, self.has_page_editor())
+    }
+
     fn browse_mode(&self) -> Option<Mode> {
         if self.startup_pending {
             None
@@ -237,7 +262,7 @@ impl Reader {
         self.browser.page_query.clear();
         self.browser.page_scroll = 0;
         let layout = Layout::new(hwnd, self.fullscreen.is_some());
-        let grid = Grid::new(&layout, self.scores.len() > 1);
+        let grid = self.grid_layout(&layout);
         if let Some(score) = self.scores.get(self.browser.score) {
             let row = (self.selected - score.first_page) as usize / grid.cols;
             self.browser.page_scroll = (row as i32).saturating_mul(grid.cell_height);
@@ -282,7 +307,7 @@ impl Reader {
             self.hide_search(hwnd);
             return;
         }
-        let bounds = match mode { Mode::Home => Home::new(layout).search, Mode::Pages => Grid::new(layout, self.scores.len() > 1).search };
+        let bounds = match mode { Mode::Home => Home::new(layout).search, Mode::Pages => self.grid_layout(layout).search };
         unsafe {
             if self.browser.edit.is_none() {
                 let Ok(edit) = CreateWindowExW(
@@ -405,7 +430,7 @@ impl Reader {
             return;
         }
         let layout = Layout::new(hwnd, self.fullscreen.is_some());
-        let grid = Grid::new(&layout, self.scores.len() > 1);
+        let grid = self.grid_layout(&layout);
         let distance = match key {
             0x26 => -layout.px(54),
             0x28 => layout.px(54),
@@ -496,7 +521,7 @@ impl Reader {
         }
         let Some(score) = self.current_score() else { return };
         let layout = Layout::new(hwnd, self.fullscreen.is_some());
-        let columns = Grid::new(&layout, self.scores.len() > 1).cols as u32;
+        let columns = self.grid_layout(&layout).cols as u32;
         let row = (self.selected - score.first_page) / columns * columns + score.first_page;
         let end = (row + (columns * 2).min(24)).min(score.first_page + score.count);
         let pages = std::iter::once(self.selected).chain((row..end).filter(|&page| page != self.selected));
@@ -506,7 +531,7 @@ impl Reader {
     pub(super) fn update_thumbnails(&mut self, hwnd: HWND, layout: &Layout) {
         if !self.page_grid_open() { return; }
         if self.organizer_open() { self.update_organizer_thumbnails(hwnd,layout); return; }
-        let grid = Grid::new(layout, self.scores.len() > 1);
+        let grid = self.grid_layout(layout);
         let (first, count) = self.grid_pages().unwrap_or_default();
         let scroll = self.grid_scroll(grid, count);
         self.browser.page_scroll = scroll;
@@ -539,7 +564,7 @@ impl Reader {
             return;
         }
         let layout = Layout::new(hwnd, self.fullscreen.is_some());
-        let grid = Grid::new(&layout, self.scores.len() > 1);
+        let grid = self.grid_layout(&layout);
         let (first, count) = self.grid_pages().unwrap_or_default();
         let scroll = self.grid_scroll(grid, count);
         for index in grid.visible(count, scroll) {
@@ -579,7 +604,7 @@ impl Reader {
             && let Some(index) = key.index.checked_sub(first).map(|index| index as usize)
         {
             let layout = Layout::new(hwnd, self.fullscreen.is_some());
-            let grid = Grid::new(&layout, self.scores.len() > 1);
+            let grid = self.grid_layout(&layout);
             let scroll = self.grid_scroll(grid, count);
             if index < count && let Some(damage) = intersect(grid.cell(index, scroll), grid.list) {
                 repaint_rect(hwnd, damage);
@@ -589,7 +614,7 @@ impl Reader {
 
     fn grid_click(&mut self, hwnd: HWND, grid: Grid, point: POINT, layout: &Layout) {
         if inside(grid.close, point) { self.close_drawer(hwnd); return; }
-        if self.can_organize_pages() && inside(grid.edit_pdf(layout),point) {self.start_organizer(hwnd);return;}
+        if self.can_organize_pages() && grid.edit_pdf.is_some_and(|r|inside(r,point)) {self.start_organizer(hwnd);return;}
         let step = if self.scores.len() < 2 { 0 } else if inside(grid.back, point) { -1 } else if inside(grid.next, point) { 1 } else { 0 };
         let score = self.browser.score.saturating_add_signed(step);
         if step != 0 && score != self.browser.score && score < self.scores.len() {
@@ -626,7 +651,7 @@ impl Reader {
                 self.scroll_browse(hwnd, Mode::Home, &layout, scroll);
             }
             Some(Mode::Pages) if inside(layout.viewport, point) => {
-                let grid = Grid::new(&layout, self.scores.len() > 1);
+                let grid = self.grid_layout(&layout);
                 let scroll = self.grid_scroll(grid, self.grid_pages().map_or(0, |(_, count)| count)).saturating_sub(delta);
                 self.scroll_browse(hwnd, Mode::Pages, &layout, scroll);
             }
@@ -645,7 +670,7 @@ impl Reader {
         let Some(mode) = self.browse_mode() else { return false };
         let layout = Layout::new(hwnd, self.fullscreen.is_some());
         let home = Home::new(&layout);
-        let grid = Grid::new(&layout, self.scores.len() > 1);
+        let grid = self.grid_layout(&layout);
         if self.browser.grab.is_some_and(|grab| grab.id != id) { return inside(layout.viewport, point); }
         let count = self.grid_pages().map_or(0, |(_, count)| count);
         match msg {
@@ -703,13 +728,13 @@ impl Reader {
         } else {
             self.browser.page_scroll = scroll;
             self.update_thumbnails(hwnd, layout);
-            Grid::new(layout, self.scores.len() > 1).list
+            self.grid_layout(layout).list
         };
         repaint_rect(hwnd, RECT { right: list.right + layout.px(14), ..list });
     }
 
     pub(super) fn browse_hover(&mut self, hwnd: HWND, point: Option<POINT>) {
-        if self.organizer_open() {return;}
+        if self.organizer_open() { self.organizer_hover(hwnd,point);return; }
         let Some(mode) = self.browse_mode() else {
             self.browser.hover = None;
             return;
@@ -722,10 +747,10 @@ impl Reader {
         let hit = |point: POINT| -> Option<(RECT, bool)> {
             match mode {
                 Mode::Pages => {
-                    let grid = Grid::new(&layout, self.scores.len() > 1);
+                    let grid = self.grid_layout(&layout);
                     let count = self.grid_pages().map_or(0, |(_, count)| count);
                     let scroll = self.grid_scroll(grid, count);
-                    [Some(grid.close), self.can_organize_pages().then_some(grid.edit_pdf(&layout)), (self.browser.score > 0).then_some(grid.back),
+                    [Some(grid.close), grid.edit_pdf, (self.browser.score > 0).then_some(grid.back),
                         (self.browser.score + 1 < self.scores.len()).then_some(grid.next)]
                         .into_iter().flatten()
                         .chain(grid.visible(count, scroll)
@@ -827,33 +852,28 @@ impl Reader {
 
     pub(super) fn draw_page_grid(&self, dc: HDC, layout: &Layout, damage: RECT) {
         if self.organizer_open(){self.draw_organizer(dc,layout,damage);return;}
-        let grid = Grid::new(layout, self.scores.len() > 1);
-        let v = layout.viewport;
+        let grid = self.grid_layout(layout);
         let px = |value| layout.px(value);
         let Some(score) = self.scores.get(self.browser.score) else { return };
         if damage.top < grid.list.top {
-            text_left(dc, RECT { left: v.left + px(15), right: grid.search.left - px(5), top: v.top + px(6), bottom: v.top + px(54) },
-                tr!("Vai a pagina", "Go to page"), TEXT, px(23));
+            text_left(dc, grid.title, tr!("Vai a pagina", "Go to page"), TEXT, px(23));
             rounded(dc, grid.search, SURFACE, px(14));
             self.draw_search_fallback(dc, layout, grid.search, Mode::Pages);
             icons::draw(dc, Glyph::Search, RECT { right: grid.search.left + px(31), ..grid.search },
                 px(17) as f32, MUTED);
             browse_icon(dc, grid.close, Glyph::X,
                 self.browser.hover.is_some_and(|point| inside(grid.close, point)), ACCENT, layout.scale);
-            let mut title_bounds = RECT { top: v.top + px(56), bottom: v.top + px(89), ..grid.list };
-            if self.can_organize_pages() {
-                let edit = grid.edit_pdf(layout);
-                let hot = self.browser.hover.is_some_and(|point| inside(edit, point));
-                rounded(dc, edit, if hot { blend_color(SURFACE, ACCENT, 26) } else { SURFACE }, px(14));
-                let icon = RECT { right: edit.left + px(35), ..edit };
-                icons::draw(dc, Glyph::EditPdf, icon, px(21) as f32, ACCENT);
+            if let Some(edit) = grid.edit_pdf {
+                let enabled = self.can_organize_pages();
+                let hot = enabled && self.browser.hover.is_some_and(|point| inside(edit, point));
+                let ink = if enabled { BACKGROUND } else { DISABLED_TEXT };
+                rounded(dc, edit, if !enabled { PANEL } else if hot { blend_color(ACCENT, TEXT, 25) } else { ACCENT }, px(25));
+                let icon = RECT { left:edit.left + px(7), right: edit.left + px(39), ..edit };
+                icons::draw(dc, Glyph::EditPdf, icon, px(21) as f32, ink);
                 text_left(dc, RECT { left: icon.right, right: edit.right - px(8), ..edit },
-                    tr!("Modifica PDF", "Edit PDF"), TEXT, px(15));
-                title_bounds.right = edit.left - px(8);
-                text_left(dc, title_bounds, &score.title, MUTED, px(15));
-            } else {
-                text(dc, title_bounds, &score.title, MUTED, px(15));
+                    tr!("Modifica PDF", "Edit PDF"), ink, px(15));
             }
+            text(dc, grid.subtitle, &score.title, MUTED, px(15));
             fill(dc, RECT { top: grid.list.top - px(5), bottom: grid.list.top - px(4), ..grid.list }, SURFACE);
             if self.scores.len() > 1 {
                 let previous = self.browser.score.checked_sub(1).and_then(|index| self.scores.get(index));
@@ -1071,13 +1091,19 @@ mod tests {
             for width in [340.0, 410.0, 650.0, 1000.0] {
                 let area = rect(0, 0, (width * scale) as i32, (800.0 * scale) as i32);
                 let layout = Layout { client: area, viewport: area, strip: None, scale, dpi: scale };
-                let grid = Grid::new(&layout, false);
-                let edit = grid.edit_pdf(&layout);
+                let grid = Grid::new(&layout, false, true);
+                let edit = grid.edit_pdf.unwrap();
                 assert!(edit.left >= area.left && edit.right <= area.right);
                 assert!(edit.bottom < grid.list.top);
-                assert!(intersect(edit, grid.search).is_none());
-                assert!(intersect(edit, grid.close).is_none());
+                assert_eq!(edit.top,grid.search.top);
+                assert_eq!(edit.bottom,grid.search.bottom);
                 assert!(edit.right - edit.left >= layout.px(140));
+                let all=[edit,grid.search,grid.close,grid.title,grid.subtitle];
+                for (i,r) in all.iter().enumerate() {
+                    assert!(r.right>r.left && r.bottom>r.top, "invalid header bounds");
+                    for q in &all[i+1..] { assert!(intersect(*r,*q).is_none(), "header overlap: {width} {scale}"); }
+                }
+                assert!(Grid::new(&layout, true, false).edit_pdf.is_none());
             }
         }
     }
@@ -1086,7 +1112,7 @@ mod tests {
     fn thumbnail_grid_only_requests_rows_near_the_viewport() {
         let viewport = rect(0, 0, 940, 740);
         let layout = Layout { client: viewport, viewport, strip: None, scale: 1.0, dpi: 1.0 };
-        let grid = Grid::new(&layout, false);
+        let grid = Grid::new(&layout, false, false);
         let pages = grid.visible(1000, 4 * grid.cell_height);
         assert_eq!(pages.start, 4 * grid.cols);
         assert!(pages.len() < 30);

@@ -98,6 +98,7 @@ const READING_SAVE_TIMER: usize = 10;
 const THUMBNAIL_WARMUP_TIMER: usize = 11;
 const GRID_LOADING_TIMER: usize = 12;
 const PAGE_PREPARE_TIMER: usize = 13;
+const BOOKMARK_LOADING_TIMER: usize = 15;
 const VIEW_SETTLE_MS: u32 = 130;
 const INK_SAVE_MS: u32 = 180;
 const ZOOM_TIME: Duration = Duration::from_millis(170);
@@ -562,6 +563,7 @@ struct Reader {
     bookmark_source: Option<ScoreFile>,
     bookmark_status: String,
     bookmark_loading: Option<mpsc::Receiver<std::result::Result<Bookmarks, String>>>,
+    bookmark_loading_since: Option<Instant>,
     pending_drawer: Option<Sheet>,
     drawer_tool: Option<Tool>,
     exporting: Option<mpsc::Receiver<std::result::Result<tools::Finalized, String>>>,
@@ -698,6 +700,7 @@ impl Reader {
             WM_TIMER if wp.0 == READING_SAVE_TIMER => self.save_reading_position(hwnd),
             WM_TIMER if wp.0 == THUMBNAIL_WARMUP_TIMER => self.warm_thumbnails(hwnd),
             WM_TIMER if wp.0 == GRID_LOADING_TIMER => self.tick_grid_loading(hwnd),
+            WM_TIMER if wp.0 == BOOKMARK_LOADING_TIMER => self.tick_bookmark_loading(hwnd),
             WM_TIMER if wp.0 == PAGE_PREPARE_TIMER => self.prepare_neighbor(hwnd),
             WM_TIMER | ANIMATION_FRAME if msg == ANIMATION_FRAME || wp.0 == RADIAL_TIMER => {
                 let finished = self.animate_frame(hwnd);
@@ -1087,10 +1090,7 @@ impl Reader {
         self.cache.clear();
         self.queued.clear();
         self.scores.clear();
-        self.bookmarks = None;
-        self.bookmark_add_menu = false;
-        self.bookmark_loading = None;
-        self.bookmark_source = None;
+        self.reset_bookmark_state(hwnd);
         self.ink = Ink::default();
         self.recovered_page = false;
         self.overlay.dismiss_drawer();
@@ -1465,10 +1465,7 @@ impl Reader {
             self.view = View::default();
             self.view_moving = false;
             self.zoom_animation = None;
-            if self.current_score().is_some_and(|score| score.source.is_none())
-                || self.overlay.drawer && self.overlay.sheet == Some(Sheet::Bookmarks) {
-                self.load_bookmarks(hwnd);
-            }
+            self.sync_bookmarks_for_score(hwnd);
             self.refresh(hwnd);
         }
     }

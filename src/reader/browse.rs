@@ -1031,7 +1031,7 @@ fn loading_bounds(card: RECT, layout: &Layout) -> RECT {
     rect(x - radius, y - radius, 2 * radius, 2 * radius)
 }
 
-fn draw_grid_loading(dc: HDC, area: RECT, color: COLORREF, elapsed: Duration) {
+pub(super) fn draw_grid_loading(dc: HDC, area: RECT, color: COLORREF, elapsed: Duration) {
     let Some(canvas) = Canvas::new(dc) else { return };
     let radius = (area.right - area.left) as f32 * 0.34;
     let x = (area.left + area.right) as f32 / 2.0;

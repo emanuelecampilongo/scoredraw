@@ -225,6 +225,7 @@ pub struct Model<'a> {
     pub selected_bookmark: Option<usize>,
     pub selected_bookmark_title: Option<&'a str>,
     pub bookmark_status: &'a str,
+    pub bookmark_loading: bool,
     pub bookmark_add_menu: bool,
     pub can_add_bookmark_child: bool,
 }
@@ -300,6 +301,7 @@ pub struct Card {
     pub favorite_bar: Option<Scrollbar>,
     pub scale: f32,
     pub meter: Option<(RECT, Meter)>,
+    pub bookmark_spinner: Option<RECT>,
 }
 
 pub enum Meter {
@@ -517,22 +519,22 @@ impl Overlay {
             card.icon([216, 7, 34, 30], Glyph::Minus, Event::AudioCompact(slot), true);
             card.icon([253, 7, 34, 30], Glyph::X, Event::AudioClose(slot), true);
             if slot == 0 {
-                card.button([13, 51, 34, 34], "−", Event::Bpm(-1), false);
+                card.stepper([13, 51, 34, 34], Event::Bpm(-1), true);
                 card.label([48, 51, 202, 34], format!("{} BPM", data.bpm), 16, false);
-                card.button([251, 51, 34, 34], "+", Event::Bpm(1), false);
+                card.stepper([251, 51, 34, 34], Event::Bpm(1), true);
                 card.slider(
                     [12, 85, 274, 37],
                     SliderKind::Bpm,
                     (f32::from(data.bpm) - 30.0) / 270.0,
                 );
-                card.button([13, 124, 34, 34], "−", Event::Beats(-1), false);
+                card.stepper([13, 124, 34, 34], Event::Beats(-1), true);
                 card.label(
                     [48, 124, 202, 34],
                     trf!("{} battiti per battuta", "{} beats per bar", data.beats),
                     14,
                     false,
                 );
-                card.button([251, 124, 34, 34], "+", Event::Beats(1), false);
+                card.stepper([251, 124, 34, 34], Event::Beats(1), true);
                 card.slider(
                     [12, 157, 274, 36],
                     SliderKind::Beats,
@@ -623,7 +625,7 @@ impl Overlay {
             Sheet::Style => card.style(self, data),
             Sheet::Preferences => card.preferences(data),
         }
-        let add_menu = (sheet == Sheet::Bookmarks && data.bookmark_add_menu && self.drawer)
+        let add_menu = (sheet == Sheet::Bookmarks && data.bookmark_add_menu && !data.bookmark_loading && self.drawer)
             .then(|| Card::bookmark_add_popup(viewport, card.rect, scale, data));
         cards.push(card);
         cards.sort_by_key(|card| card.dock);
@@ -813,6 +815,7 @@ impl Card {
             favorite_labels_start: usize::MAX,
             favorite_bar: None,
             meter: None,
+            bookmark_spinner: None,
             scale,
         }
     }
@@ -907,6 +910,18 @@ impl Card {
         self.menu_item(rect, "", icon, event, enabled);
     }
 
+    fn stepper(&mut self, rect: [i32; 4], event: Event, enabled: bool) {
+        let increasing = match event {
+            Event::Width(delta) | Event::Opacity(delta) => delta > 0,
+            Event::Bpm(delta) => delta > 0,
+            Event::Beats(delta) => delta > 0,
+            _ => return,
+        };
+        // Same centred vector glyph path as every icon button, including hover
+        // and disabled states. No font characters or text baseline are involved.
+        self.icon(rect, if increasing { Glyph::Plus } else { Glyph::Minus }, event, enabled);
+    }
+
     pub fn menu_item(
         &mut self,
         rect: [i32; 4],
@@ -946,19 +961,28 @@ impl Card {
     fn bookmarks(&mut self, data: &Model<'_>) {
         use Event as E;
         let selected = data.selected_bookmark.unwrap_or(0);
-        let selected_enabled = data.selected_bookmark.is_some() && data.can_add_bookmark;
+        let selected_enabled = !data.bookmark_loading && data.selected_bookmark.is_some() && data.can_add_bookmark;
         for (i, (icon, event, enabled)) in [
             (Glyph::Pencil, E::BookmarkEdit(selected), selected_enabled),
             (Glyph::Trash, E::BookmarkDelete(selected), selected_enabled),
-            (Glyph::Plus, E::BookmarkAddMenu, data.can_add_bookmark),
+            (Glyph::Plus, E::BookmarkAddMenu, data.can_add_bookmark && !data.bookmark_loading),
         ].into_iter().enumerate() {
             let x = if i == 2 { 330 } else { 14 + i as i32 * 51 };
             self.icon([x, 49, 42, 34], icon, event, enabled);
         }
-        if data.bookmark_add_menu {
+        if data.bookmark_add_menu && !data.bookmark_loading {
             if let Some(button) = self.buttons.last_mut() {
                 button.active = true;
             }
+        }
+        if data.bookmark_loading {
+            // Centre the loading group in the whole available body, even on tall windows.
+            let height = ((self.rect.bottom - self.rect.top) as f32 / self.scale).round() as i32;
+            let middle = (BOOKMARK_ROW_TOP + height) / 2;
+            self.bookmark_spinner = Some(self.rect([BOOKMARK_WIDTH / 2 - 20, middle - 34, 40, 40]));
+            self.label([14, middle + 12, BOOKMARK_WIDTH - 28, 28],
+                tr!("Lettura dei segnalibri\u{2026}", "Reading bookmarks\u{2026}"), 14, true);
+            return;
         }
         self.label([14, 86, 355, 25], data.bookmark_status, 12, true);
         for (row, item) in data.bookmarks.iter().enumerate() {
@@ -1068,13 +1092,7 @@ impl Card {
             }
         }
         if data.tool != Tool::Rectangle {
-            self.action(
-                [16, 176, 43, 40],
-                "−",
-                Event::Width(-1),
-                false,
-                data.style.width > 0.0005,
-            );
+            self.stepper([16, 176, 43, 40], Event::Width(-1), data.style.width > 0.0005);
             self.label(
                 [63, 144, 194, 30],
                 trf!(
@@ -1090,26 +1108,14 @@ impl Card {
                 SliderKind::Width,
                 width_ratio(data.style.width),
             );
-            self.action(
-                [261, 176, 43, 40],
-                "+",
-                Event::Width(1),
-                false,
-                data.style.width < 0.06,
-            );
+            self.stepper([261, 176, 43, 40], Event::Width(1), data.style.width < 0.06);
         }
         let y = if data.tool == Tool::Rectangle {
             144
         } else {
             218
         };
-        self.action(
-            [16, y + 32, 43, 40],
-            "−",
-            Event::Opacity(-1),
-            false,
-            data.style.opacity > 0,
-        );
+        self.stepper([16, y + 32, 43, 40], Event::Opacity(-1), data.style.opacity > 0);
         self.label(
             [63, y, 194, 31],
             trf!(
@@ -1125,13 +1131,7 @@ impl Card {
             SliderKind::Opacity,
             f32::from(data.style.opacity) / 255.0,
         );
-        self.action(
-            [261, y + 32, 43, 40],
-            "+",
-            Event::Opacity(1),
-            false,
-            data.style.opacity < 255,
-        );
+        self.stepper([261, y + 32, 43, 40], Event::Opacity(1), data.style.opacity < 255);
         self.button(
             [16, y + 75, 288, 33],
             tr!("Colore personalizzato…", "Custom color…"),
@@ -1291,6 +1291,35 @@ mod tests {
                     let start = bookmark_menu_start(count, 5, Some(selected), rows);
                     assert!(start <= selected && selected < start + rows);
                     assert!(start <= count.saturating_sub(rows));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn steppers_use_identically_centered_vector_icons_and_keep_disabled_hit_policy() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for (decrease, increase) in [
+                (Event::Width(-1), Event::Width(1)),
+                (Event::Opacity(-1), Event::Opacity(1)),
+                (Event::Bpm(-1), Event::Bpm(1)),
+                (Event::Beats(-1), Event::Beats(1)),
+            ] {
+                for enabled in [true, false] {
+                    let mut card = Card::new(0, 0, 500, 300, scale, None);
+                    card.stepper([12, 16, 43, 40], decrease, true);
+                    card.stepper([12, 72, 43, 40], increase, enabled);
+                    let minus = &card.buttons[0];
+                    let plus = &card.buttons[1];
+                    assert!(matches!(minus.icon, Some(Glyph::Minus)));
+                    assert!(matches!(plus.icon, Some(Glyph::Plus)));
+                    assert!(minus.text.is_empty() && plus.text.is_empty());
+                    assert_eq!(minus.rect.left, plus.rect.left);
+                    assert_eq!(minus.rect.right, plus.rect.right);
+                    assert!(((minus.rect.bottom - minus.rect.top) - (plus.rect.bottom - plus.rect.top)).abs() <= 1);
+                    let center = |rect: RECT| POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+                    assert_eq!(card.grab(1, center(minus.rect)).event, Some(decrease));
+                    assert_eq!(card.grab(1, center(plus.rect)).event, enabled.then_some(increase));
                 }
             }
         }

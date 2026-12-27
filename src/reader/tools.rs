@@ -73,6 +73,7 @@ impl Reader {
             return;
         }
         self.chrome_menu = None;
+        if sheet != Sheet::Bookmarks { self.stop_bookmark_spinner(hwnd); }
         if self.page_grid_open() && sheet != Sheet::Page {
             self.leave_page_grid();
             self.overlay.dismiss_drawer();
@@ -96,6 +97,7 @@ impl Reader {
     }
 
     pub(super) fn close_drawer(&mut self, hwnd: HWND) {
+        self.stop_bookmark_spinner(hwnd);
         self.pending_drawer = None;
         self.bookmark_add_menu = false;
         if self.page_grid_open() { self.leave_page_grid(); }
@@ -361,7 +363,7 @@ impl Reader {
                 concert_navigation: self.concert.then(|| {
                     [self.score_destination(-1).is_some(), self.score_destination(1).is_some()]
                 }),
-                can_add_bookmark: self.bookmarks.is_some() && !self.original_export,
+                can_add_bookmark: self.bookmark_loading.is_none() && self.bookmarks.is_some() && !self.original_export,
                 bpm: self.settings.bpm,
                 beats: self.settings.beats,
                 tuning_hz: self.settings.tuning_hz,
@@ -377,6 +379,7 @@ impl Reader {
                 selected_bookmark: selected_bookmark.map(|(index, _)| index),
                 selected_bookmark_title: selected_bookmark.map(|(_, entry)| entry.title.as_str()),
                 bookmark_status: &self.bookmark_status,
+                bookmark_loading: self.bookmark_loading.is_some(),
                 bookmark_add_menu: self.bookmark_add_menu,
                 can_add_bookmark_child: !self.original_export && self.overlay.selected_bookmark
                     .and_then(|index| self.bookmarks.as_ref()?.entries.get(index))
@@ -481,7 +484,7 @@ impl Reader {
             Event::BookmarkAddMenu => {
                 if self.bookmark_add_menu {
                     self.close_bookmark_add_menu();
-                } else if self.bookmarks.is_some() && !self.original_export {
+                } else if self.bookmark_loading.is_none() && self.bookmarks.is_some() && !self.original_export {
                     // Reveal an existing selected child if its parent was collapsed,
                     // while keeping unrelated branches in their previous state.
                     if let Some((index, bookmarks)) = self.overlay.selected_bookmark.zip(self.bookmarks.as_ref())
@@ -788,35 +791,91 @@ impl Reader {
         }
     }
 
-    pub(super) fn load_bookmarks(&mut self, hwnd: HWND) {
-        let Some(source) = self.current_score().and_then(|score| score.source.clone()) else {
-            self.bookmark_add_menu = false;
-            self.bookmark_source = None;
-            self.bookmark_loading = None;
-            self.bookmarks = None;
-            self.collapsed_bookmarks.clear();
-            self.overlay.selected_bookmark = None;
-            self.bookmark_status = tr!("Nessun PDF per questo segnaposto.", "No PDF for this placeholder.").into();
-            return;
-        };
-        if self.bookmark_source.as_ref() == Some(&source) {
+    fn bookmark_spinner_visible(&self) -> bool {
+        self.bookmark_loading.is_some() && self.overlay.drawer && self.overlay.sheet == Some(Sheet::Bookmarks)
+    }
+
+    fn sync_bookmark_spinner(&mut self, hwnd: HWND) {
+        if self.bookmark_spinner_visible() {
+            if self.bookmark_loading_since.is_none() &&
+                unsafe { SetTimer(Some(hwnd), BOOKMARK_LOADING_TIMER, 85, None) } != 0
+            {
+                self.bookmark_loading_since = Some(Instant::now());
+            }
+        } else {
+            self.stop_bookmark_spinner(hwnd);
+        }
+    }
+
+    fn stop_bookmark_spinner(&mut self, hwnd: HWND) {
+        if self.bookmark_loading_since.take().is_some() {
+            let _ = unsafe { KillTimer(Some(hwnd), BOOKMARK_LOADING_TIMER) };
+        }
+    }
+
+    pub(super) fn tick_bookmark_loading(&mut self, hwnd: HWND) {
+        if !self.bookmark_spinner_visible() {
+            self.stop_bookmark_spinner(hwnd);
             return;
         }
-        let Some(store) = self.store.clone() else {
-            return;
-        };
-        self.bookmark_add_menu = false;
-        self.bookmark_source = Some(source.clone());
+        let layout = Layout::new(hwnd, self.fullscreen.is_some());
+        for rect in self.cards(&layout).iter().filter_map(|card| card.bookmark_spinner) {
+            if let Some(bounds) = intersect(rect, layout.viewport) {
+                repaint_rect(hwnd, bounds);
+            }
+        }
+    }
+
+    pub(super) fn reset_bookmark_state(&mut self, hwnd: HWND) {
+        // Drop the receiver before changing the source or starting another worker.
+        // Old notifications are harmless: only the current receiver can supply a result.
+        self.bookmark_loading = None;
+        self.stop_bookmark_spinner(hwnd);
+        self.bookmark_source = None;
         self.bookmarks = None;
+        self.bookmark_add_menu = false;
         self.collapsed_bookmarks.clear();
         self.overlay.selected_bookmark = None;
         self.overlay.bookmark_offset = 0;
         self.bookmark_wheel_delta = 0;
-        self.bookmark_status = tr!("Lettura dei segnalibri…", "Reading bookmarks…").into();
+        self.bookmark_status.clear();
+    }
+
+    pub(super) fn sync_bookmarks_for_score(&mut self, hwnd: HWND) {
+        if self.overlay.drawer && self.overlay.sheet == Some(Sheet::Bookmarks)
+            || self.current_score().is_some_and(|score| score.source.is_none())
+        {
+            self.load_bookmarks(hwnd);
+        } else if self.bookmark_source.as_ref() != self.current_score().and_then(|score| score.source.as_ref()) {
+            self.reset_bookmark_state(hwnd);
+        }
+    }
+
+    pub(super) fn load_bookmarks(&mut self, hwnd: HWND) {
+        let Some(source) = self.current_score().and_then(|score| score.source.clone()) else {
+            self.reset_bookmark_state(hwnd);
+            self.bookmark_status = tr!("Nessun PDF per questo segnaposto.", "No PDF for this placeholder.").into();
+            return;
+        };
+        if self.bookmark_source.as_ref() == Some(&source) {
+            // A hidden drawer keeps its useful in-flight read but no animation timer.
+            self.sync_bookmark_spinner(hwnd);
+            return;
+        }
+        self.reset_bookmark_state(hwnd);
+        let Some(store) = self.store.clone() else {
+            self.bookmark_status = tr!("Segnalibri non disponibili", "Bookmarks unavailable").into();
+            return;
+        };
+        self.bookmark_source = Some(source.clone());
+        self.bookmark_status = tr!("Lettura dei segnalibri\u{2026}", "Reading bookmarks\u{2026}").into();
         match background(hwnd, "leggi-segnalibri", move || {
             Bookmarks::read(&source, &store).map_err(|error| error.to_string())
         }) {
-            Ok(rx) => self.bookmark_loading = Some(rx),
+            Ok(rx) => {
+                self.bookmark_loading = Some(rx);
+                self.sync_bookmark_spinner(hwnd);
+            }
             Err(error) => {
                 self.bookmark_source = None;
                 self.bookmark_status = error.to_string();
@@ -940,11 +999,18 @@ impl Reader {
         }
     }
 
-    pub(super) fn pdf_edit_result(&mut self, hwnd: HWND) {
+    fn poll_bookmark_result(&mut self, hwnd: HWND) {
+        if self.bookmark_loading.is_some()
+            && self.bookmark_source.as_ref() != self.current_score().and_then(|score| score.source.as_ref())
+        {
+            self.reset_bookmark_state(hwnd);
+            return;
+        }
         if let Some(rx) = &self.bookmark_loading
             && let Some(result) = try_result(rx)
         {
             self.bookmark_loading = None;
+            self.stop_bookmark_spinner(hwnd);
             match result {
                 Ok(bookmarks) => {
                     self.bookmark_status = bookmark_count(bookmarks.entries.len());
@@ -952,13 +1018,18 @@ impl Reader {
                 }
                 Err(error) => {
                     self.bookmark_source = None;
+                    self.bookmarks = None;
                     self.bookmark_status = trf!(
-                        "Segnalibri non disponibili · {error}",
-                        "Bookmarks unavailable · {error}"
+                        "Segnalibri non disponibili \u{00b7} {error}",
+                        "Bookmarks unavailable \u{00b7} {error}"
                     );
                 }
             }
         }
+    }
+
+    pub(super) fn pdf_edit_result(&mut self, hwnd: HWND) {
+        self.poll_bookmark_result(hwnd);
         if let Some(rx) = &self.exporting
             && let Some(result) = try_result(rx)
         {
@@ -1110,6 +1181,12 @@ impl Reader {
             } else { None };
             let px = |n: f32| (n * card.scale).round() as i32;
             rounded(dc, card.rect, PANEL, px(28.0));
+            if let Some(spinner) = card.bookmark_spinner
+                && intersect(spinner, affected).is_some()
+            {
+                let elapsed = self.bookmark_loading_since.map_or(Duration::ZERO, |start| start.elapsed());
+                browse::draw_grid_loading(dc, spinner, ACCENT, elapsed);
+            }
             if let Some(section) = card.section {
                 rounded(dc, section, BACKGROUND, px(20.0));
             }
@@ -2085,6 +2162,138 @@ pub(super) fn settings_dialog(hwnd: HWND, state: &RefCell<Reader>) {
 #[cfg(test)]
 mod toast_tests {
     use super::*;
+
+    #[test]
+    fn bookmark_spinner_lifetime_tracks_visible_reading_and_drops_stale_sources() {
+        let hwnd = unsafe { CreateWindowExW(
+            WINDOW_EX_STYLE::default(), w!("STATIC"), w!("ScoreDraw bookmark reading test"),
+            WS_POPUP, 0, 0, 950, 620, None, None, None, None,
+        ) }.unwrap();
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
+        }
+        let _window = HiddenWindow(hwnd);
+        let scratch = crate::data::Scratch::new();
+        let info = |index, name: &str| {
+            let path = scratch.0.join(name);
+            std::fs::write(&path, name).unwrap();
+            let source = crate::data::ScoreFile::open(&path).unwrap().0;
+            ScoreInfo { title: name.into(), source: Some(source), retained: None,
+                first_page: index, count: 1, pdf_start: 0, pdf_count: 1,
+                entry: ScoreEntry::Whole(path) }
+        };
+        let mut reader = Reader {
+            scores: vec![info(0, "a.pdf"), info(1, "b.pdf")],
+            total: 2,
+            ..Reader::default()
+        };
+        reader.overlay.open(Sheet::Bookmarks);
+        let (tx, rx) = mpsc::channel();
+        reader.bookmark_source = reader.scores[0].source.clone();
+        reader.bookmark_loading = Some(rx);
+        reader.sync_bookmark_spinner(hwnd);
+        assert!(reader.bookmark_spinner_visible() && reader.bookmark_loading_since.is_some());
+        reader.overlay.close();
+        reader.sync_bookmark_spinner(hwnd);
+        assert!(!reader.bookmark_spinner_visible());
+        assert!(reader.bookmark_loading.is_some() && reader.bookmark_loading_since.is_none());
+        reader.overlay.open(Sheet::Bookmarks);
+        reader.sync_bookmark_spinner(hwnd);
+        assert!(reader.bookmark_loading_since.is_some());
+        tx.send(Ok(Bookmarks::default())).unwrap();
+        reader.poll_bookmark_result(hwnd);
+        assert!(reader.bookmark_loading.is_none() && reader.bookmark_loading_since.is_none());
+        assert!(reader.bookmarks.as_ref().is_some_and(|bookmarks| bookmarks.entries.is_empty()));
+        assert_eq!(reader.bookmark_status, bookmark_count(0));
+
+        // A replaced source must drop its receiver even when a new read cannot
+        // start (no store). An old result must never repopulate the new panel.
+        let (stale_tx, stale_rx) = mpsc::channel();
+        reader.bookmark_loading = Some(stale_rx);
+        reader.sync_bookmark_spinner(hwnd);
+        reader.selected = 1;
+        reader.sync_bookmarks_for_score(hwnd);
+        assert!(stale_tx.send(Ok(Bookmarks::default())).is_err());
+        assert!(reader.bookmark_loading.is_none() && reader.bookmark_loading_since.is_none());
+        assert!(reader.bookmarks.is_none() && reader.bookmark_source.is_none());
+
+        // Error on the current read also stops the animation and retains the error;
+        // it must not appear as an empty successful list.
+        let (tx, rx) = mpsc::channel();
+        reader.bookmark_source = reader.scores[1].source.clone();
+        reader.bookmark_loading = Some(rx);
+        reader.sync_bookmark_spinner(hwnd);
+        tx.send(Err("synthetic read failure".into())).unwrap();
+        reader.poll_bookmark_result(hwnd);
+        assert!(reader.bookmark_loading.is_none() && reader.bookmark_loading_since.is_none());
+        assert!(reader.bookmarks.is_none() && reader.bookmark_source.is_none());
+        assert!(reader.bookmark_status.contains("synthetic read failure"));
+    }
+
+    #[test]
+    #[ignore="manual native UI preview"]
+    fn render_bookmark_loading_preview() {
+        let folder = PathBuf::from(std::env::var_os("SCOREDRAW_QA_PREVIEW_DIR").expect("preview folder"));
+        crate::language::apply(crate::language::LanguagePreference::English);
+        let (_tx, rx) = mpsc::channel();
+        let mut reader = Reader { total: 24, bookmark_loading: Some(rx), ..Reader::default() };
+        reader.overlay.open(Sheet::Bookmarks);
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(55));
+            reader.overlay.tick();
+        }
+        for width in [1000, 460] {
+            let area = RECT { left: 0, top: 0, right: width, bottom: 560 };
+            let layout = Layout { client: area, viewport: area, strip: None, scale: 1.0, dpi: 1.0 };
+            let cards = reader.cards(&layout);
+            let drawer = cards.iter().find(|card| card.bookmark_spinner.is_some()).unwrap();
+            let spinner = drawer.bookmark_spinner.unwrap();
+            assert!(((spinner.left + spinner.right) - (drawer.rect.left + drawer.rect.right)).abs() <= 2);
+            assert!(drawer.buttons.iter().filter(|button| matches!(button.event,
+                Event::BookmarkAddMenu | Event::BookmarkEdit(_) | Event::BookmarkDelete(_))).all(|button| !button.enabled));
+            assert!(drawer.labels.iter().any(|label| label.rect.top > spinner.bottom &&
+                label.style == crate::canvas::TextStyle::Regular && label.text.contains("Reading bookmarks")));
+            for phase in [0u64, 340] {
+                reader.bookmark_loading_since = Some(Instant::now() - Duration::from_millis(phase));
+                crate::reader::render_qa_preview(&folder.join(format!("bookmark-loading-{width}-{phase}.bmp")), width, 560, |dc| {
+                    fill(dc, area, COLORREF(0x00f6f7f8));
+                    reader.draw_overlays(dc, &layout, area);
+                });
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="manual native UI preview"]
+    fn render_style_steppers_preview() {
+        let folder = PathBuf::from(std::env::var_os("SCOREDRAW_QA_PREVIEW_DIR").expect("preview folder"));
+        crate::language::apply(crate::language::LanguagePreference::English);
+        let mut reader = Reader { total: 24, tool: Tool::Pen, drawer_tool: Some(Tool::Pen), ..Reader::default() };
+        reader.settings.pen.width = 0.06;
+        reader.settings.pen.opacity = 255;
+        reader.overlay.open(Sheet::Style);
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(55));
+            reader.overlay.tick();
+        }
+        let area = RECT { left: 0, top: 0, right: 650, bottom: 620 };
+        let layout = Layout { client: area, viewport: area, strip: None, scale: 1.0, dpi: 1.0 };
+        let cards = reader.cards(&layout);
+        let drawer = cards.iter().find(|card| card.drawer).unwrap();
+        let minus = drawer.buttons.iter().find(|button| button.event == Event::Width(-1)).unwrap();
+        let plus = drawer.buttons.iter().find(|button| button.event == Event::Width(1)).unwrap();
+        assert!(minus.enabled && !plus.enabled);
+        let center = |rect: RECT| POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+        for (name, hover) in [("normal", None), ("hover", Some(center(minus.rect))),
+            ("disabled-hover", Some(center(plus.rect)))] {
+            reader.overlay_hover = hover;
+            crate::reader::render_qa_preview(&folder.join(format!("style-steppers-{name}.bmp")), 650, 620, |dc| {
+                fill(dc, area, COLORREF(0x00f6f7f8));
+                reader.draw_overlays(dc, &layout, area);
+            });
+        }
+    }
 
     #[test]
     #[ignore="manual native UI preview"]

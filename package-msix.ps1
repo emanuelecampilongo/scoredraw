@@ -1,10 +1,11 @@
 param(
     [string]$BuildDirectory = (Join-Path $PSScriptRoot 'target\release'),
     [string]$MakeAppx,
+    [string]$MakePri,
     [string]$IdentityName = 'ScoreDraw.Development',
     [string]$Publisher = 'CN=ScoreDraw Development',
     [string]$PublisherDisplayName = 'ScoreDraw',
-    [version]$Version = '0.4.38.0',
+    [version]$Version = '0.4.39.0',
     [string]$OutputDirectory = (Join-Path $PSScriptRoot 'target\msix')
 )
 
@@ -23,6 +24,23 @@ if (-not $MakeAppx) {
     }
 }
 if (-not $MakeAppx) { throw 'MakeAppx not found. Specify its path with -MakeAppx.' }
+if (-not $MakePri) {
+    $sibling = Join-Path (Split-Path -Parent $MakeAppx) 'makepri.exe'
+    if (Test-Path -LiteralPath $sibling -PathType Leaf) { $MakePri = $sibling }
+    else {
+        $command = Get-Command makepri.exe -ErrorAction SilentlyContinue
+        if ($command) { $MakePri = $command.Source }
+        else {
+            $bin = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Windows Kits\10\bin'
+            if (Test-Path -LiteralPath $bin) {
+                $MakePri = Get-ChildItem -LiteralPath $bin -Filter makepri.exe -Recurse |
+                    Where-Object { $_.Directory.Name -eq 'x64' } |
+                    Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            }
+        }
+    }
+}
+if (-not $MakePri) { throw 'MakePri not found. Specify its path with -MakePri.' }
 
 $build = (Resolve-Path -LiteralPath $BuildDirectory).ProviderPath
 $files = @('scoredraw.exe', 'pdfium.dll', 'PDFium-LICENSE')
@@ -110,7 +128,7 @@ foreach ($asset in $assetDefinitions) {
   <Applications>
     <Application Id="ScoreDraw" Executable="scoredraw.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements DisplayName="ScoreDraw" Description="Il lettore PDF pensato per i musicisti"
-                          BackgroundColor="#1B1E18" Square150x150Logo="Assets\Square150.png"
+                          BackgroundColor="transparent" Square150x150Logo="Assets\Square150.png"
                           Square44x44Logo="Assets\Square44.png" />
       <Extensions>
         <desktop7:Extension Category="windows.shortcut"
@@ -139,6 +157,23 @@ $manifest.Package.Identity.SetAttribute('Version', $Version.ToString())
 $manifest.Package.Identity.SetAttribute('ProcessorArchitecture', $architecture)
 $manifest.Package.Properties.PublisherDisplayName = $PublisherDisplayName
 $manifest.Save((Join-Path $stage 'AppxManifest.xml'))
+
+# Qualifier-named PNGs must be indexed in resources.pri; merely including them
+# in the archive does not register unplated alternatives with the shell.
+# Index only the manifest and visual assets, not the executable or DLL payload.
+$resourceWork = "$stage-pri"
+$resourceInput = Join-Path $resourceWork 'input'
+New-Item -ItemType Directory -Path $resourceInput | Out-Null
+Copy-Item -LiteralPath (Join-Path $stage 'AppxManifest.xml') -Destination $resourceInput
+Copy-Item -LiteralPath $assets -Destination $resourceInput -Recurse
+$config = Join-Path $resourceWork 'priconfig.xml'
+& $MakePri createconfig /cf $config /dq en-US
+if ($LASTEXITCODE -ne 0) { throw "MakePri createconfig failed: $LASTEXITCODE." }
+$pri = Join-Path $stage 'resources.pri'
+& $MakePri new /pr $resourceInput /cf $config /mn (Join-Path $resourceInput 'AppxManifest.xml') /of $pri
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $pri -PathType Leaf)) {
+    throw "MakePri resource indexing failed: $LASTEXITCODE."
+}
 
 $package = Join-Path $output "ScoreDraw-$Version-$architecture.msix"
 & $MakeAppx pack /d $stage /p $package /o

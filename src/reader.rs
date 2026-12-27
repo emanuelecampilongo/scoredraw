@@ -100,6 +100,72 @@ const GRID_LOADING_TIMER: usize = 12;
 const PAGE_PREPARE_TIMER: usize = 13;
 const BOOKMARK_LOADING_TIMER: usize = 15;
 const RENDER_RECOVERY_TIMER: usize = 0x3334;
+// These notifications have no payload: their worker stores the result in a
+// channel or shared save status before posting to the window. Coalescing
+// repeated notifications is safe only for this closed set.
+const COMPLETION_MESSAGES: [u32; 6] = [
+    render_queue::RENDER_RESULT, SAVE_RESULT, PDF_EDIT_RESULT,
+    annotations::RESULT, browse::RESULT, drafts::BATCH_DONE,
+];
+thread_local! {
+    static COMPLETION_RETRIES: RefCell<HashMap<isize, u8>> = RefCell::new(HashMap::new());
+}
+
+fn completion_bit(msg: u32) -> Option<u8> {
+    COMPLETION_MESSAGES.iter().position(|&value| value == msg).map(|index| 1 << index)
+}
+
+fn deferred_completion_pending(hwnd: HWND) -> bool {
+    COMPLETION_RETRIES.with(|pending| pending.borrow().contains_key(&(hwnd.0 as isize)))
+}
+
+fn defer_completion(hwnd: HWND, msg: u32) -> bool {
+    let Some(bit) = completion_bit(msg) else { return false };
+    let first = COMPLETION_RETRIES.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        let mask = pending.entry(hwnd.0 as isize).or_default();
+        let first = *mask == 0;
+        *mask |= bit;
+        first
+    });
+    if first {
+        // A coalesced, recurring timer tolerates a nested modal pump consuming
+        // a retry while Reader is still borrowed. The outer loop also polls.
+        unsafe { SetTimer(Some(hwnd), RENDER_RECOVERY_TIMER, 30, None) };
+    }
+    true
+}
+
+fn forget_completion(hwnd: HWND, msg: u32) {
+    let Some(bit) = completion_bit(msg) else { return };
+    let empty = COMPLETION_RETRIES.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        let key = hwnd.0 as isize;
+        if let Some(mask) = pending.get_mut(&key) {
+            *mask &= !bit;
+            if *mask == 0 {
+                pending.remove(&key);
+                return true;
+            }
+        }
+        false
+    });
+    if empty { let _ = unsafe { KillTimer(Some(hwnd), RENDER_RECOVERY_TIMER) }; }
+}
+
+fn recover_completions(hwnd: HWND, app: &mut Reader) {
+    let mask = COMPLETION_RETRIES.with(|pending| {
+        pending.borrow_mut().remove(&(hwnd.0 as isize)).unwrap_or_default()
+    });
+    let _ = unsafe { KillTimer(Some(hwnd), RENDER_RECOVERY_TIMER) };
+    // Clear our snapshot before invoking any callback. New nested completions
+    // arm another retry, while a stale WM_TIMER cannot consume a new job.
+    for (index, msg) in COMPLETION_MESSAGES.into_iter().enumerate() {
+        if mask & (1 << index) != 0 && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            let _ = app.handle(hwnd, msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 const VIEW_SETTLE_MS: u32 = 130;
 const INK_SAVE_MS: u32 = 180;
 const ZOOM_TIME: Duration = Duration::from_millis(170);
@@ -274,6 +340,9 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
                         MessageBoxW(Some(hwnd), &title, w!("ScoreDraw"), MB_OK | MB_ICONWARNING);
                     }
                 }
+            }
+            if IsWindow(Some(hwnd)).as_bool() && deferred_completion_pending(hwnd) {
+                recover_completions(hwnd, &mut state.borrow_mut());
             }
             if !state.borrow().startup_pending && IsWindow(Some(hwnd)).as_bool() {
                 let mut app = state.borrow_mut();
@@ -483,6 +552,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
         }
         if msg == WM_NCDESTROY {
+            COMPLETION_RETRIES.with(|pending| { pending.borrow_mut().remove(&(hwnd.0 as isize)); });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
         if msg == WM_DESTROY {
@@ -506,12 +576,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         // Some Win32 APIs dispatch messages synchronously. Avoid a second mutable borrow.
         if let Some(state) = state.as_ref() {
             if let Ok(mut app) = state.try_borrow_mut() {
+                if msg == WM_TIMER && wp.0 == RENDER_RECOVERY_TIMER {
+                    recover_completions(hwnd, &mut app);
+                    return LRESULT(0);
+                }
+                forget_completion(hwnd, msg);
                 if let Some(result) = app.handle(hwnd, msg, wp, lp) { return result; }
-            } else if msg == render_queue::RENDER_RESULT {
-                // The worker has already queued the response. A repeating,
-                // bounded retry survives nested dispatch until the UI can
-                // drain the channel; do not spin by reposting immediately.
-                SetTimer(Some(hwnd), RENDER_RECOVERY_TIMER, 30, None);
+            } else if defer_completion(hwnd, msg) {
+                // Do not discard worker completion merely because a native
+                // callback dispatches it inside an already-borrowed Reader.
                 return LRESULT(0);
             }
         }
@@ -524,6 +597,113 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 mod response_recovery_tests {
     use super::*;
 
+    // Exercise native dispatch with the Reader deliberately already borrowed.
+    fn with_recovery_window(reader: Reader, f: impl FnOnce(HWND, &RefCell<Reader>)) {
+        let hwnd = unsafe { CreateWindowExW(
+            WINDOW_EX_STYLE::default(), w!("STATIC"), w!("ScoreDraw completion recovery test"),
+            WS_POPUP, 0, 0, 320, 400, None, None, None, None,
+        ) }.unwrap();
+        let reader = RefCell::new(reader);
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) {
+                COMPLETION_RETRIES.with(|pending| { pending.borrow_mut().remove(&(self.0.0 as isize)); });
+                unsafe {
+                    let _ = KillTimer(Some(self.0), RENDER_RECOVERY_TIMER);
+                    SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        let _window = HiddenWindow(hwnd);
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const reader) as isize); }
+        f(hwnd, &reader);
+    }
+
+    fn send_lost_completion(hwnd: HWND, state: &RefCell<Reader>, msg: u32) {
+        let _borrow = state.borrow_mut();
+        unsafe { window_proc(hwnd, msg, WPARAM(0), LPARAM(0)); }
+    }
+
+    fn drain_recovery_timer(hwnd: HWND) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut message = MSG::default();
+        loop {
+            if unsafe { PeekMessageW(&mut message, Some(hwnd), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool()
+                && message.wParam.0 == RENDER_RECOVERY_TIMER
+            {
+                unsafe { window_proc(hwnd, message.message, message.wParam, message.lParam); }
+                return;
+            }
+            assert!(Instant::now() < deadline, "completion watchdog was not delivered");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn lost_export_and_annotation_completions_coalesce_without_double_delivery() {
+        let (export, exporting) = mpsc::channel();
+        let (annotation, annotation_job) = mpsc::channel();
+        export.send(Err("synthetic export result".to_owned())).unwrap();
+        annotation.send(Err("synthetic annotation result".to_owned())).unwrap();
+        with_recovery_window(Reader {
+            exporting: Some(exporting), annotation_job: Some(annotation_job), original_export: true,
+            ..Reader::default()
+        }, |hwnd, state| {
+            send_lost_completion(hwnd, state, PDF_EDIT_RESULT);
+            send_lost_completion(hwnd, state, annotations::RESULT);
+            send_lost_completion(hwnd, state, annotations::RESULT); // coalesced
+            assert!(state.borrow().exporting.is_some() && state.borrow().annotation_job.is_some());
+            // A normally dispatched completion retires only its own pending bit.
+            unsafe { window_proc(hwnd, PDF_EDIT_RESULT, WPARAM(0), LPARAM(0)); }
+            assert!(state.borrow().exporting.is_none());
+            assert!(state.borrow().annotation_job.is_some() && deferred_completion_pending(hwnd));
+            drain_recovery_timer(hwnd);
+            assert!(state.borrow().annotation_job.is_none());
+            assert!(state.borrow().export_report.as_deref().unwrap().contains("synthetic annotation result"));
+            assert!(!state.borrow().original_export && !deferred_completion_pending(hwnd));
+        });
+    }
+
+    #[test]
+    fn lost_save_completion_releases_waiting_close() {
+        with_recovery_window(Reader { close_after_save: Some(drafts::CloseTarget::Tab(99)), ..Reader::default() },
+            |hwnd, state| {
+                send_lost_completion(hwnd, state, SAVE_RESULT);
+                assert!(state.borrow().close_after_save.is_some());
+                drain_recovery_timer(hwnd);
+                assert!(state.borrow().close_after_save.is_none());
+                let mut close = MSG::default();
+                assert!(unsafe { PeekMessageW(&mut close, Some(hwnd), drafts::CLOSE, drafts::CLOSE, PM_REMOVE) }.as_bool());
+                assert_eq!(close.wParam.0, 101);
+                assert!(!deferred_completion_pending(hwnd));
+            });
+    }
+
+    #[test]
+    fn lost_batch_completion_releases_job_and_stale_timer_cannot_consume_next_batch() {
+        let (done, result) = mpsc::channel();
+        done.send(drafts::BatchOutcome::default()).unwrap();
+        let batch = |result| drafts::Batch {
+            target: drafts::CloseTarget::Tab(99),
+            session: drafts::SessionOnClose { keep: false, remember: false },
+            detached: Vec::new(), result,
+        };
+        with_recovery_window(Reader { close_batch: Some(batch(result)), original_export: true, ..Reader::default() },
+            |hwnd, state| {
+                send_lost_completion(hwnd, state, drafts::BATCH_DONE);
+                assert!(state.borrow().close_batch.is_some());
+                drain_recovery_timer(hwnd);
+                assert!(state.borrow().close_batch.is_none() && !state.borrow().original_export);
+                let (_not_yet_done, result) = mpsc::channel();
+                state.borrow_mut().close_batch = Some(batch(result));
+                unsafe { window_proc(hwnd, WM_TIMER, WPARAM(RENDER_RECOVERY_TIMER), LPARAM(0)); }
+                assert!(state.borrow().close_batch.is_some());
+                // Even a duplicate native notification must not synchronously wait.
+                unsafe { window_proc(hwnd, drafts::BATCH_DONE, WPARAM(0), LPARAM(0)); }
+                assert!(state.borrow().close_batch.is_some());
+            });
+    }
     #[test]
     fn lost_render_notification_recovers_while_idle_without_a_second_response() {
         let hwnd = unsafe { CreateWindowExW(
@@ -835,14 +1015,7 @@ impl Reader {
                 let minimum = &mut *(lp.0 as *mut MINMAXINFO);
                 minimum.ptMinTrackSize = POINT { x: 410, y: 430 };
             },
-            WM_TIMER if wp.0 == RENDER_RECOVERY_TIMER => {
-                let _ = unsafe { KillTimer(Some(hwnd), RENDER_RECOVERY_TIMER) };
-                self.receive(hwnd);
-            }
-            render_queue::RENDER_RESULT => {
-                let _ = unsafe { KillTimer(Some(hwnd), RENDER_RECOVERY_TIMER) };
-                self.receive(hwnd);
-            }
+            render_queue::RENDER_RESULT => self.receive(hwnd),
             STORE_UPDATE_AVAILABLE => {
                 self.store_update_available = true;
                 if !self.performing() {

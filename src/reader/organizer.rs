@@ -531,6 +531,49 @@ pub(crate) fn exit_dialog(hwnd:HWND,state:&RefCell<Reader>,window:bool){
 #[cfg(test)]mod tests{
     use super::*;
     #[test]
+    fn lost_organizer_completion_releases_job_without_input() {
+        let hwnd = unsafe { CreateWindowExW(
+            WINDOW_EX_STYLE::default(), w!("STATIC"), w!("ScoreDraw organizer completion test"),
+            WS_POPUP, 0, 0, 320, 400, None, None, None, None,
+        ) }.unwrap();
+        let source = ScoreFile::open(&std::env::current_exe().unwrap()).unwrap().0;
+        let (done, job) = mpsc::channel();
+        done.send(Err("synthetic organizer result".to_owned())).unwrap();
+        let mut app = Reader { original_export: true, ..Reader::default() };
+        app.overlay.open(Sheet::Page);
+        app.browser.organizer = Some(Organizer { plan:Plan::new(1), source, session:0, grab:None, gap:None,
+            rotate_menu:false, rotate_progress:0.0, rotate_frame:Instant::now(), menu_press:None,
+            job:Some(job), close_window_after_save:false, rotated:RefCell::new(HashMap::new()) });
+        let state = RefCell::new(app);
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) {
+                crate::reader::COMPLETION_RETRIES.with(|pending| { pending.borrow_mut().remove(&(self.0.0 as isize)); });
+                unsafe {
+                    let _ = KillTimer(Some(self.0), crate::reader::RENDER_RECOVERY_TIMER);
+                    SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        let _window = HiddenWindow(hwnd);
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const state) as isize); }
+        {
+            let _held = state.borrow_mut();
+            unsafe { crate::reader::window_proc(hwnd, RESULT, WPARAM(0), LPARAM(0)); }
+        }
+        assert!(state.borrow().organizer_busy());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut message = MSG::default();
+        while state.borrow().organizer_busy() && Instant::now() < deadline {
+            if unsafe { PeekMessageW(&mut message, Some(hwnd), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool() {
+                unsafe { crate::reader::window_proc(hwnd, message.message, message.wParam, message.lParam); }
+            } else { std::thread::sleep(Duration::from_millis(2)); }
+        }
+        assert!(!state.borrow().organizer_busy() && !state.borrow().original_export);
+        assert!(state.borrow().export_report.as_deref().unwrap().contains("synthetic organizer result"));
+    }
+    #[test]
     fn organizer_routes_window_controls_and_blocks_document_menus() {
         let hwnd = unsafe { CreateWindowExW(
             WINDOW_EX_STYLE::default(), w!("STATIC"), w!("ScoreDraw organizer input test"),

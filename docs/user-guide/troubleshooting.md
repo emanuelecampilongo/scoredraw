@@ -27,7 +27,7 @@ Open **Edit → Settings**. The controls are grouped by General, Reading, Sessio
 
 **My bookmarks are missing on another computer.** Save the bookmarks with **File → Save** or create a copy using **Save as** before moving the file. Unsaved bookmarks are local drafts, just like unsaved markings.
 
-**A recent PDF or setlist score no longer opens.** Check that the PDF still exists and that its drive is connected. For a setlist entry, use **Relink PDF** on its row to point to the moved file. For a recent PDF, use **Open PDF** to open it from its new location. If ScoreDraw still has a missing PDF open and offers a recovered copy when closing, save it before discarding anything.
+**A recent PDF or setlist score no longer opens.** Check that the PDF still exists and that its drive is connected. For a setlist entry, use **Relink PDF** on its row to point to the moved file. For a missing or moved recent PDF, ScoreDraw asks whether to remove its reference from the recent list. **Yes** removes only the recent reference, not a document or its saved annotations; **No** or closing the dialog keeps it. If the file exists in a different location, use **Open PDF** to open it there. Access errors and unavailable drives are not treated as missing files. If ScoreDraw still has a missing PDF open and offers a recovered copy when closing, save it before discarding anything.
 
 **I cannot save over the original.** Check that the folder is writable and the file is not locked. Try **Save as** to a different writable folder, verify the copy, and only then discard unsaved work from the source tab.
 

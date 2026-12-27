@@ -928,6 +928,17 @@ pub(crate) fn rename_new(source: &Path, destination: &Path) -> io::Result<()> {
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
     use windows::core::HSTRING;
 
+    // Rust canonicalize supplies a verbatim Windows path (including UNC), so
+    // raw Win32 calls also work for deeply nested draft and backup directories.
+    // Resolve only the parent: the destination must not already exist.
+    fn full_path(path: &Path) -> io::Result<PathBuf> {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = path.file_name().ok_or_else(|| io::Error::other("Missing filename"))?;
+        Ok(fs::canonicalize(parent)?.join(name))
+    }
+    let source = full_path(source)?;
+    let destination = full_path(destination)?;
     unsafe {
         MoveFileExW(
             &HSTRING::from(source.as_os_str()),
@@ -1001,6 +1012,24 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_new_preserves_long_paths_and_never_overwrites() {
+        let scratch = Scratch::new();
+        let directory = scratch.0.join("a".repeat(130)).join("b".repeat(130));
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("source.json");
+        let destination = directory.join("destination.json");
+        fs::write(&source, b"draft").unwrap();
+        fs::write(&destination, b"existing").unwrap();
+        assert!(rename_new(&source, &destination).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"draft");
+        assert_eq!(fs::read(&destination).unwrap(), b"existing");
+        let target = directory.join("retired.json");
+        rename_new(&source, &target).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"draft");
+    }
 
     #[test]
     fn replacing_or_recreating_a_pdf_does_not_reuse_its_local_edits() {

@@ -407,11 +407,16 @@ impl Reader {
     }
 
     pub(super) fn finish_close_batch(&mut self, hwnd: HWND) {
-        let Some(batch) = self.close_batch.take() else { return };
-        let outcome = batch.result.recv().unwrap_or_else(|_| BatchOutcome {
-            error: Some(tr!("Operazione interrotta.", "The operation stopped.").into()),
-            ..Default::default()
-        });
+        let Some(batch) = self.close_batch.as_ref() else { return };
+        let outcome = match batch.result.try_recv() {
+            Ok(outcome) => outcome,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => BatchOutcome {
+                error: Some(tr!("Operazione interrotta.", "The operation stopped.").into()),
+                ..Default::default()
+            },
+        };
+        let batch = self.close_batch.take().unwrap();
         self.original_export = false;
         let reload = self.scores.iter().any(|score| score.source.as_ref().is_some_and(|source| outcome.published.contains(&source.path)));
         self.forget_published_pdfs(&outcome.published);

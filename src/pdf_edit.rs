@@ -526,13 +526,38 @@ fn check_writable(doc: &Document) -> EditResult<()> {
         return Err(tr!("La scrittura dei PDF protetti non è disponibile.",
             "Protected PDFs can't be updated.").into());
     }
-    if doc.objects.values().filter_map(|obj| obj.as_dict().ok())
-        .any(|dict| dict.has(b"ByteRange") && dict.has(b"Contents"))
-    {
+    if contains_signature(doc) {
         return Err(tr!("Non è possibile modificare un PDF con firma digitale.",
             "Digitally signed PDFs can't be updated.").into());
     }
     Ok(())
+}
+
+fn contains_signature(doc: &Document) -> bool {
+    let signed = |dict: &Dictionary| dict.has(b"ByteRange") && dict.has(b"Contents");
+    if signed(&doc.trailer) { return true; }
+    // A signature value may be nested directly in a form field, instead of
+    // stored as its own indirect dictionary. Walk each direct object tree
+    // iteratively; references already appear in the objects table, so cycles
+    // aren't followed and malformed nesting cannot overflow this function's stack.
+    let mut pending = Vec::new();
+    for root in doc.objects.values().chain(doc.trailer.iter().map(|(_, value)| value)) {
+        pending.push(root);
+        while let Some(object) = pending.pop() {
+            let dict = match object {
+                Object::Dictionary(dict) => dict,
+                Object::Stream(stream) => &stream.dict,
+                Object::Array(array) => {
+                    pending.extend(array.iter());
+                    continue;
+                }
+                _ => continue,
+            };
+            if signed(dict) { return true; }
+            pending.extend(dict.iter().map(|(_, value)| value));
+        }
+    }
+    false
 }
 
 fn ensure_transparency(doc: &mut Document) {
@@ -710,6 +735,40 @@ fn append_layer(doc: &mut Document, id: ObjectId, marks: &[Mark]) -> EditResult<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_signature_value_prevents_any_rewrite_of_the_original() {
+        let scratch = data::Scratch::new();
+        let store = Store::at(scratch.0.join("state"));
+        let path = scratch.0.join("signature.pdf");
+        let mut doc = Document::with_version("1.5");
+        let pages = doc.new_object_id();
+        let page = doc.add_object(dictionary! { "Type" => "Page", "Parent" => Object::Reference(pages) });
+        doc.set_object(pages, dictionary! {
+            "Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 600.into()],
+        });
+        // Synthetic signature-like fields exercise the safety guard, not
+        // cryptographic validation. Keep the signature direct, not indirect.
+        let signature = dictionary! {
+            "Type" => "Sig", "ByteRange" => vec![0.into(), 10.into(), 20.into(), 30.into()],
+            "Contents" => text_string("synthetic signature"),
+        };
+        let field = Object::Dictionary(dictionary! { "FT" => "Sig", "V" => signature });
+        let catalog = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => Object::Reference(pages),
+            "AcroForm" => dictionary! { "Fields" => vec![field] },
+        });
+        doc.trailer.set("Root", Object::Reference(catalog));
+        doc.save(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let (source, _) = ScoreFile::open(&path).unwrap();
+        let mut bookmark = Bookmarks::default();
+        bookmark.insert(BookmarkPosition::Last, "Entrance".into(), 1);
+        assert!(save_editable(&source, None, &store, Some(&bookmark), &Snapshots::new()).is_err());
+        assert!(finalize_original(&source, &store, Some(&bookmark), &Snapshots::new()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
 
     #[test]
     fn bookmark_insertion_preserves_the_selected_subtree_and_depth() {

@@ -89,6 +89,9 @@ impl Canvas {
     }
 
     pub(crate) fn stroke_group(&self, bounds: RECT, opacity: u8, draw: impl FnOnce(&Self)) -> bool {
+        // An unrelated dirty rectangle may not overlap the stroke. Reject
+        // empty or inverted bounds before either backend opens an opacity layer.
+        if bounds.right <= bounds.left || bounds.bottom <= bounds.top { return true; }
         if opacity == 255 {
             draw(self);
             return true;
@@ -101,7 +104,6 @@ impl Canvas {
         }
         let width = bounds.right - bounds.left;
         let height = bounds.bottom - bounds.top;
-        if width <= 0 || height <= 0 { return true; }
         // GDI+ has no general opacity layer. Paint the opaque stroke into a
         // premultiplied bitmap of just its affected region and blend it once.
         const PREMULTIPLIED_BGRA: i32 = 0x000e_200b;

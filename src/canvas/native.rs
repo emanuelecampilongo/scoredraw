@@ -368,6 +368,22 @@ mod tests {
             let context = Context::new(target.cast().unwrap(), factory).unwrap();
             target.BeginDraw();
             target.Clear(Some(&color(0xff000000)));
+            // Dirty-region intersection may be empty when an active stroke
+            // lies outside a toast or toolbar repaint. Do not push an invalid
+            // D2D opacity layer or invoke the draw callback.
+            with_target(buffer.dc, &context, || {
+                let canvas = canvas::Canvas::new(buffer.dc).unwrap();
+                for bounds in [
+                    RECT { left: 20, top: 4, right: 5, bottom: 24 },
+                    RECT { left: 1, top: 4, right: 24, bottom: 4 },
+                ] {
+                    for opacity in [128, 255] {
+                        assert!(canvas.stroke_group(bounds, opacity, |_| {
+                            panic!("empty damage must not draw");
+                        }));
+                    }
+                }
+            });
             let box_rect = RECT { left: 6, top: 6, right: 32, bottom: 32 };
             context.push_opacity(box_rect, 0.5);
             context.rounded(box_rect, 8, 0xffff0000);

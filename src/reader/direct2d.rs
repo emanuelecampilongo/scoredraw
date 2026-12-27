@@ -161,11 +161,14 @@ impl Renderer {
     fn texture(&mut self, surface: &Surface) -> Result<ID2D1Bitmap> {
         let previous = self.textures.iter().position(|(id, _, _)| *id == surface.id)
             .and_then(|index| self.textures.remove(index));
-        let pitch = surface.width as u32 * 4;
+        let pitch = (surface.width as u32).checked_mul(4)
+            .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG))?;
         let bitmap = match previous {
             Some((_, revision, bitmap)) if revision == surface.revision => bitmap,
             Some((_, revision, bitmap))
-                if revision + 1 == surface.revision && surface.patch.is_some() && surface.pixels.is_some() =>
+                if revision.checked_add(1) == Some(surface.revision)
+                    && surface.patch.is_some_and(|patch| valid_patch(patch, surface.width, surface.height))
+                    && surface.pixels.is_some() =>
             {
                 let patch = surface.patch.unwrap();
                 let pixels = surface.pixels.unwrap();
@@ -219,6 +222,10 @@ impl Reader {
             || (!loading_tab && self.page_surface.as_ref().is_none_or(|page| page.ink_version.is_none()))
             || layout.client.right <= 0 || layout.client.bottom <= 0
         {
+            // GDI may paint over only part of the window. An old D2D target
+            // retains its own contents, not those GDI pixels; discard it
+            // so the next eligible paint creates a full fresh composition.
+            self.direct2d = None;
             return false;
         }
         let (mut renderer, damage) = if let Some(renderer) = self.direct2d.take() {
@@ -260,6 +267,12 @@ pub(super) fn trace(message: std::fmt::Arguments<'_>) {
     }
 }
 
+fn valid_patch(patch: RECT, width: i32, height: i32) -> bool {
+    patch.left >= 0 && patch.top >= 0 &&
+        patch.right > patch.left && patch.bottom > patch.top &&
+        patch.right <= width && patch.bottom <= height
+}
+
 fn client_size(layout: &Layout) -> D2D_SIZE_U {
     D2D_SIZE_U { width: layout.client.right as u32, height: layout.client.bottom as u32 }
 }
@@ -298,4 +311,49 @@ fn read_pixels(surface: &Surface) -> Result<Vec<u8>> {
         }
     }
     Ok(pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_texture_upload_rejects_bad_geometry() {
+        let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+        assert!(valid_patch(rect(0, 0, 20, 30), 20, 30));
+        assert!(valid_patch(rect(19, 29, 20, 30), 20, 30));
+        for invalid in [rect(-1, 0, 10, 10), rect(0, -1, 10, 10), rect(0, 0, 21, 30),
+            rect(0, 0, 20, 31), rect(1, 2, 1, 4), rect(5, 6, 3, 10), rect(0, 0, 0, 0)] {
+            assert!(!valid_patch(invalid, 20, 30));
+        }
+    }
+
+    #[test]
+    fn fallback_discards_retained_direct2d_target_before_partial_redraw() {
+        let _drawing = canvas::Startup::new().unwrap();
+        let hwnd = unsafe { CreateWindowExW(
+            WINDOW_EX_STYLE::default(), w!("STATIC"), w!("ScoreDraw renderer fallback test"),
+            WS_POPUP, 0, 0, 320, 400, None, None, None, None,
+        ) }.unwrap();
+        let layout = Layout::new(hwnd, false);
+        let dc = unsafe { GetDC(Some(hwnd)) };
+        let renderer = Renderer::new(hwnd, client_size(&layout)).unwrap();
+        let frame = Arc::new(Frame { width: 4, height: 5, pixels: vec![255; 80] });
+        let key = PageKey { session: 1, index: 0, width: 4, height: 5 };
+        let mut reader = Reader {
+            visible: Some((key, frame)), direct2d: Some(renderer), ..Reader::default()
+        };
+        // No usable page surface: this paint must go through GDI, making any
+        // old Direct2D retained contents obsolete. The next eligible paint
+        // creates a new renderer, using the existing full-client redraw path.
+        let damage = RECT { left: 30, top: 50, right: 80, bottom: 90 };
+        assert!(!reader.paint_direct2d(hwnd, dc, &layout, damage));
+        let cleared = reader.direct2d.is_none() && !reader.direct2d_unavailable;
+        drop(reader);
+        unsafe {
+            let _ = ReleaseDC(Some(hwnd), dc);
+            let _ = DestroyWindow(hwnd);
+        }
+        assert!(cleared);
+    }
 }

@@ -99,6 +99,7 @@ const THUMBNAIL_WARMUP_TIMER: usize = 11;
 const GRID_LOADING_TIMER: usize = 12;
 const PAGE_PREPARE_TIMER: usize = 13;
 const BOOKMARK_LOADING_TIMER: usize = 15;
+const RENDER_RECOVERY_TIMER: usize = 0x3334;
 const VIEW_SETTLE_MS: u32 = 130;
 const INK_SAVE_MS: u32 = 180;
 const ZOOM_TIME: Duration = Duration::from_millis(170);
@@ -494,13 +495,77 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return result;
         }
         // Some Win32 APIs dispatch messages synchronously. Avoid a second mutable borrow.
-        if let Some(state) = state.as_ref()
-            && let Ok(mut app) = state.try_borrow_mut()
-            && let Some(result) = app.handle(hwnd, msg, wp, lp)
-        {
-            return result;
+        if let Some(state) = state.as_ref() {
+            if let Ok(mut app) = state.try_borrow_mut() {
+                if let Some(result) = app.handle(hwnd, msg, wp, lp) { return result; }
+            } else if msg == render_queue::RENDER_RESULT {
+                // The worker has already queued the response. A repeating,
+                // bounded retry survives nested dispatch until the UI can
+                // drain the channel; do not spin by reposting immediately.
+                SetTimer(Some(hwnd), RENDER_RECOVERY_TIMER, 30, None);
+                return LRESULT(0);
+            }
         }
         DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+
+#[cfg(test)]
+mod response_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn lost_render_notification_recovers_while_idle_without_a_second_response() {
+        let hwnd = unsafe { CreateWindowExW(
+            WINDOW_EX_STYLE::default(), w!("STATIC"), w!("ScoreDraw response recovery test"),
+            WS_POPUP, 0, 0, 320, 400, None, None, None, None,
+        ) }.unwrap();
+        let key = PageKey { session: 8, index: 1, width: 4, height: 5 };
+        let frame = Arc::new(Frame { width: 4, height: 5, pixels: vec![248; 80] });
+        let (sender, receiver) = mpsc::channel();
+        let reader = RefCell::new(Reader {
+            session: 8, queued: vec![key], responses: Some(receiver), ..Reader::default()
+        });
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const reader) as isize); }
+        sender.send(Response::Rendered(key, frame.clone())).unwrap();
+
+        // Simulate Win32's nested dispatch while the Reader is mutably borrowed.
+        // This is the last result: no subsequent worker notification or input.
+        {
+            let _borrow = reader.borrow_mut();
+            unsafe { window_proc(hwnd, render_queue::RENDER_RESULT, WPARAM(0), LPARAM(0)); }
+        }
+        assert!(reader.borrow().cache.is_empty());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut message = MSG::default();
+        let mut nested_retry = false;
+        while !reader.borrow().cache.contains_key(&key) && Instant::now() < deadline {
+            if unsafe { PeekMessageW(&mut message, Some(hwnd), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool() {
+                if message.wParam.0 == RENDER_RECOVERY_TIMER && !nested_retry {
+                    // A retry can itself be delivered during reentrancy. Leave
+                    // the repeating timer armed until the borrow is available.
+                    let _borrow = reader.borrow_mut();
+                    unsafe { window_proc(hwnd, message.message, message.wParam, message.lParam); }
+                    nested_retry = true;
+                } else {
+                    unsafe { window_proc(hwnd, message.message, message.wParam, message.lParam); }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let recovered = {
+            let app = reader.borrow();
+            app.queued.is_empty() && app.cache.get(&key).is_some_and(|cached| Arc::ptr_eq(cached, &frame))
+        };
+        unsafe {
+            let _ = KillTimer(Some(hwnd), RENDER_RECOVERY_TIMER);
+            let _ = KillTimer(Some(hwnd), PAGE_PREPARE_TIMER);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
+        }
+        assert!(nested_retry && recovered, "The queued result must be drained without pointer input or a later result");
     }
 }
 
@@ -761,7 +826,14 @@ impl Reader {
                 let minimum = &mut *(lp.0 as *mut MINMAXINFO);
                 minimum.ptMinTrackSize = POINT { x: 410, y: 430 };
             },
-            render_queue::RENDER_RESULT => self.receive(hwnd),
+            WM_TIMER if wp.0 == RENDER_RECOVERY_TIMER => {
+                let _ = unsafe { KillTimer(Some(hwnd), RENDER_RECOVERY_TIMER) };
+                self.receive(hwnd);
+            }
+            render_queue::RENDER_RESULT => {
+                let _ = unsafe { KillTimer(Some(hwnd), RENDER_RECOVERY_TIMER) };
+                self.receive(hwnd);
+            }
             STORE_UPDATE_AVAILABLE => {
                 self.store_update_available = true;
                 if !self.performing() {

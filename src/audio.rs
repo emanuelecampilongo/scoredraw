@@ -1,9 +1,8 @@
 use crate::data::Settings;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
-use std::collections::VecDeque;
 use std::f32::consts::TAU;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -155,11 +154,123 @@ struct Tuner {
     pitch: Arc<AtomicU32>,
 }
 
+// A single audio callback owns MicWriter. Each atomic slot contains both a
+// 32-bit sequence tag and the sample's bits, so the reader can reject an
+// overwritten slot without a data race. A larger ring leaves one full
+// window of slack while the analysis worker copies its latest snapshot.
+// All storage is allocated before the stream is started.
+const MIC_CAPACITY: usize = WINDOW * 2;
+
 struct MicBuffer {
-    data: VecDeque<f32>,
+    slots: Box<[AtomicU64]>,
+    published: AtomicU64,
+}
+
+impl MicBuffer {
+    fn new() -> Self {
+        Self {
+            slots: (0..MIC_CAPACITY).map(|_| AtomicU64::new(0)).collect(),
+            published: AtomicU64::new(0),
+        }
+    }
+
+    fn push(&self, sequence: u64, sample: f32) {
+        let tagged = u64::from(sequence as u32) << 32 | u64::from(sample.to_bits());
+        self.slots[sequence as usize % MIC_CAPACITY].store(tagged, Ordering::Relaxed);
+    }
+
+    fn latest(&self) -> u64 {
+        self.published.load(Ordering::Acquire)
+    }
+
+    fn copy_window(&self, end: u64, signal: &mut [f32; WINDOW]) -> bool {
+        if end < WINDOW as u64 {
+            return false;
+        }
+        let first = end - WINDOW as u64 + 1;
+        for (index, out) in signal.iter_mut().enumerate() {
+            let sequence = first + index as u64;
+            let tagged = self.slots[sequence as usize % MIC_CAPACITY].load(Ordering::Relaxed);
+            if tagged >> 32 != u64::from(sequence as u32) {
+                return false;
+            }
+            *out = f32::from_bits(tagged as u32);
+        }
+        // Reject obsolete snapshots (including a theoretical low-tag wrap).
+        // A newer window is safe only while the copied slots are in range.
+        self.latest().checked_sub(end).is_some_and(|distance| {
+            distance <= (MIC_CAPACITY - WINDOW) as u64
+        })
+    }
+}
+
+#[derive(Default)]
+struct MicWriter {
+    sequence: u64,
+    contiguous: usize,
     next: f32,
     count: u32,
-    updated: Option<Instant>,
+}
+
+impl MicWriter {
+    fn sample(&mut self, samples: &MicBuffer, value: f32, decimation: u32) {
+        if !value.is_finite() {
+            // Do not concatenate samples on either side of an invalid input.
+            self.next = 0.0;
+            self.count = 0;
+            self.contiguous = 0;
+            return;
+        }
+        self.next += value;
+        self.count += 1;
+        if self.count == decimation {
+            let average = self.next / decimation as f32;
+            self.next = 0.0;
+            self.count = 0;
+            if average.is_finite() {
+                self.sequence += 1;
+                self.contiguous = (self.contiguous + 1).min(WINDOW);
+                samples.push(self.sequence, average);
+            } else {
+                self.contiguous = 0;
+            }
+        }
+    }
+
+    fn publish(&self, samples: &MicBuffer) {
+        // Zero means no complete contiguous window. Release publishes all
+        // samples written during the callback; a partial/empty callback does
+        // not advance the sequence and cannot renew freshness.
+        let end = if self.contiguous == WINDOW { self.sequence } else { 0 };
+        samples.published.store(end, Ordering::Release);
+    }
+}
+
+struct PitchAnalysis {
+    signal: [f32; WINDOW],
+    analyzed: u64,
+    updated: Instant,
+    pitch: f32,
+}
+
+impl PitchAnalysis {
+    fn new(now: Instant) -> Self {
+        Self { signal: [0.0; WINDOW], analyzed: 0, updated: now, pitch: 0.0 }
+    }
+
+    fn tick(&mut self, samples: &MicBuffer, rate: f32, now: Instant) -> f32 {
+        let end = samples.latest();
+        if end == 0 {
+            self.pitch = 0.0;
+        } else if end != self.analyzed && samples.copy_window(end, &mut self.signal) {
+            self.analyzed = end;
+            self.updated = now;
+            self.pitch = detect_pitch(&self.signal, rate).unwrap_or(0.0);
+        } else if now.duration_since(self.updated) > Duration::from_millis(400) {
+            self.pitch = 0.0;
+        }
+        self.pitch
+    }
 }
 
 impl Tuner {
@@ -171,12 +282,7 @@ impl Tuner {
         let supported = device.default_input_config()?;
         let config = supported.config();
         let decimation = (config.sample_rate / 12_000).max(1);
-        let samples = Arc::new(Mutex::new(MicBuffer {
-            data: VecDeque::with_capacity(WINDOW),
-            next: 0.0,
-            count: 0,
-            updated: None,
-        }));
+        let samples = Arc::new(MicBuffer::new());
         let error = Arc::default();
         let stream = match supported.sample_format() {
             SampleFormat::F32 => input::<f32>(&device, &config, decimation, &samples, &error)?,
@@ -199,29 +305,13 @@ impl Tuner {
         std::thread::Builder::new()
             .name("analisi-intonazione".into())
             .spawn(move || {
-                let mut signal = [0.0; WINDOW];
+                let mut analysis = PitchAnalysis::new(Instant::now());
                 loop {
                     {
                         let Some(target) = target.upgrade() else {
                             break;
                         };
-                        let ready = samples.try_lock().is_ok_and(|buffer| {
-                            if buffer.data.len() != WINDOW
-                                || !buffer.updated.is_some_and(|stamp| {
-                                    stamp.elapsed() <= Duration::from_millis(400)
-                                })
-                            {
-                                return false;
-                            }
-                            for (out, input) in signal.iter_mut().zip(&buffer.data) {
-                                *out = *input;
-                            }
-                            true
-                        });
-                        let hz = ready
-                            .then(|| detect_pitch(&signal, rate))
-                            .flatten()
-                            .unwrap_or(0.0);
+                        let hz = analysis.tick(&samples, rate, Instant::now());
                         target.store(hz.to_bits(), Ordering::Relaxed);
                     }
                     std::thread::sleep(Duration::from_millis(85));
@@ -244,7 +334,7 @@ fn input<T: SizedSample>(
     device: &cpal::Device,
     config: &StreamConfig,
     decimation: u32,
-    samples: &Arc<Mutex<MicBuffer>>,
+    samples: &Arc<MicBuffer>,
     error: &Arc<Mutex<Option<String>>>,
 ) -> Result<Stream, cpal::BuildStreamError>
 where
@@ -253,30 +343,15 @@ where
     let channels = usize::from(config.channels);
     let samples = samples.clone();
     let error = error.clone();
+    let mut writer = MicWriter::default();
     device.build_input_stream(
         config,
         move |input: &[T], _| {
-            let Ok(mut samples) = samples.try_lock() else {
-                return;
-            };
             for frame in input.chunks_exact(channels) {
                 let sum: f32 = frame.iter().copied().map(Sample::to_sample::<f32>).sum();
-                if !sum.is_finite() {
-                    continue;
-                }
-                samples.next += sum / channels as f32;
-                samples.count += 1;
-                if samples.count == decimation {
-                    let value = samples.next / decimation as f32;
-                    if samples.data.len() == WINDOW {
-                        samples.data.pop_front();
-                    }
-                    samples.data.push_back(value);
-                    samples.next = 0.0;
-                    samples.count = 0;
-                }
+                writer.sample(&samples, sum / channels as f32, decimation);
             }
-            samples.updated = Some(Instant::now());
+            writer.publish(&samples);
         },
         move |err| report(&error, err.to_string()),
         Some(Duration::from_secs(2)),
@@ -302,7 +377,7 @@ fn detect_pitch(samples: &[f32], rate: f32) -> Option<f32> {
         return None;
     }
     // YIN's cumulative mean normalised difference, with the same comparison window for each lag.
-    let mut values = vec![1.0f32; max_lag + 1];
+    let (mut left, mut middle) = (1.0f32, 1.0f32);
     let mut sum = 0.0f32;
     let count = samples.len() - max_lag;
     for lag in 1..=max_lag {
@@ -315,16 +390,13 @@ fn detect_pitch(samples: &[f32], rate: f32) -> Option<f32> {
             })
             .sum::<f32>();
         sum += diff;
-        if sum > 1e-8 {
-            values[lag] = diff * lag as f32 / sum;
-        }
+        let right = if sum > 1e-8 { diff * lag as f32 / sum } else { 1.0 };
         let center = lag - 1;
         if center >= min_lag
-            && values[center] < 0.16
-            && values[center] <= values[center - 1]
-            && values[center] < values[lag]
+            && middle < 0.16
+            && middle <= left
+            && middle < right
         {
-            let (left, middle, right) = (values[center - 1], values[center], values[lag]);
             let curvature = left + right - 2.0 * middle;
             let offset = if curvature > 1e-6 {
                 ((left - right) / (2.0 * curvature)).clamp(-0.5, 0.5)
@@ -333,6 +405,8 @@ fn detect_pitch(samples: &[f32], rate: f32) -> Option<f32> {
             };
             return Some(rate / (center as f32 + offset));
         }
+        left = middle;
+        middle = right;
     }
     None
 }
@@ -538,6 +612,109 @@ mod tests {
             );
         }
         assert!(detect_pitch(&[0.0; WINDOW], 12_000.0).is_none());
+    }
+
+    #[test]
+    fn microphone_snapshot_is_latest_contiguous_window_and_rejects_overwritten_slots() {
+        let buffer = MicBuffer::new();
+        let mut writer = MicWriter::default();
+        let mut signal = [0.0; WINDOW];
+        for i in 0..WINDOW - 1 {
+            writer.sample(&buffer, i as f32, 1);
+        }
+        writer.publish(&buffer);
+        assert_eq!(buffer.latest(), 0);
+        writer.sample(&buffer, (WINDOW - 1) as f32, 1);
+        writer.publish(&buffer);
+        let first = buffer.latest();
+        assert!(buffer.copy_window(first, &mut signal));
+        assert_eq!(signal[0], 0.0);
+        assert_eq!(signal[WINDOW - 1], (WINDOW - 1) as f32);
+        for i in WINDOW..WINDOW + MIC_CAPACITY {
+            writer.sample(&buffer, i as f32, 1);
+        }
+        writer.publish(&buffer);
+        assert!(!buffer.copy_window(first, &mut signal));
+        assert!(buffer.copy_window(buffer.latest(), &mut signal));
+        assert_eq!(signal[0], MIC_CAPACITY as f32);
+        assert_eq!(signal[WINDOW - 1], (MIC_CAPACITY + WINDOW - 1) as f32);
+    }
+
+    #[test]
+    fn concurrent_microphone_snapshots_never_mix_overwritten_samples() {
+        let buffer = Arc::new(MicBuffer::new());
+        let published = Arc::clone(&buffer);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let producer_done = Arc::clone(&done);
+        let producer = std::thread::spawn(move || {
+            let mut writer = MicWriter::default();
+            for i in 0..WINDOW * 128 {
+                writer.sample(&published, i as f32, 1);
+                if i % 127 == 0 { writer.publish(&published); }
+            }
+            writer.publish(&published);
+            producer_done.store(true, Ordering::Release);
+        });
+        let mut signal = [0.0; WINDOW];
+        while !done.load(Ordering::Acquire) {
+            let end = buffer.latest();
+            if buffer.copy_window(end, &mut signal) {
+                for (i, &sample) in signal.iter().enumerate() {
+                    assert_eq!(sample, (end - WINDOW as u64 + i as u64) as f32);
+                }
+            }
+            std::thread::yield_now();
+        }
+        producer.join().unwrap();
+        let end = buffer.latest();
+        assert!(buffer.copy_window(end, &mut signal));
+        assert_eq!(signal[WINDOW - 1], (WINDOW * 128 - 1) as f32);
+    }
+
+    #[test]
+    fn invalid_microphone_samples_require_fresh_contiguous_window_and_reset_decimation() {
+        let buffer = MicBuffer::new();
+        let mut writer = MicWriter::default();
+        for _ in 0..WINDOW * 2 + 1 {
+            writer.sample(&buffer, 0.25, 2);
+        }
+        writer.publish(&buffer);
+        assert_ne!(buffer.latest(), 0);
+        writer.sample(&buffer, f32::NAN, 2);
+        writer.publish(&buffer);
+        assert_eq!(buffer.latest(), 0);
+        for _ in 0..WINDOW * 2 - 1 {
+            writer.sample(&buffer, 0.5, 2);
+        }
+        writer.publish(&buffer);
+        assert_eq!(buffer.latest(), 0);
+        writer.sample(&buffer, 0.5, 2);
+        writer.publish(&buffer);
+        let mut signal = [0.0; WINDOW];
+        assert!(buffer.copy_window(buffer.latest(), &mut signal));
+        assert!(signal.iter().all(|&sample| sample == 0.5));
+    }
+
+    #[test]
+    fn empty_callbacks_do_not_keep_stale_pitch_alive() {
+        let buffer = MicBuffer::new();
+        let mut writer = MicWriter::default();
+        for i in 0..WINDOW {
+            writer.sample(&buffer, (TAU * 440.0 * i as f32 / 12_000.0).sin() * 0.5, 1);
+        }
+        writer.publish(&buffer);
+        let start = Instant::now();
+        let mut analysis = PitchAnalysis::new(start);
+        assert!((analysis.tick(&buffer, 12_000.0, start) - 440.0).abs() < 3.0);
+        writer.publish(&buffer);
+        assert!(analysis.tick(&buffer, 12_000.0, start + Duration::from_millis(399)) > 0.0);
+        writer.publish(&buffer);
+        assert_eq!(analysis.tick(&buffer, 12_000.0, start + Duration::from_millis(401)), 0.0);
+        for i in 0..WINDOW {
+            writer.sample(&buffer, (TAU * 220.0 * i as f32 / 12_000.0).sin() * 0.5, 1);
+        }
+        writer.publish(&buffer);
+        assert!((analysis.tick(&buffer, 12_000.0, start + Duration::from_millis(500)) - 220.0).abs() < 3.0);
     }
 
     #[test]

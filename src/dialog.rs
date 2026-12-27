@@ -604,6 +604,29 @@ pub fn confirm_setlist_delete(owner: HWND, name: &str) -> Result<bool> {
     .map(|choice| choice == 3)
 }
 
+pub(crate) fn confirm_missing_recent(owner: HWND, filename: &str) -> Result<bool> {
+    // Keep a pathological long filename inside the compact, regular-text
+    // dialog without allowing it to consume the confirmation footer.
+    let name = if filename.chars().count() > 112 {
+        format!("{}…{}", filename.chars().take(78).collect::<String>(),
+            filename.chars().skip(filename.chars().count() - 24).collect::<String>())
+    } else { filename.to_owned() };
+    let message = trf!(
+        "Impossibile aprire «{name}». Rimuovere il riferimento dall’elenco dei PDF recenti?",
+        "Couldn't open “{name}”. Remove its reference from the recent PDFs list?"
+    );
+    let y = if name.chars().count() > 60 { 66 } else { 51 };
+    let [yes, no] = footer(350, y, [(3, 82, tr!("Sì", "Yes")), (2, 82, tr!("No", "No"))]);
+    let controls = [
+        Control::label(100, [14, 12, 322, y - 18], &message),
+        yes, no,
+    ];
+    // Both actions use the neutral style; No, close and Escape retain the
+    // reference, and Enter by default cannot remove it.
+    show(owner, tr!("PDF non disponibile", "PDF unavailable"), [350, footer_dialog_height(y)],
+        &controls, Some(safe_structure_proc), LPARAM(0)).map(|choice| choice == 3)
+}
+
 pub fn notice(owner: HWND, title: &str, message: &str) -> Result<()> {
     if message.chars().count() > 210 || message.lines().count() > 3 {
         return reading(owner, title, message);

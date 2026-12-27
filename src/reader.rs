@@ -281,6 +281,9 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
                     if !files.is_empty() { app.open(hwnd, files, false); }
                 }
             }
+            // Recent PDF checks run off-thread; consume the result only here,
+            // where the app-styled modal may safely pump window messages.
+            if IsWindow(Some(hwnd)).as_bool() { browse::poll_recent_open(hwnd, &state); }
             match GetMessageW(&mut message, None, 0, 0).0 {
                 -1 => {
                     let _ = DestroyWindow(hwnd);
@@ -297,7 +300,7 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
                     let _ = KillTimer(Some(hwnd), startup::TIMER);
                     if let Some(waiting) = &splash { waiting.arm_deadline(hwnd); }
                 }
-                _ if message.hwnd == hwnd && message.message == instance::OPEN_FORWARDED => {}
+                _ if message.hwnd == hwnd && matches!(message.message, instance::OPEN_FORWARDED | browse::RECENT_PROBE) => {}
                 _ if message.hwnd == hwnd && message.message == drafts::CLOSE => {
                     let target = drafts::CloseTarget::from_message(message.wParam);
                     let window = target.is_window();
@@ -703,6 +706,12 @@ impl Reader {
             WM_TIMER if wp.0 == BOOKMARK_LOADING_TIMER => self.tick_bookmark_loading(hwnd),
             WM_TIMER if wp.0 == PAGE_PREPARE_TIMER => self.prepare_neighbor(hwnd),
             WM_TIMER | ANIMATION_FRAME if msg == ANIMATION_FRAME || wp.0 == RADIAL_TIMER => {
+                // A normal posted frame drives the animation at its original
+                // cadence. If a modal/reentrant loop consumed one while Reader
+                // was borrowed, this recurring, low-priority timer recovers it.
+                if msg == WM_TIMER && self.animation.as_ref().is_some_and(|clock| !clock.watchdog_due()) {
+                    return Some(LRESULT(0));
+                }
                 let finished = self.animate_frame(hwnd);
                 // WM_PAINT is normally generated only after the input queue drains.
                 // Render the invalidated region now, even during continuous pointer input.
@@ -1807,6 +1816,12 @@ impl Reader {
                 Some((&raw mut enabled).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
         }.is_ok() && enabled.as_bool();
         self.scene_transition = allowed.then_some(SceneTransition { started: None });
+        if allowed {
+            // A reentrant WM_PAINT may validate the initial damage before the
+            // Reader can draw it. Start the clock even before presentation.
+            repaint_rect(hwnd, Layout::new(hwnd, self.fullscreen.is_some()).viewport);
+            self.animate(hwnd);
+        }
     }
 
     fn draw_scene_transition(&self, dc: HDC, layout: &Layout, damage: RECT) {
@@ -1825,7 +1840,9 @@ impl Reader {
 
     fn animate(&self, hwnd: HWND) {
         if let Some(clock) = &self.animation {
-            clock.start();
+            if clock.start() {
+                unsafe { SetTimer(Some(hwnd), RADIAL_TIMER, animation::WATCHDOG_MS, None) };
+            }
         } else {
             unsafe { SetTimer(Some(hwnd), RADIAL_TIMER, 16, None) };
         }
@@ -1842,15 +1859,19 @@ impl Reader {
         if self.visible.is_some() && self.scene_transition.is_none() {
             self.radial.finish_document_load();
         }
-        let scene_frame = self.scene_transition.is_some_and(|scene| scene.started.is_some());
+        // A minimized/zero-sized window has no presentable viewport. WM_SIZE
+        // normally cancels the dissolve, but it may itself have been reentrant.
+        if self.scene_transition.is_some() && (unsafe { IsIconic(hwnd) }.as_bool()
+            || intersect(layout.viewport, layout.client).is_none())
+        {
+            self.scene_transition = None;
+            self.radial.finish_document_load();
+        }
+        let scene_frame = self.scene_transition.is_some();
         if scene_frame {
-            if let Some(scene) = self.scene_transition.filter(|scene| scene.opacity() == 0) {
-                if let Some(started) = scene.started {
-                    direct2d::trace(format_args!("Scene transition completed in {:.1} ms", started.elapsed().as_secs_f64() * 1000.0));
-                }
-                self.scene_transition = None;
-                self.radial.finish_document_load();
-            }
+            // Keep requesting the entire viewport until the first dark frame
+            // and the final undimmed frame have actually been presented.
+            // A partial toast/hover repaint cannot finish a scene dissolve.
             repaint_rect(hwnd, layout.viewport);
         }
         let old = self.radial.footprint(bounds, scale);
@@ -2511,6 +2532,17 @@ impl Reader {
         self.sync_search(hwnd, &layout);
         let paint_started = self.turn_probe.as_ref().map(|_| Instant::now());
         let mut paint = PAINTSTRUCT::default();
+        let mut presented = false;
+        // Test the opacity before drawing: if it reaches zero during painting,
+        // this is not yet a guaranteed completely undimmed viewport frame.
+        let undimmed_scene = self.scene_transition.is_some_and(|scene| {
+            scene.started.is_some() && scene.opacity() == 0
+        });
+        // PAINTSTRUCT.rcPaint is just the bounding box of the update region:
+        // two disjoint hover/toast invalidations may span the viewport without
+        // actually covering it. Check the real region only at scene boundaries.
+        let full_scene_damage = self.scene_transition.is_some_and(|scene| scene.started.is_none() || undimmed_scene)
+            && scene_update_covers_viewport(hwnd, layout.viewport);
         unsafe {
             let dc = BeginPaint(hwnd, &mut paint);
             if !dc.is_invalid() {
@@ -2528,9 +2560,11 @@ impl Reader {
                     self.page_animation = None;
                 }
                 if self.paint_direct2d(hwnd, dc, &layout, paint.rcPaint) {
-                    let _ = EndPaint(hwnd, &paint);
+                    let ended = EndPaint(hwnd, &paint).as_bool();
                     self.record_turn_paint(paint_started, true);
-                    self.start_presented_animations(hwnd);
+                    if ended {
+                        self.start_presented_animations(hwnd, &layout, paint.rcPaint, full_scene_damage, undimmed_scene);
+                    }
                     return;
                 }
                 let (width, height) = (layout.client.right, layout.client.bottom);
@@ -2547,7 +2581,7 @@ impl Reader {
                         self.draw(hwnd, surface.dc, &layout, damage)
                     });
                     let area = paint.rcPaint;
-                    let _ = BitBlt(
+                    presented = BitBlt(
                         dc,
                         area.left,
                         area.top,
@@ -2557,15 +2591,18 @@ impl Reader {
                         area.left,
                         area.top,
                         SRCCOPY,
-                    );
+                    ).is_ok();
                 } else {
                     self.draw(hwnd, dc, &layout, paint.rcPaint);
+                    presented = true;
                 }
             }
-            let _ = EndPaint(hwnd, &paint);
+            presented &= EndPaint(hwnd, &paint).as_bool();
         }
         self.record_turn_paint(paint_started, false);
-        self.start_presented_animations(hwnd);
+        if presented {
+            self.start_presented_animations(hwnd, &layout, paint.rcPaint, full_scene_damage, undimmed_scene);
+        }
     }
 
     fn record_turn_paint(&mut self, started: Option<Instant>, direct2d: bool) {
@@ -2586,14 +2623,30 @@ impl Reader {
         }
     }
 
-    fn start_presented_animations(&mut self, hwnd: HWND) {
-        if let Some(scene) = &mut self.scene_transition && scene.started.is_none() {
-            scene.started = Some(Instant::now());
-            direct2d::trace(format_args!("Scene transition presented"));
-            self.animate(hwnd);
+    fn start_presented_animations(&mut self, hwnd: HWND, layout: &Layout, damage: RECT,
+        full_scene_damage: bool, undimmed_scene: bool)
+    {
+        if full_scene_damage && intersect(layout.viewport, damage) == Some(layout.viewport) {
+            if let Some(scene) = &mut self.scene_transition && scene.started.is_none() {
+                scene.started = Some(Instant::now());
+                direct2d::trace(format_args!("Scene transition presented"));
+                self.animate(hwnd);
+            } else if undimmed_scene && let Some(scene) = self.scene_transition {
+                self.scene_transition = None;
+                self.radial.finish_document_load();
+                if let Some(started) = scene.started {
+                    direct2d::trace(format_args!("Scene transition completed in {:.1} ms", started.elapsed().as_secs_f64() * 1000.0));
+                }
+                // Home search is hidden during the dissolve. Show it now that
+                // the undimmed background is visible, without waiting for input.
+                if self.visible.is_none() {
+                    self.sync_search(hwnd, layout);
+                }
+            }
         }
         if let Some(animation) = &mut self.page_animation
             && animation.started.is_none()
+            && intersect(animation.viewport, damage).is_some()
         {
             animation.started = Some(Instant::now());
             self.animate(hwnd);
@@ -3527,6 +3580,20 @@ fn fit(frame: &Frame, bounds: RECT) -> RECT {
 fn render_dimension(px: i32) -> u32 {
     let px = px.clamp(1, 3072) as u32;
     px.div_ceil(128).max(2) * 128
+}
+
+fn scene_update_covers_viewport(hwnd: HWND, viewport: RECT) -> bool {
+    if viewport.right <= viewport.left || viewport.bottom <= viewport.top { return false; }
+    unsafe {
+        let update = CreateRectRgn(0, 0, 0, 0);
+        let missing = CreateRectRgnIndirect(&viewport);
+        let covers = !update.is_invalid() && !missing.is_invalid()
+            && GetUpdateRgn(hwnd, update, false) != RGN_ERROR
+            && CombineRgn(Some(missing), Some(missing), Some(update), RGN_DIFF) == NULLREGION;
+        if !update.is_invalid() { let _ = DeleteObject(HGDIOBJ(update.0)); }
+        if !missing.is_invalid() { let _ = DeleteObject(HGDIOBJ(missing.0)); }
+        covers
+    }
 }
 
 fn repaint(hwnd: HWND) {
@@ -4662,6 +4729,196 @@ mod tests {
         assert!(unsafe { DeleteDC(dc) }.as_bool());
     }
 
+    #[test]
+    fn dropped_animation_frame_recovers_without_mouse() {
+        let _drawing = canvas::Startup::new().unwrap();
+        let hwnd = unsafe { CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), w!("ScoreDraw dropped-frame test"),
+            WS_POPUP | WS_VISIBLE, 0, 0, 320, 400, None, None, None, None,
+        ) }.unwrap();
+        // Clear the borrowed test state before destroying the window, including on panic.
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        let state = RefCell::new(Reader {
+            status: String::from("Synthetic scene"),
+            animation: Some(Animation::new(hwnd).unwrap()),
+            scene_transition: Some(SceneTransition { started: None }),
+            ..Reader::default()
+        });
+        let _window = TestWindow(hwnd);
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const state) as isize); }
+        state.borrow().animate(hwnd);
+
+        let wait_for = |kind, timeout| {
+            let deadline = Instant::now() + timeout;
+            let mut message = MSG::default();
+            while Instant::now() < deadline {
+                if unsafe { PeekMessageW(&mut message, Some(hwnd), kind, kind, PM_REMOVE) }.as_bool() {
+                    return Some(message);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            None
+        };
+        let first = wait_for(ANIMATION_FRAME, Duration::from_secs(2)).expect("animation worker posted its first frame");
+        {
+            // A reentrant message pump may dispatch to the window procedure while
+            // Reader is borrowed by a Win32 call; this frame is consumed but not handled.
+            let _held = state.borrow_mut();
+            unsafe { window_proc(hwnd, first.message, first.wParam, first.lParam); }
+        }
+        let timer = wait_for(WM_TIMER, Duration::from_secs(1)).expect("a lost frame must have a bounded watchdog");
+        assert_eq!(timer.wParam.0, RADIAL_TIMER);
+        unsafe { window_proc(hwnd, timer.message, timer.wParam, timer.lParam); }
+        // The watchdog must acknowledge the orphaned frame, so the high-resolution
+        // worker can resume rather than waiting until pointer input triggers a repaint.
+        let resumed = wait_for(ANIMATION_FRAME, Duration::from_secs(1)).expect("animation worker resumes");
+        unsafe { window_proc(hwnd, resumed.message, resumed.wParam, resumed.lParam); }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.borrow().scene_transition.is_some() && Instant::now() < deadline {
+            let mut message = MSG::default();
+            if unsafe { PeekMessageW(&mut message, Some(hwnd), ANIMATION_FRAME, ANIMATION_FRAME, PM_REMOVE) }.as_bool()
+                || unsafe { PeekMessageW(&mut message, Some(hwnd), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool()
+            {
+                unsafe { window_proc(hwnd, message.message, message.wParam, message.lParam); }
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(state.borrow().scene_transition.is_none(), "scene reaches its final painted frame without input");
+        if let Some(clock) = &state.borrow().animation { clock.stop(); }
+        let _ = unsafe { KillTimer(Some(hwnd), RADIAL_TIMER) };
+    }
+    #[test]
+    fn scene_transition_requires_full_successful_initial_and_final_paints() {
+        let _drawing = canvas::Startup::new().unwrap();
+        let hwnd = unsafe { CreateWindowExW(
+            WINDOW_EX_STYLE::default(), w!("STATIC"), w!("ScoreDraw scene damage test"),
+            WS_POPUP, 0, 0, 320, 400, None, None, None, None,
+        ) }.unwrap();
+        let layout = Layout::new(hwnd, false);
+        let full = layout.viewport;
+        let partial = RECT { right: full.right - 1, ..full };
+        let mut reader = Reader {
+            status: String::from("Synthetic scene"),
+            scene_transition: Some(SceneTransition { started: None }),
+            ..Reader::default()
+        };
+        reader.start_presented_animations(hwnd, &layout, partial, false, false);
+        assert!(reader.scene_transition.unwrap().started.is_none());
+        reader.start_presented_animations(hwnd, &layout, full, true, false);
+        assert!(reader.scene_transition.unwrap().started.is_some());
+        reader.scene_transition = Some(SceneTransition { started: Some(Instant::now() - SCENE_TRANSITION_TIME) });
+        reader.start_presented_animations(hwnd, &layout, partial, false, true);
+        assert!(reader.scene_transition.is_some(), "partial hover/toast cannot clear the dissolve");
+        reader.start_presented_animations(hwnd, &layout, full, false, true);
+        assert!(reader.scene_transition.is_some(), "a bounding box spanning disjoint damage cannot clear the dissolve");
+        reader.start_presented_animations(hwnd, &layout, full, true, false);
+        assert!(reader.scene_transition.is_some(), "a frame that began dimmed cannot clear the dissolve");
+        reader.start_presented_animations(hwnd, &layout, full, true, true);
+        assert!(reader.scene_transition.is_none());
+        let _ = unsafe { KillTimer(Some(hwnd), RADIAL_TIMER) };
+        drop(reader);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+    #[test]
+    fn disjoint_damage_does_not_cover_the_viewport() {
+        let hwnd = unsafe { CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), w!("ScoreDraw update region test"),
+            WS_POPUP | WS_VISIBLE, 0, 0, 320, 400, None, None, None, None,
+        ) }.unwrap();
+        let layout = Layout::new(hwnd, false);
+        let full = layout.viewport;
+        let _ = unsafe { ValidateRect(Some(hwnd), None) };
+        let left = RECT { right: full.left + 10, ..full };
+        let right = RECT { left: full.right - 10, ..full };
+        repaint_rect(hwnd, left);
+        repaint_rect(hwnd, right);
+        let mut bounding = RECT::default();
+        assert!(unsafe { GetUpdateRect(hwnd, Some(&mut bounding), false) }.as_bool());
+        assert_eq!(bounding, full);
+        assert!(!scene_update_covers_viewport(hwnd, full));
+        repaint_rect(hwnd, full);
+        assert!(scene_update_covers_viewport(hwnd, full));
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
+    fn scene_dissolves_without_input_on_open_close_and_reopen() {
+        let _drawing = canvas::Startup::new().unwrap();
+        for force_gdi in [true, false] {
+            let hwnd = unsafe { CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), w!("ScoreDraw scene lifecycle test"),
+                WS_POPUP | WS_VISIBLE, 0, 0, 480, 520, None, None, None, None,
+            ) }.unwrap();
+            let state = RefCell::new(Reader {
+                animation: Some(Animation::new(hwnd).unwrap()),
+                direct2d_unavailable: force_gdi,
+                ..Reader::default()
+            });
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const state) as isize); }
+            struct TestWindow(HWND);
+            impl Drop for TestWindow {
+                fn drop(&mut self) {
+                    unsafe {
+                        SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+            let _window = TestWindow(hwnd);
+            let layout = Layout::new(hwnd, false);
+            let frame = Arc::new(Frame { width: 240, height: 300, pixels: vec![248; 240 * 300 * 4] });
+            for document in [false, true, false, true] {
+                {
+                    let mut reader = state.borrow_mut();
+                    reader.session += 1;
+                    reader.total = u32::from(document);
+                    reader.selected = 0;
+                    reader.visible = if document {
+                        Some((PageKey { session: reader.session, index: 0, width: 240, height: 300 }, frame.clone()))
+                    } else { None };
+                    reader.scene_transition = Some(SceneTransition { started: None });
+                    reader.animate(hwnd);
+                    repaint_rect(hwnd, layout.viewport);
+                }
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while state.borrow().scene_transition.is_some() && Instant::now() < deadline {
+                    let mut message = MSG::default();
+                    if unsafe { PeekMessageW(&mut message, Some(hwnd), ANIMATION_FRAME, ANIMATION_FRAME, PM_REMOVE) }.as_bool()
+                        || unsafe { PeekMessageW(&mut message, Some(hwnd), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool()
+                        || unsafe { PeekMessageW(&mut message, Some(hwnd), WM_PAINT, WM_PAINT, PM_REMOVE) }.as_bool()
+                    {
+                        unsafe { window_proc(hwnd, message.message, message.wParam, message.lParam); }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                let reader = state.borrow();
+                assert!(reader.scene_transition.is_none(), "scene did not present: document={document}, force_gdi={force_gdi}");
+                if document {
+                    eprintln!("scene backend: {}", if reader.direct2d.is_some() { "Direct2D" } else { "GDI" });
+                    if force_gdi {
+                        let surface = reader.paint_buffer.as_ref().unwrap();
+                        let bounds = reader.view.bounds(fit(&frame, layout.viewport), layout.viewport);
+                        let x = (bounds.left + bounds.right) / 2;
+                        let y = (bounds.top + bounds.bottom) / 2;
+                        let pixel = unsafe { GetPixel(surface.dc, x, y) }.0;
+                        assert_eq!(pixel & 0x00ff_ffff, 0x00f8_f8f8, "undimmed page pixel");
+                    }
+                }
+            }
+            if let Some(clock) = &state.borrow().animation { clock.stop(); }
+            let _ = unsafe { KillTimer(Some(hwnd), RADIAL_TIMER) };
+        }
+    }
     #[test]
     fn scene_transition_finishes_without_a_minimum_wait_for_the_content() {
         let waiting = SceneTransition { started: None };

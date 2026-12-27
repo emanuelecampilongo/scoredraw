@@ -7,6 +7,70 @@ use windows::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETCUEBANNER};
 
 pub(super) const SEARCH_ID: u16 = 271;
 pub(super) const SEARCH_KEY: u32 = WM_APP + 32;
+pub(super) const RECENT_PROBE: u32 = WM_APP + 52;
+
+type RecentResult = std::io::Result<data::RetainedPdf>;
+
+struct RecentProbe {
+    entry: ReadingPosition,
+    session: u64,
+    result: mpsc::Receiver<RecentResult>,
+}
+
+fn probe_recent(hwnd: HWND, entry: ReadingPosition, session: u64) -> std::io::Result<RecentProbe> {
+    let (send, result) = mpsc::channel();
+    let path = entry.path.clone();
+    let window = hwnd.0 as isize;
+    // Open/hash on a worker, not the UI thread. A detached/network PDF may
+    // take time to open. Reuse its retained handle for rendering so a later
+    // deletion or rename cannot create a missing-document tab in between.
+    std::thread::Builder::new().name("PDF recenti".into()).spawn(move || {
+        let opened = data::RetainedPdf::open(&path);
+        if send.send(opened).is_ok() && window != 0 {
+            let _ = unsafe { PostMessageW(Some(HWND(window as _)), RECENT_PROBE, WPARAM(0), LPARAM(0)) };
+        }
+    })?;
+    Ok(RecentProbe { entry, session, result })
+}
+
+fn recent_path_missing(error: &std::io::Error) -> bool {
+    // Do not mistake access-denied, sharing violations, unavailable drives or
+    // network failures for a missing file/path. These need a different notice.
+    matches!(error.raw_os_error(), Some(2 | 3))
+}
+
+fn recent_without_entry(recent: &[ReadingPosition], entry: &ReadingPosition) -> Option<Vec<ReadingPosition>> {
+    let index = recent.iter().position(|item| item == entry)?;
+    let mut remaining = recent.to_vec();
+    remaining.remove(index);
+    Some(remaining)
+}
+
+/// Called by the main message loop, never inside a borrowed Reader or a
+/// nested Win32 callback. Polling on each loop also handles a wake consumed
+/// by an unrelated modal dialog's native message pump.
+pub(super) fn poll_recent_open(hwnd: HWND, state: &RefCell<Reader>) {
+    let result = state.borrow_mut().take_recent_result();
+    let Some((entry, session, result)) = result else { return };
+    match result {
+        Ok(retained) => state.borrow_mut().open_probed_recent(hwnd, entry, session, retained),
+        Err(error) => {
+            let name = entry.path.file_name().unwrap_or(entry.path.as_os_str()).to_string_lossy();
+            if recent_path_missing(&error) {
+                if crate::dialog::confirm_missing_recent(hwnd, &name).unwrap_or(false) {
+                    let mut app = state.borrow_mut();
+                    if app.recent_probe_current(&entry, session) {
+                        app.remove_recent_reference(hwnd, &entry);
+                    }
+                }
+            } else {
+                let message = trf!("Impossibile aprire «{name}». {error}",
+                    "Couldn't open “{name}”. {error}");
+                let _ = crate::dialog::notice(hwnd, tr!("PDF non disponibile", "PDF unavailable"), &message);
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Browser {
@@ -27,6 +91,7 @@ pub(super) struct Browser {
     cells: RefCell<VecDeque<(GridCell, Surface)>>,
     loading_since: Option<Instant>,
     organizer:Option<organizer::Organizer>,
+    recent_probe: Option<RecentProbe>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -492,17 +557,8 @@ impl Reader {
             let row = (point.y - home.list.top + scroll) / home.row;
             if let Some(index) = self.recent_indices().get(row as usize).copied() {
                 if home_recent_trash(home, point, layout) {
-                    let mut recent = self.recent.clone();
-                    recent.remove(index);
-                    if let Some(store) = &self.store
-                        && let Err(error) = store.save_recent(&recent)
-                    {
-                        self.notify(hwnd, error.to_string());
-                        return;
-                    }
-                    self.recent = recent;
-                    self.browser.home_scroll = self.home_scroll(home);
-                    repaint(hwnd);
+                    let entry = self.recent[index].clone();
+                    self.remove_recent_reference(hwnd, &entry);
                 } else {
                     self.resume_recent(hwnd, index);
                 }
@@ -510,11 +566,64 @@ impl Reader {
         }
     }
 
+    fn remove_recent_reference(&mut self, hwnd: HWND, entry: &ReadingPosition) {
+        let Some(recent) = recent_without_entry(&self.recent, entry) else { return };
+        if let Some(store) = &self.store && let Err(error) = store.save_recent(&recent) {
+            self.notify(hwnd, error.to_string());
+            return;
+        }
+        self.recent = recent;
+        let home = Home::new(&Layout::new(hwnd, self.fullscreen.is_some()));
+        self.browser.home_scroll = self.home_scroll(home);
+        repaint(hwnd);
+    }
+
     fn resume_recent(&mut self, hwnd: HWND, index: usize) {
         let Some(entry) = self.recent.get(index).cloned() else { return };
-        let session = self.session;
+        if !self.recent_probe_current(&entry, self.session) { return; }
+        if self.browser.recent_probe.as_ref().is_some_and(|probe|
+            probe.entry == entry && probe.session == self.session) { return; }
+        match probe_recent(hwnd, entry, self.session) {
+            Ok(probe) => self.browser.recent_probe = Some(probe),
+            Err(error) => self.notify(hwnd, trf!("Impossibile controllare il PDF: {error}",
+                "Couldn't check the PDF: {error}")),
+        }
+    }
+
+    fn recent_probe_current(&self, entry: &ReadingPosition, session: u64) -> bool {
+        self.session == session && self.browse_mode() == Some(Mode::Home)
+            && !self.tab_mutation_blocked() && self.recent.contains(entry)
+    }
+
+    fn take_recent_result(&mut self) -> Option<(ReadingPosition, u64, RecentResult)> {
+        let probe = self.browser.recent_probe.as_ref()?;
+        let result = match probe.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Err(std::io::Error::other(
+                tr!("Controllo del PDF interrotto.", "PDF check interrupted."))),
+        };
+        let probe = self.browser.recent_probe.take()?;
+        self.recent_probe_current(&probe.entry, probe.session)
+            .then_some((probe.entry, probe.session, result))
+    }
+
+    fn open_probed_recent(&mut self, hwnd: HWND, entry: ReadingPosition, session: u64,
+        retained: data::RetainedPdf)
+    {
+        if !self.recent_probe_current(&entry, session) { return; }
+        let key = sessions::path_key(&entry.path);
+        // Keep any already-open original revision (it can have annotations).
+        // New paths use the retained PDF acquired by the async preflight.
+        let inserted = !self.retained_pdfs.contains_key(&key);
+        self.retained_pdfs.entry(key.clone()).or_insert(retained);
         self.open(hwnd, vec![entry.path], false);
         if self.session != session && self.settings.recent_open_last_page { self.resume_page = Some(entry.page); }
+        if inserted && !self.workspace.tabs.iter().flat_map(|tab| &tab.entries)
+            .filter_map(ScoreEntry::pdf_path).any(|path| sessions::path_key(path) == key)
+        {
+            self.retained_pdfs.remove(&key);
+        }
     }
 
     fn home_scroll(&self, home: Home) -> i32 {
@@ -1067,6 +1176,56 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_missing_check_creates_no_tab_and_keeps_reference_until_confirmed() {
+        let missing = std::env::temp_dir().join(format!("ScoreDraw-absent-recent-{}-{}.pdf",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let entry = ReadingPosition { path: missing, page: 17 };
+        let other = ReadingPosition { path: PathBuf::from("Other.pdf"), page: 2 };
+        let mut reader = Reader { recent: vec![entry.clone(), other.clone()], ..Default::default() };
+        reader.resume_recent(HWND::default(), 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (resolved, session, result) = loop {
+            if let Some(result) = reader.take_recent_result() { break result; }
+            assert!(Instant::now() < deadline, "recent preflight never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(resolved, entry);
+        assert_eq!(session, reader.session);
+        assert!(recent_path_missing(&result.unwrap_err()));
+        assert!(reader.workspace.tabs.is_empty());
+        assert_eq!(reader.recent, vec![entry.clone(), other.clone()]);
+        assert_eq!(recent_without_entry(&reader.recent, &entry), Some(vec![other]));
+        assert!(recent_without_entry(&reader.recent, &ReadingPosition { page: 18, ..entry }).is_none());
+    }
+
+    #[test]
+    fn recent_probe_does_not_confuse_access_network_or_sharing_errors_with_missing_files() {
+        for code in [2, 3] { assert!(recent_path_missing(&std::io::Error::from_raw_os_error(code))); }
+        for code in [5, 15, 21, 32, 53, 65, 67, 123, 1231] {
+            assert!(!recent_path_missing(&std::io::Error::from_raw_os_error(code)));
+        }
+        let entry = ReadingPosition { path: PathBuf::from("Score.pdf"), page: 0 };
+        let mut reader = Reader { recent: vec![entry.clone()], session: 8, ..Default::default() };
+        assert!(reader.recent_probe_current(&entry, 8));
+        assert!(!reader.recent_probe_current(&entry, 7));
+        reader.recent.clear();
+        assert!(!reader.recent_probe_current(&entry, 8));
+    }
+
+    #[test]
+    fn recent_preflight_retains_exact_file_if_path_disappears_before_open() {
+        let path = std::env::temp_dir().join(format!("ScoreDraw-retained-recent-{}-{}.pdf",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::write(&path, b"synthetic retained bytes").unwrap();
+        let entry = ReadingPosition { path: path.clone(), page: 4 };
+        let probe = probe_recent(HWND::default(), entry, 0).unwrap();
+        let retained = probe.result.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!retained.matches_path());
+        assert!(retained.verify().is_ok());
+    }
 
     #[test]
     fn page_selection_uses_neutral_card_with_accessible_accent_marker() {

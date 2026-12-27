@@ -1,4 +1,5 @@
 use super::{HWND, LPARAM, WPARAM};
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -7,6 +8,11 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const ANIMATION_FRAME: u32 = WM_APP + 11;
 const FRAME_PERIOD: Duration = Duration::from_micros(16_667);
+// A coalesced window timer backs up the high-resolution worker only when a
+// posted frame has not been acknowledged. Unlike a duplicate posted message,
+// it cannot build up a second frame queue behind a busy or modal UI thread.
+pub(super) const WATCHDOG_MS: u32 = 50;
+const WATCHDOG_GAP: Duration = Duration::from_millis(40);
 
 #[derive(Default)]
 pub(super) struct FrameTiming {
@@ -44,6 +50,7 @@ pub struct Animation {
     wake: SyncSender<()>,
     active: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
+    last_handled: Cell<Instant>,
 }
 
 impl Animation {
@@ -88,17 +95,29 @@ impl Animation {
             wake,
             active,
             pending,
+            last_handled: Cell::new(Instant::now()),
         })
     }
 
-    pub fn start(&self) {
-        if !self.active.swap(true, Ordering::AcqRel) {
+    // True only when the UI starts a fresh active period. The window uses it
+    // to arm its watchdog once, without restarting it on every pointer event.
+    pub fn start(&self) -> bool {
+        let started = !self.active.swap(true, Ordering::AcqRel);
+        if started {
+            self.last_handled.set(Instant::now());
             let _ = self.wake.try_send(());
         }
+        started
     }
 
-    // Leave the frame outstanding until the window has actually painted it.
+    pub(super) fn watchdog_due(&self) -> bool {
+        self.last_handled.get().elapsed() >= WATCHDOG_GAP
+    }
+
+    // Leave the frame outstanding until the window handles the paint request.
+    // The timer also acknowledges a frame lost to a reentrant Reader borrow.
     pub fn presented(&self) {
+        self.last_handled.set(Instant::now());
         self.pending.store(false, Ordering::Release);
     }
 

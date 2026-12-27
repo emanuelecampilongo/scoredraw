@@ -56,7 +56,11 @@ impl Plan {
         moved.splice(target..target,self.pages.iter().filter(|p|self.selected.contains(&p.id)).cloned());
         if moved!=self.pages{self.checkpoint();self.pages=moved;}
     }
-    pub fn position(&self,old:u32)->u32{self.pages.iter().position(|p|p.origin==Origin::Original(old)).unwrap_or((old as usize).min(self.pages.len().saturating_sub(1))) as u32}
+    pub fn position(&self,old:u32)->u32{
+        self.pages.iter().position(|p|p.id==u64::from(old)&&p.origin==Origin::Original(old))
+            .or_else(||self.pages.iter().position(|p|p.origin==Origin::Original(old)))
+            .unwrap_or((old as usize).min(self.pages.len().saturating_sub(1))) as u32
+    }
 }
 fn unsupported()->Box<dyn std::error::Error>{
     tr!("Questo PDF contiene strutture o collegamenti non riorganizzabili in sicurezza. Il PDF non è stato modificato.",
@@ -215,13 +219,20 @@ fn restructure(doc:&mut Document,plan:&Plan)->EditResult<()>{
     let inherited_pages:Vec<_>=old_ids.iter().map(|id|page_dict(doc,*id)).collect::<EditResult<_>>()?;
     for (old,mut d) in old_ids.iter().copied().zip(inherited_pages){d.set("Parent",Object::Reference(root));doc.set_object(old,d);}
     let mut used=HashSet::new();let mut ordered=Vec::new();
+    // Reserve an original leaf identity for its original Plan row, regardless
+    // of whether a duplicate was moved earlier. Bookmarks and page links must
+    // not silently start targeting the duplicate when the original survives.
+    let originals:HashSet<_>=plan.pages.iter().filter_map(|p|match p.origin{
+        Origin::Original(n) if p.id==u64::from(n)=>Some(n),_=>None
+    }).collect();
     for p in &plan.pages{
         let base=match &p.origin{
             Origin::Original(n)=>*old_ids.get(*n as usize).ok_or_else(unsupported)?,
             Origin::Imported(s,n)=>*foreign.iter().find(|(source,_)|source==s).and_then(|(_,pages)|pages.get(n)).ok_or_else(unsupported)?,
             Origin::Blank=>doc.add_object(dictionary!{"Type"=>"Page","Parent"=>Object::Reference(root),"MediaBox"=>vec![0.into(),0.into(),595.into(),842.into()],"Resources"=>Dictionary::new(),"Rotate"=>0})
         };
-        let id=if used.insert(base){base}else{duplicate(doc,base,root)?};ordered.push(id);
+        let reserved=matches!(p.origin,Origin::Original(n) if originals.contains(&n)&&p.id!=u64::from(n));
+        let id=if !reserved&&used.insert(base){base}else{duplicate(doc,base,root)?};ordered.push(id);
     }
     // Rotate only after cloning, so each duplicate has independent normalized annotation geometry.
     for(p,id)in plan.pages.iter().zip(ordered.iter().copied()){rotate_page(doc,id,p.turn)?;}
@@ -311,6 +322,20 @@ mod tests{
         let doc=Document::load(&path).unwrap();let pages=doc.get_pages();
         assert_eq!(doc.get_dictionary(pages[&1]).unwrap().get(b"Rotate").unwrap().as_i64().unwrap(),90);
         assert_eq!(doc.get_dictionary(pages[&2]).unwrap().get(b"Rotate").unwrap().as_i64().unwrap(),90);
+    }
+    #[test]fn structure_duplicate_before_original_preserves_bookmark_target(){
+        let scratch=data::Scratch::new();let path=scratch.0.join("score.pdf");fixture(&path,3,true);
+        let source_doc=Document::load(&path).unwrap();let original=source_doc.get_pages()[&2];
+        let(source,_)=ScoreFile::open(&path).unwrap();let store=Store::at(scratch.0.join("state"));
+        let mut p=Plan::new(3);p.select(1,false,false);p.duplicate();p.rotate(90);p.move_selected(0);
+        assert_eq!(p.pages.iter().map(|p|p.id).collect::<Vec<_>>(),[3,0,1,2]);
+        assert_eq!(p.position(1),2);
+        assert!(save_structure(&source,&store,&p,&Snapshots::new()).unwrap());
+        let doc=Document::load(&path).unwrap();let pages=doc.get_pages();
+        assert_eq!(pages[&3],original);assert_ne!(pages[&1],original);
+        assert_eq!(doc.get_dictionary(pages[&1]).unwrap().get(b"Rotate").unwrap().as_i64().unwrap(),90);
+        assert_ne!(doc.get_dictionary(original).unwrap().get(b"Rotate").and_then(Object::as_i64).ok(),Some(90));
+        assert_eq!(Bookmarks::from_pdf(&doc).unwrap().entries[0].page,Some(3));
     }
     #[test]fn structure_private_mark_rotation(){
         let mut mark=serde_json::json!({"kind":"stroke","points":[{"x":0.2,"y":0.3,"pressure":1.0}]});

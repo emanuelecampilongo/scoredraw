@@ -71,7 +71,8 @@ impl Reader {
                 if let Some(target) = close { target.post(hwnd); }
             }
             Err(error) => {
-                self.notify(hwnd, trf!("Impossibile salvare il PDF: {error}", "Couldn't save the PDF: {error}"));
+                self.export_report = Some(trf!("Impossibile salvare il PDF: {error}", "Couldn't save the PDF: {error}"));
+                post(hwnd, SHOW_EXPORT_REPORT);
             }
         }
         repaint(hwnd);
@@ -163,13 +164,23 @@ fn start_write(hwnd: HWND, app: &mut Reader, destination: Option<PathBuf>, delet
     let (source, count, store, at) = (source, score.pdf_count, store.clone(), app.session);
     app.ink.cancel_contact();
     if !app.save_ink(hwnd) { return; }
-    let mut snapshots = app.saver.as_ref().map(Saver::snapshots).unwrap_or_default();
     let in_place = destination.is_none();
+    let barrier = if in_place {
+        match app.saver.as_ref().map(Saver::barrier).transpose() {
+            Ok(barrier) => barrier,
+            Err(error) => { app.notify(hwnd, error.to_string()); return; }
+        }
+    } else { None };
+    // A copy can include in-memory/recovered marks. Rewriting the original
+    // must use only the settled, conflict-free persisted drafts.
+    let mut snapshots = if in_place { HashMap::new() }
+        else { app.saver.as_ref().map(Saver::snapshots).unwrap_or_default() };
     let source_path = source.path.clone();
     let (tx, rx) = mpsc::channel();
     let hwnd_address = hwnd.0 as isize;
     let result = std::thread::Builder::new().name("save-pdf-annotations".into()).spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Saver::wait_for_barrier(barrier).map_err(|error| error.to_string())?;
             if deleting {
                 let empty = Arc::new(Vec::new());
                 for page in 0..count {

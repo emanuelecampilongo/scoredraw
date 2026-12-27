@@ -18,8 +18,13 @@ pub enum SaveStatus {
     Recovered(Vec<PathBuf>),
 }
 
+enum Job {
+    Persist(PathBuf),
+    Barrier(mpsc::Sender<SaveStatus>),
+}
+
 pub struct Saver {
-    jobs: mpsc::Sender<PathBuf>,
+    jobs: mpsc::Sender<Job>,
     ledger: Arc<Mutex<Ledger>>,
 }
 
@@ -63,19 +68,29 @@ impl Saver {
     }
 
     pub fn start(hwnd: Option<HWND>) -> io::Result<Self> {
-        let (jobs, queue) = mpsc::channel::<PathBuf>();
+        let (jobs, queue) = mpsc::channel::<Job>();
         let ledger = Arc::new(Mutex::new(Ledger::default()));
         let shared = ledger.clone();
         let window = hwnd.map(|window| window.0 as isize);
         std::thread::Builder::new()
             .name("salva-annotazioni".into())
             .spawn(move || {
-                for path in queue {
-                    persist(&shared, &path);
-                    if let Some(window) = window {
-                        let _ = unsafe {
-                            PostMessageW(Some(HWND(window as _)), SAVE_RESULT, WPARAM(0), LPARAM(0))
-                        };
+                for job in queue {
+                    match job {
+                        Job::Persist(path) => {
+                            persist(&shared, &path);
+                            if let Some(window) = window {
+                                let _ = unsafe {
+                                    PostMessageW(Some(HWND(window as _)), SAVE_RESULT, WPARAM(0), LPARAM(0))
+                                };
+                            }
+                        }
+                        Job::Barrier(result) => {
+                            // Every preceding job has returned, including its
+                            // conflict recovery. Do not hold the ledger while sending.
+                            let status = ledger_status(&lock(&shared));
+                            let _ = result.send(status);
+                        }
                     }
                 }
             })?;
@@ -133,30 +148,36 @@ impl Saver {
     }
 
     pub fn status(&self) -> SaveStatus {
-        let ledger = lock(&self.ledger);
-        let mut failed = None;
-        for entry in ledger.pages.values() {
-            if let Some(pending) = &entry.pending {
-                if pending.error.is_none() {
-                    return SaveStatus::Saving;
-                }
-                failed = pending.error.as_deref();
-            }
-        }
-        if let Some(failed) = failed {
-            SaveStatus::Failed(failed.to_owned())
-        } else {
-            let mut paths: Vec<_> = ledger
-                .pages
-                .values()
-                .filter_map(|entry| entry.recovered.as_ref())
-                .map(|recovery| recovery.path.clone())
-                .collect();
-            if paths.is_empty() {
-                SaveStatus::Idle
-            } else {
-                paths.sort_unstable();
-                SaveStatus::Recovered(paths)
+        ledger_status(&lock(&self.ledger))
+    }
+
+    /// Enqueue after the last requested page save while edits are frozen.
+    /// The receiving PDF worker (never the UI) waits for the result.
+    pub(crate) fn barrier(&self) -> io::Result<mpsc::Receiver<SaveStatus>> {
+        let (tx, rx) = mpsc::channel();
+        self.jobs.send(Job::Barrier(tx)).map_err(|_| background_stopped())?;
+        Ok(rx)
+    }
+
+    pub(crate) fn wait_for_barrier(barrier: Option<mpsc::Receiver<SaveStatus>>) -> io::Result<()> {
+        let Some(barrier) = barrier else { return Ok(()) };
+        let status = barrier.recv().map_err(|_| background_stopped())?;
+        match status {
+            SaveStatus::Idle => Ok(()),
+            SaveStatus::Saving => Err(io::Error::other(tr!(
+                "Le bozze sono ancora in salvataggio. Riprova; il PDF originale non è stato modificato.",
+                "Drafts are still being saved. Try again; the original PDF has not been changed."
+            ))),
+            SaveStatus::Failed(error) => Err(io::Error::other(trf!(
+                "Salvataggio delle bozze non riuscito: {error}. Il PDF originale non è stato modificato.",
+                "Draft saving failed: {error}. The original PDF has not been changed."
+            ))),
+            SaveStatus::Recovered(paths) => {
+                let paths = paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\r\n");
+                Err(io::Error::other(trf!(
+                    "Le modifiche in conflitto sono conservate nelle copie di recupero. Il PDF originale non è stato modificato.\r\n{paths}",
+                    "Conflicting edits are preserved in recovery copies. The original PDF has not been changed.\r\n{paths}"
+                )))
             }
         }
     }
@@ -175,12 +196,40 @@ impl Saver {
     }
 
     fn send(&self, path: PathBuf) -> io::Result<()> {
-        self.jobs.send(path).map_err(|_| {
-            io::Error::other(tr!(
-                "Il salvataggio in background è stato interrotto.",
-                "Background saving stopped."
-            ))
-        })
+        self.jobs.send(Job::Persist(path)).map_err(|_| background_stopped())
+    }
+}
+
+fn background_stopped() -> io::Error {
+    io::Error::other(tr!(
+        "Il salvataggio in background è stato interrotto.",
+        "Background saving stopped."
+    ))
+}
+
+fn ledger_status(ledger: &Ledger) -> SaveStatus {
+    let mut failed = None;
+    for entry in ledger.pages.values() {
+        if let Some(pending) = &entry.pending {
+            if pending.error.is_none() {
+                return SaveStatus::Saving;
+            }
+            failed = pending.error.as_deref();
+        }
+    }
+    if let Some(failed) = failed {
+        SaveStatus::Failed(failed.to_owned())
+    } else {
+        let mut paths: Vec<_> = ledger.pages.values()
+            .filter_map(|entry| entry.recovered.as_ref())
+            .map(|recovery| recovery.path.clone())
+            .collect();
+        if paths.is_empty() {
+            SaveStatus::Idle
+        } else {
+            paths.sort_unstable();
+            SaveStatus::Recovered(paths)
+        }
     }
 }
 
@@ -287,6 +336,65 @@ mod tests {
                 status => panic!("{status:?}"),
             }
         }
+    }
+
+    #[test]
+    fn barrier_waits_for_page_writes_and_blocks_original_publication_after_conflict() {
+        let scratch = data::Scratch::new();
+        let path = scratch.0.join("0.json");
+        let saver = Saver::start(None).unwrap();
+        let mark = Mark::Stroke {
+            style: data::Settings::default().pen,
+            variable: true,
+            points: Arc::new(Vec::new()),
+        };
+        saver.submit(path.clone(), None, vec![mark.clone()]).unwrap();
+        let barrier = saver.barrier().unwrap();
+        // Receiver readiness is bounded in the test. The app waits only on
+        // a background thread, and the FIFO worker never waits for the UI.
+        assert!(matches!(barrier.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), SaveStatus::Idle));
+        let (_, previous, _) = data::read_page::<Vec<Mark>>(&path).unwrap();
+        assert!(previous.is_some());
+
+        // Simulate a different writer since this page was loaded.
+        let other_writer = vec![mark.clone(), mark.clone()];
+        data::write_page(&path, previous, &other_writer).unwrap();
+        saver.submit(path.clone(), previous, vec![mark]).unwrap();
+        let barrier = saver.barrier().unwrap();
+        let source = scratch.0.join("original.pdf");
+        std::fs::write(&source, b"Original bytes").unwrap();
+        let guarded_write = || -> io::Result<()> {
+            Saver::wait_for_barrier(Some(barrier))?;
+            std::fs::write(&source, b"Would overwrite original after conflict")
+        };
+        assert!(guarded_write().is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"Original bytes");
+        assert_eq!(data::read_page::<Vec<Mark>>(&path).unwrap().0.len(), 2);
+        let copies = recovery_paths(&saver);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(data::read_page::<Vec<Mark>>(&copies[0]).unwrap().0.len(), 1);
+        // Save-as/exports to a separate destination can still use snapshots.
+        assert_eq!(saver.snapshots().get(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn barrier_rejects_failed_page_io_without_losing_pending_marks() {
+        let scratch = data::Scratch::new();
+        let path = scratch.0.join("0.json");
+        // Force actual FS failure while preserving a place for the lock file.
+        std::fs::create_dir(&path).unwrap();
+        let saver = Saver::start(None).unwrap();
+        let mark = Mark::Stroke {
+            style: data::Settings::default().pen,
+            variable: true,
+            points: Arc::new(Vec::new()),
+        };
+        saver.submit(path.clone(), None, vec![mark]).unwrap();
+        let status = saver.barrier().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(matches!(status, SaveStatus::Failed(_)));
+        assert!(Saver::wait_for_barrier(Some(saver.barrier().unwrap())).is_err());
+        assert_eq!(saver.snapshots().get(&path).unwrap().len(), 1);
+        assert!(path.is_dir());
     }
 
     #[test]

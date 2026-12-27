@@ -1529,7 +1529,9 @@ impl Reader {
 
     fn navigate(&mut self, hwnd: HWND, next: u32, animated: bool) {
         if self.organizer_open() { return; }
-        if self.original_export && (self.annotation_job.is_some() || self.close_batch.is_some()) { return; }
+        // In-place publication waits for the page saver. Do not bind a new
+        // physical page (which may itself restore a backup draft) during it.
+        if self.original_export { return; }
         if next < self.total && next != self.selected {
             if animated && let Some(probe) = &mut self.turn_probe {
                 probe.begin(next, self.page_drag.is_some(),

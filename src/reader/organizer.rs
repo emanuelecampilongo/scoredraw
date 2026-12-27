@@ -446,11 +446,16 @@ impl Reader {
         let source=org.source.clone();let plan=org.plan.clone();let index=plan.position(self.selected);
         if let Err(error)=self.structure_guard(&source){self.notify(hwnd,error);return}
         let Some(store)=self.store.clone()else{return};if !self.save_ink(hwnd){return}
-        let snapshots=self.saver.as_ref().map(Saver::snapshots).unwrap_or_default();
+        let barrier=match self.saver.as_ref().map(Saver::barrier).transpose(){
+            Ok(barrier)=>barrier,Err(error)=>{self.notify(hwnd,error.to_string());return}
+        };
         let (tx,rx)=mpsc::channel();let hwnd_address=hwnd.0 as isize;let source_path=source.path.clone();
         let result=std::thread::Builder::new().name("organizer-save".into()).spawn(move||{
-            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||page_structure::save_structure(&source,&store,&plan,&snapshots)
-                .map(|_|JobResult::Saved{source:source_path,index}).map_err(|e|e.to_string())))
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                Saver::wait_for_barrier(barrier).map_err(|e|e.to_string())?;
+                page_structure::save_structure(&source,&store,&plan,&HashMap::new())
+                    .map(|_|JobResult::Saved{source:source_path,index}).map_err(|e|e.to_string())
+            }))
                 .unwrap_or_else(|_|Err(tr!("Salvataggio interrotto.","Saving was interrupted.").into()));
             if tx.send(result).is_ok(){post(HWND(hwnd_address as _),RESULT)}
         });
@@ -475,7 +480,10 @@ impl Reader {
                 self.notify(hwnd,tr!("Pagine organizzate e PDF salvato.","Pages organized and PDF saved.").into());
                 if close_window{post(hwnd,WM_CLOSE);}
             },
-            Err(error)=>self.notify(hwnd,error)
+            Err(error)=>{
+                self.export_report=Some(error);
+                post(hwnd,SHOW_EXPORT_REPORT);
+            }
         }repaint(hwnd)
     }
 }

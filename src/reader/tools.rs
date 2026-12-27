@@ -1065,13 +1065,13 @@ impl Reader {
                         self.notify(hwnd, result.success_message());
                     }
                 }
-                Err(error) => self.notify(
-                    hwnd,
-                    trf!(
-                        "Incorporazione non riuscita · {error}",
-                        "Couldn’t update the PDF · {error}"
-                    ),
-                ),
+                Err(error) => {
+                    self.export_report = Some(trf!(
+                        "Incorporazione non riuscita: {error}",
+                        "Couldn't update the PDF: {error}"
+                    ));
+                    post(hwnd, SHOW_EXPORT_REPORT);
+                }
             }
             self.close_after_export = None;
         }
@@ -1941,10 +1941,18 @@ fn export_scope_dialog(hwnd: HWND, state: &RefCell<Reader>, store: &Store, allow
         }
     };
     let mut app = state.borrow_mut();
-    let snapshots = app.saver.as_ref().map(Saver::snapshots).unwrap_or_default();
     let store = store.clone();
     let original = target.is_original();
+    let barrier = if original {
+        match app.saver.as_ref().map(Saver::barrier).transpose() {
+            Ok(barrier) => barrier,
+            Err(error) => { app.notify(hwnd, error.to_string()); return; }
+        }
+    } else { None };
+    let snapshots = if original { HashMap::new() }
+        else { app.saver.as_ref().map(Saver::snapshots).unwrap_or_default() };
     match background(hwnd, "scrivi-pdf", move || {
+        Saver::wait_for_barrier(barrier).map_err(|error| error.to_string())?;
         let mut result = Finalized {
             target,
             written: Vec::new(),

@@ -29,6 +29,8 @@ const PLAY: u16 = 1;
 const CANCEL: u16 = 2;
 const LISTS_PANEL: [i32; 4] = [12, 37, 119, 167];
 const SCORES_PANEL: [i32; 4] = [137, 37, 277, 167];
+const LIST_ROW_DP: u32 = 43;
+const SCORE_ROW_DP: u32 = 52;
 
 #[cfg(test)]
 thread_local! {
@@ -512,7 +514,7 @@ impl Library {
             let Some(path) = self.scores().get(index) else {
                 return;
             };
-            std::borrow::Cow::Owned(entry_title(path))
+            std::borrow::Cow::Owned(path.display_title())
         };
         let row = row_body(item.rcItem, dpi);
         let dragged = !is_list && matches!(self.contact, Some(RowContact::Drag { from, .. }) if from == index);
@@ -545,27 +547,44 @@ impl Library {
         }
         let missing = !is_list && self.missing.get(index) == Some(&true);
         let placeholder = !is_list && self.scores().get(index).is_some_and(|entry| entry.pdf_path().is_none());
-        let title_right = if is_list { row.right - px(8) } else if placeholder { row.right - px(70) } else { row.right - px(135) };
+        let title_rect = if is_list {
+            RECT { left: leading.right + px(7), right: row.right - px(8), ..row }
+        } else {
+            score_text_bounds(row, dpi, placeholder)
+        };
+        if placeholder {
+            let tone = if selected || focused || dragged { MUTED } else { SURFACE };
+            let mut x = row.left + px(10);
+            while x < row.right - px(10) {
+                let right = (x + px(5)).min(row.right - px(10));
+                for y in [row.top + px(1), row.bottom - px(2)] {
+                    fill(item.hDC, RECT { left: x, right, top: y, bottom: y + px(1) }, tone);
+                }
+                x += px(10);
+            }
+        }
+        let (primary, secondary) = score_text_rects(title_rect, dpi);
         text_left(
             item.hDC,
-            RECT {
-                left: leading.right + px(7),
-                right: title_right,
-                ..row
-            },
+            if is_list { title_rect } else { primary },
             &name,
             if missing { ALERT } else { TEXT },
             px(15),
         );
         if !is_list {
+            let metadata = entry_metadata(&self.scores()[index]);
+            text_left(item.hDC, secondary, &metadata, MUTED, px(12));
             for (action, glyph, slot) in [(EDIT_ENTRY, Glyph::Pencil, if placeholder { 1 } else { 3 }),
                 (RANGE, Glyph::PageRange, 2), (LOCATE, Glyph::FolderOpen, 1), (REMOVE, Glyph::Trash, 0)] {
                 if placeholder && matches!(action, RANGE | LOCATE) { continue; }
                 let bounds = row_action_rect(row, dpi, slot);
                 let pressed = matches!(self.contact, Some(RowContact::Action { index: i, action: a }) if i == index && a == action);
                 let hovered = self.contact.is_none() && self.hovered_action == Some((index, action));
-                rounded(item.hDC, bounds, if pressed || hovered { SURFACE } else { PANEL }, px(10));
-                let ink = if action == LOCATE && missing { ALERT } else if hovered { TEXT } else { MUTED };
+                if pressed || hovered {
+                    rounded(item.hDC, bounds, if pressed || selected || focused { BACKGROUND } else { SURFACE }, px(10));
+                }
+                let ink = if (action == LOCATE && missing) || (action == REMOVE && (pressed || hovered)) { ALERT }
+                    else if pressed || hovered { TEXT } else { MUTED };
                 icons::draw(item.hDC, glyph, bounds, px(16) as f32, ink);
             }
 
@@ -638,6 +657,37 @@ fn entry_title(entry: &ScoreEntry) -> String {
     }
 }
 
+fn entry_metadata(entry: &ScoreEntry) -> String {
+    if let ScoreEntry::Placeholder { note, .. } = entry {
+        return if note.trim().is_empty() {
+            tr!("Segnaposto", "Placeholder").into()
+        } else {
+            let label = tr!("Segnaposto", "Placeholder");
+            format!("{label} \u{00b7} {}", note.trim().lines().next().unwrap_or("").trim())
+        };
+    }
+    match entry.range() {
+        Some((start, end)) => trf!("Pagine {start}\u{2013}{end}", "Pages {start}\u{2013}{end}"),
+        None => tr!("Tutte le pagine", "All pages").into(),
+    }
+}
+
+fn score_text_bounds(row: RECT, dpi: u32, placeholder: bool) -> RECT {
+    let px = |dp| (dp * dpi / 96) as i32;
+    RECT {
+        left: row.left + px(41) + px(7),
+        right: row_action_rect(row, dpi, if placeholder { 1 } else { 3 }).left - px(8),
+        ..row
+    }
+}
+
+fn score_text_rects(row: RECT, dpi: u32) -> (RECT, RECT) {
+    let px = |dp| (dp * dpi / 96) as i32;
+    let mid = row.top + (row.bottom - row.top) / 2;
+    (RECT { top: row.top + px(3), bottom: mid + px(2), ..row },
+        RECT { top: mid + px(2), bottom: row.bottom - px(3), ..row })
+}
+
 fn validate_text(value: &str, max: usize, required: bool) -> Result<(), &'static str> {
     if required && value.trim().is_empty() { return Err(tr!("Inserisci un titolo.", "Enter a title.")); }
     if value.chars().count() > max { return Err(tr!("Il testo è troppo lungo.", "Text is too long.")); }
@@ -668,8 +718,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         };
         match msg {
             WM_INITDIALOG => {
-                let row_height = (43 * GetDpiForWindow(hwnd).max(96) / 96) as isize;
-                for id in [LISTS, SCORES] {
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                for (id, dp) in [(LISTS, LIST_ROW_DP), (SCORES, SCORE_ROW_DP)] {
+                    let row_height = (dp * dpi / 96) as isize;
                     SendDlgItemMessageW(
                         hwnd,
                         id.into(),
@@ -738,9 +789,9 @@ fn row_body(rect: RECT, dpi: u32) -> RECT {
 
 fn row_action_rect(row: RECT, dpi: u32, slot: i32) -> RECT {
     let px = |dp| dp * dpi as i32 / 96;
-    let right = row.right - px(4 + slot * 32);
+    let right = row.right - px(4 + slot * 38);
     RECT {
-        left: right - px(29),
+        left: right - px(35),
         right,
         top: row.top + px(4),
         bottom: row.bottom - px(4),
@@ -768,7 +819,7 @@ fn draw_toolbar_button(hwnd: HWND, item: &DRAWITEMSTRUCT) -> bool {
         glyph,
         item.rcItem,
         17.0 * dpi as f32 / 96.0,
-        if disabled { crate::reader::DISABLED_TEXT } else if engaged { ACCENT } else { TEXT },
+        if disabled { crate::reader::DISABLED_TEXT } else if engaged && item.CtlID as u16 == DELETE { ALERT } else if engaged { ACCENT } else { TEXT },
     );
     true
 }
@@ -1253,6 +1304,49 @@ mod touch_tests {
         assert_eq!(row_action(bounds, 96, point(2), &rest), None);
         assert_eq!(row_action(bounds, 96, point(1), &rest), Some(EDIT_ENTRY));
         assert_eq!(row_action(bounds, 96, point(0), &rest), Some(REMOVE));
+    }
+
+    #[test]
+    fn row_metadata_keeps_titles_ranges_and_placeholder_notes_distinct() {
+        let pdf = ScoreEntry::with_pdf("score.pdf".into(), Some((17, 24)), "Opening");
+        assert_eq!(pdf.display_title(), "Opening");
+        let metadata = entry_metadata(&pdf);
+        assert!(metadata.contains("17\u{2013}24"));
+        assert!(!metadata.contains("Opening"));
+        let rest = ScoreEntry::placeholder("Pause".into(), "Rest for musicians".into());
+        assert_eq!(rest.display_title(), "Pause");
+        let metadata = entry_metadata(&rest);
+        assert!(metadata.contains("Rest for musicians"));
+        assert!(!metadata.contains("Pause"));
+    }
+
+    #[test]
+    fn score_text_and_actions_have_separate_targets_at_common_dpi() {
+        let pdf = ScoreEntry::Whole("score.pdf".into());
+        for dpi in [96u32, 120, 144, 192] {
+            let px = |dp| (dp * dpi / 96) as i32;
+            let bounds = RECT { right: px(400), bottom: px(SCORE_ROW_DP), ..Default::default() };
+            let row = row_body(bounds, dpi);
+            let leftmost = row_action_rect(row, dpi, 3);
+            let text = score_text_bounds(row, dpi, false);
+            let (primary, secondary) = score_text_rects(text, dpi);
+            assert!(primary.bottom <= secondary.top);
+            assert!(primary.bottom - primary.top >= px(15));
+            assert!(secondary.bottom - secondary.top >= px(12));
+            assert!(text.right < leftmost.left);
+            let placeholder_text = score_text_bounds(row, dpi, true);
+            assert!(placeholder_text.right > text.right);
+            assert!(placeholder_text.right < row_action_rect(row, dpi, 1).left);
+            for (slot, action) in [(0, REMOVE), (1, LOCATE), (2, RANGE), (3, EDIT_ENTRY)] {
+                let target = row_action_rect(row, dpi, slot);
+                assert!(target.right - target.left >= px(35));
+                assert!(target.bottom - target.top >= px(35));
+                for x in [target.left, target.right - 1] {
+                    assert_eq!(row_action(bounds, dpi, POINT { x, y: (target.top + target.bottom) / 2 }, &pdf), Some(action));
+                }
+                if slot > 0 { assert!(target.right < row_action_rect(row, dpi, slot - 1).left); }
+            }
+        }
     }
 
     #[test]

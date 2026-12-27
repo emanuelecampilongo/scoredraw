@@ -53,7 +53,7 @@ ScoreDraw keeps annotations, including ordinary PDF annotations, attached to the
 2. Scroll the tab strip or use the document dropdown when the tabs don't fit. Drag tabs to reorder them; on a touch screen, hold for about a quarter second before dragging. With a mouse, start the drag directly. A short tap or click switches tabs without starting a drag.
 3. Choose **File → Close tab** (**Ctrl+W**) or drag the tab down to the bin. You can also middle-click the desired tab, or right-click it and choose **Close tab**. All of these actions use the same save/discard decision if you made changes. The bin does **not** delete the PDF.
 
-**Go back to the same workspace:** **File → Go to Home** leaves your tabs open. On Home, **Resume previous session** returns to the active tab of that live workspace. If there are no live tabs, the button can restore a stored session instead. With neither, it is disabled.
+**Go back to the same workspace:** **File → Go to Home** leaves your tabs open. On Home, **Resume session** displays the active tab title and document count, then returns to that live workspace or restores a stored session. With neither, it is disabled.
 
 **Open a PDF from Windows:** if ScoreDraw is running, it reuses an existing standalone tab for the same file or opens another tab. A score used in a setlist can still be opened as its own tab. If ScoreDraw is closed and there is a stored session, opening a PDF from Windows restores that session before revealing or adding the requested PDF. **Recent PDFs** in Home follows a separate first-page/last-page [setting](troubleshooting.md#settings-at-a-glance).
 

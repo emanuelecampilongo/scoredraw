@@ -1082,7 +1082,13 @@ impl Reader {
                     if hot || control.active {
                         rounded(dc, control.rect, if control.active { blend_color(PANEL, ACCENT, if hot { 28 } else { 17 }) } else { SURFACE }, px(8.0));
                     }
-                    text_left(dc, RECT { left: control.rect.left + px(7.0), right: card.rect.right - px(60.0), ..control.rect },
+                    if control.active {
+                        // A slim selection marker matches the page navigator and the setlist.
+                        rounded(dc, RECT { left: control.rect.left + px(3.0), right: control.rect.left + px(6.0),
+                            top: control.rect.top + px(7.0), bottom: control.rect.bottom - px(7.0) },
+                            ACCENT, px(3.0));
+                    }
+                    text_left(dc, RECT { left: control.rect.left + px(11.0), right: card.rect.right - px(60.0), ..control.rect },
                         &control.text, if control.active { ACCENT } else { TEXT }, px(14.0));
                 } else if matches!(control.event, Event::BookmarkCollapse(_)) {
                     if let Some(icon) = control.icon {

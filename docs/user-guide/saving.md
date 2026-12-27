@@ -51,7 +51,7 @@ If ScoreDraw reports **The PDF has changed. Reopen it before continuing.**, the 
 
 ## Recover after an interruption
 
-1. If ScoreDraw finds recoverable work on launch, choose **Resume session**. Choosing **Not now** takes you to Home; **Resume previous session** lets you come back later.
+1. If ScoreDraw finds recoverable work on launch, choose **Resume session**. Choosing **Not now** takes you to Home; **Resume session** lets you come back later.
 2. Check both the tabs and the annotations or bookmarks you expected. Then use **File → Save** for the files that should carry those changes.
 3. If the file has been moved, replaced, or edited externally since you made the draft, do not assume that the draft will match the current PDF. Save to a PDF before moving or replacing files, and keep the original around while you verify the new copy.
 

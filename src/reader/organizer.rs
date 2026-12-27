@@ -353,8 +353,8 @@ impl Reader {
         with_clip(dc,grid.list,||{
             for i in grid.visible(count,scroll){
                 let card=grid.card(i,scroll,layout);if intersect(card,damage).is_none(){continue}
-                let p=&org.plan.pages[i];let selected=org.plan.selected.contains(&p.id);let ink=if selected{BACKGROUND}else{TEXT};
-                rounded(dc,card,if selected{ACCENT}else{PANEL},px(15));
+                let p=&org.plan.pages[i];let selected=org.plan.selected.contains(&p.id);
+                let ink=draw_page_card(dc,card,layout,selected,false);
                 let preview=RECT{left:card.left+px(11),right:card.right-px(11),top:card.top+px(10),bottom:card.bottom-px(34)};
                 if let Some(key)=origin_key(self,&p.origin)&&let Some(frame)=self.browser.previews.get(&key).and_then(Option::as_ref){
                     if p.turn==0{draw_bitmap(dc,fit(frame,preview),frame);}
@@ -379,9 +379,9 @@ impl Reader {
                     };
                     text(dc,paper,&label,COLORREF(0x00303030),px(13));
                 }
-                let check=page_check(card,layout);rounded(dc,check,if selected{BACKGROUND}else{SURFACE},px(7));
-                if selected{icons::draw(dc,Glyph::Check,check,px(17)as f32,ACCENT)}
-                let handle=page_handle(card,layout);icons::draw(dc,Glyph::Move,handle,px(18)as f32,ink);
+                let check=page_check(card,layout);rounded(dc,check,if selected{ACCENT}else{SURFACE},px(7));
+                if selected{icons::draw(dc,Glyph::Check,check,px(17)as f32,BACKGROUND)}
+                let handle=page_handle(card,layout);icons::draw(dc,Glyph::Move,handle,px(18)as f32,if selected{TEXT}else{MUTED});
                 text(dc,RECT{top:preview.bottom,..card},&(i+1).to_string(),ink,px(15));
             }
             if let Some(gap)=org.gap{

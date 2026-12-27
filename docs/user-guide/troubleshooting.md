@@ -4,7 +4,7 @@
 
 ## Settings at a glance
 
-Open **Edit → Settings**. Select **Save** after changing the options.
+Open **Edit → Settings**. The controls are grouped by General, Reading, Session, and Windows integration. Select **Save** after changing the options.
 
 | Setting | What it controls |
 | --- | --- |

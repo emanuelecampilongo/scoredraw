@@ -359,6 +359,19 @@ impl Reader {
         else { self.workspace.previous.as_ref().map_or(0, |session| session.tabs.len()) }
     }
 
+    /// Describe the exact active tab that the existing Resume action will open.
+    /// No filesystem access and no change to the saved session.
+    pub(super) fn home_resume_preview(&self) -> Option<(usize, String)> {
+        let (tabs, active) = if self.showing_workspace_home {
+            (&self.workspace.tabs, self.workspace.active)
+        } else {
+            let session = self.workspace.previous.as_ref()?;
+            (&session.tabs, session.active)
+        };
+        let tab = tabs.get(active.min(tabs.len().saturating_sub(1)))?;
+        Some((tabs.len(), label(tab).into_owned()))
+    }
+
     pub(super) fn reopen_previous(&mut self, hwnd: HWND) {
         if self.showing_workspace_home {
             self.select_document(hwnd, self.workspace.active);
@@ -1095,6 +1108,24 @@ mod tests {
         let edited = ScoreEntry::Range { path: PathBuf::from("a.pdf"), start: 4, end: 6 };
         assert_eq!(position_after_edit(&old, &[b, edited]),
             Some(data::SetlistPosition { entry: 1, pdf_page: 4 }));
+    }
+
+    #[test]
+    fn home_resume_preview_uses_the_same_session_and_active_tab_as_resume() {
+        let mut reader = Reader::default();
+        assert_eq!(reader.home_resume_preview(), None);
+        let first = document(vec![ScoreEntry::Whole(PathBuf::from("First.pdf"))], false);
+        let mut second = document(vec![ScoreEntry::Whole(PathBuf::from("Second.pdf"))], true);
+        second.label = Some("Evening rehearsal".into());
+        let tabs = vec![first, second];
+        reader.workspace.previous = Some(data::ResumeWorkspace { tabs: tabs.clone(), active: 9, restore_on_launch: false });
+        assert_eq!(reader.home_resume_preview(), Some((2, "Evening rehearsal".to_owned())));
+        reader.workspace.tabs = tabs;
+        reader.workspace.active = 0;
+        reader.showing_workspace_home = true;
+        assert_eq!(reader.home_resume_preview(), Some((2, "First".to_owned())));
+        reader.workspace.tabs.clear();
+        assert_eq!(reader.home_resume_preview(), None);
     }
 
     #[test]

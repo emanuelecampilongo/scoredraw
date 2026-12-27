@@ -21,6 +21,8 @@ pub const BUTTON: u16 = 0x0080;
 pub const EDIT: u16 = 0x0081;
 pub const LABEL: u16 = 0x0082;
 pub const LIST: u16 = 0x0083;
+// Internal semantic flag, removed before constructing the native child style.
+const DESTRUCTIVE_BUTTON: u32 = 0x8000_0000;
 const FEEDBACK_ADDRESS_ID: u16 = 153;
 const FEEDBACK_COPY: u16 = 151;
 pub(crate) const ABOUT_APP_SITE: u16 = 221;
@@ -51,6 +53,12 @@ impl<'a> Control<'a> {
             title,
             style: SS_NOPREFIX,
         }
+    }
+
+    fn destructive_button(id: u16, rect: [u16; 4], title: &'a str) -> Self {
+        let mut button = Self::button(id, rect, title);
+        button.style |= DESTRUCTIVE_BUTTON;
+        button
     }
 
     pub fn button(id: u16, rect: [u16; 4], title: &'a str) -> Self {
@@ -95,7 +103,7 @@ pub fn show(
         } else {
             control.style
         };
-        dword(&mut words, (WS_CHILD | WS_VISIBLE).0 | styled);
+        dword(&mut words, (WS_CHILD | WS_VISIBLE).0 | (styled & !DESTRUCTIVE_BUTTON));
         dword(&mut words, 0);
         words.extend_from_slice(&control.rect);
         words.extend_from_slice(&[control.id, 0xffff, control.class]);
@@ -167,6 +175,7 @@ unsafe extern "system" fn button_hover_proc(
             }
             WM_NCDESTROY => {
                 let _ = RemovePropW(hwnd, marker);
+                let _ = RemovePropW(hwnd, windows::core::w!("ScoreDraw.DestructiveButton"));
                 let _ = RemoveWindowSubclass(hwnd, Some(button_hover_proc), id);
             }
             _ => {}
@@ -184,7 +193,8 @@ thread_local! {
     static DIALOGS: RefCell<std::collections::HashMap<isize, DLGPROC>> = RefCell::default();
 }
 
-pub(crate) fn dark_title(hwnd: HWND) {
+pub(crate) fn apply_dark_titlebar(hwnd: HWND) {
+    // The DWM keeps its native caption, drag, system menu, and active/inactive states. If unsupported, leave the system caption untouched.
     let enabled = 1i32;
     unsafe {
         let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
@@ -196,6 +206,10 @@ pub(crate) fn dark_title(hwnd: HWND) {
     }
 }
 
+pub(crate) fn dark_title(hwnd: HWND) {
+    apply_dark_titlebar(hwnd);
+}
+
 unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARAM) -> isize {
     let key = hwnd.0 as isize;
     if msg == WM_INITDIALOG {
@@ -204,7 +218,7 @@ unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARA
             dialogs.borrow_mut().insert(key, callback);
         });
         lp = payload;
-        dark_title(hwnd);
+        apply_dark_titlebar(hwnd);
         unsafe {
             for control in controls {
                 let kind = control.style & 15;
@@ -212,6 +226,9 @@ unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARA
                     && (kind <= BS_DEFPUSHBUTTON as u32 || kind == BS_OWNERDRAW as u32)
                     && let Ok(button) = GetDlgItem(Some(hwnd), i32::from(control.id))
                 {
+                    if control.style & DESTRUCTIVE_BUTTON != 0 {
+                        let _ = SetPropW(button, windows::core::w!("ScoreDraw.DestructiveButton"), Some(HANDLE(1usize as _)));
+                    }
                     track_button_hover(button);
                 }
             }
@@ -239,7 +256,9 @@ unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARA
                 } else {
                     BACKGROUND
                 };
-                SetTextColor(dc, TEXT);
+                let section = msg == WM_CTLCOLORSTATIC
+                    && SETTINGS_SECTIONS.contains(&(GetDlgCtrlID(HWND(lp.0 as _)) as u16));
+                SetTextColor(dc, if section { ACCENT } else { TEXT });
                 SetBkColor(dc, color);
                 let brush = GetStockObject(DC_BRUSH);
                 SetDCBrushColor(dc, color);
@@ -260,6 +279,7 @@ unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARA
                     let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
                     let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
                     let primary = item.CtlID == 1;
+                    let destructive = !GetPropW(item.hwndItem, windows::core::w!("ScoreDraw.DestructiveButton")).0.is_null();
                     let hovered = button_hovered(item.hwndItem);
                     let keyboard_focus = item.itemState.0 & ODS_FOCUS.0 != 0
                         && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0;
@@ -268,6 +288,10 @@ unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARA
                     FillRect(item.hDC, &item.rcItem, brush);
                     let surface = if disabled {
                         PANEL
+                    } else if destructive {
+                        if pressed { COLORREF(0x394765) }
+                        else if hovered { COLORREF(0x303d54) }
+                        else { COLORREF(0x2d3747) }
                     } else if pressed {
                         COLORREF(0x7b9182)
                     } else if hovered && primary {
@@ -285,11 +309,30 @@ unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARA
                     } else {
                         SURFACE
                     };
-                    let radius = ((item.rcItem.bottom - item.rcItem.top) * 3 / 4).max(4);
-                    rounded(item.hDC, item.rcItem, surface, radius);
                     let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
+                    let radius = (14 * dpi / 96) as i32;
+                    let outline = if destructive { crate::reader::ALERT } else { ACCENT };
+                    if keyboard_focus && !disabled {
+                        rounded(item.hDC, item.rcItem, outline, radius);
+                        let inset = (2 * dpi / 96) as i32;
+                        let inner = RECT { left: item.rcItem.left + inset, top: item.rcItem.top + inset,
+                            right: item.rcItem.right - inset, bottom: item.rcItem.bottom - inset };
+                        if inner.right > inner.left && inner.bottom > inner.top {
+                            // A dark gap around the default action makes its focus ring visible against the green fill.
+                            if primary { rounded(item.hDC, inner, BACKGROUND, radius.saturating_sub(inset)); }
+                            let inner = if primary { RECT { left: inner.left + inset, top: inner.top + inset,
+                                right: inner.right - inset, bottom: inner.bottom - inset } } else { inner };
+                            if inner.right > inner.left && inner.bottom > inner.top {
+                                rounded(item.hDC, inner, surface, (radius - inset).max(4));
+                            }
+                        }
+                    } else {
+                        rounded(item.hDC, item.rcItem, surface, radius);
+                    }
                     let color = if disabled {
                         DISABLED_TEXT
+                    } else if destructive {
+                        crate::reader::ALERT
                     } else if primary {
                         BACKGROUND
                     } else {
@@ -873,7 +916,7 @@ fn annotation_close_choice(
         },
         Control { id: UNSAVED_SCROLL, class: LABEL, rect: [343, 73, 11, list_height], title: "", style: 0x0100 },
         Control::button(1, [14, button_y, 72, 27], if recovery { tr!("Salva…", "Save…") } else if window_close || document_count > 1 { tr!("Salva tutto", "Save all") } else { tr!("Salva", "Save") }),
-        Control::button(3, [92, button_y, 72, 27], if recovery || window_close { tr!("Non salvare", "Don't save") } else { tr!("Scarta", "Discard") }),
+        Control::destructive_button(3, [92, button_y, 72, 27], if recovery || window_close { tr!("Non salvare", "Don't save") } else { tr!("Scarta", "Discard") }),
     ];
     controls.push(Control::button(2, [282, button_y, 72, 27], tr!("Annulla", "Cancel")));
     Ok(match show(
@@ -995,7 +1038,7 @@ pub(crate) fn close_session_choice(owner: HWND) -> Result<Option<(bool, bool)>> 
             title: tr!("Ricorda la scelta (modificabile nelle Preferenze)", "Remember my choice (change it in Settings)"),
             style: WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32 },
         Control::button(1, [14, 99, 102, 27], tr!("Conserva sessione", "Keep session")),
-        Control::button(3, [122, 99, 108, 27], tr!("Non conservare", "Don't keep")),
+        Control::destructive_button(3, [122, 99, 108, 27], tr!("Non conservare", "Don't keep")),
         Control::button(2, [252, 99, 78, 27], tr!("Annulla", "Cancel")),
     ];
     let result = show(owner, tr!("Sessione", "Session"), [344, 140], &controls,
@@ -1564,7 +1607,8 @@ const SETTINGS_CLOSE_SESSION: u16 = 321;
 const SETTINGS_DEFAULT_PDF: u16 = 316;
 const SETTINGS_SHORTCUT: u16 = 317;
 const COMBOBOX: u16 = 0x0085;
-const SETTINGS_COMBOS: [u16; 5] = [SETTINGS_LANG, SETTINGS_STARTUP, SETTINGS_TAP, SETTINGS_RECENT, SETTINGS_CLOSE_SESSION];
+const SETTINGS_COMBOS: [u16; 4] = [SETTINGS_LANG, SETTINGS_STARTUP, SETTINGS_RECENT, SETTINGS_CLOSE_SESSION];
+const SETTINGS_SECTIONS: [u16; 4] = [322, 323, 324, 325];
 
 pub enum SettingsAction {
     None,
@@ -1602,37 +1646,54 @@ fn settings_combo(id: u16, y: u16) -> Control<'static> {
         id,
         class: COMBOBOX,
         // A drop-down list uses the template height for its open list.
-        rect: [14, y, 254, 94],
+        rect: [145, y, 209, 94],
         title: "",
         style: (WS_TABSTOP | WS_CLIPSIBLINGS).0 | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
     }
+}
+
+const SETTINGS_DIALOG_SIZE: [u16; 2] = [368, 277];
+
+fn settings_controls() -> [Control<'static>; 17] {
+    // Keep a single native modal and its top-to-bottom Tab order.
+    // Section headers remain informational and do not receive focus.
+    [
+        Control::label(SETTINGS_SECTIONS[0], [14, 10, 340, 12], tr!("Generali", "General")),
+        Control::label(310, [14, 29, 127, 12], tr!("Lingua", "Language")),
+        settings_combo(SETTINGS_LANG, 24),
+
+        Control::label(SETTINGS_SECTIONS[1], [14, 48, 340, 12], tr!("Lettura", "Reading")),
+        Control {
+            id: SETTINGS_TAP, class: BUTTON, rect: [14, 62, 340, 22],
+            title: tr!("Cambia pagina con un tocco ai bordi", "Turn pages by tapping the edges"),
+            style: WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+        },
+        Control::label(318, [14, 90, 127, 12], tr!("Apertura dai PDF recenti", "Open from Recent PDFs")),
+        settings_combo(SETTINGS_RECENT, 85),
+
+        Control::label(SETTINGS_SECTIONS[2], [14, 110, 340, 12], tr!("Sessione", "Session")),
+        Control::label(312, [14, 129, 127, 12], tr!("Avvio del programma", "On startup")),
+        settings_combo(SETTINGS_STARTUP, 124),
+        Control::label(320, [14, 152, 127, 12], tr!("Sessione alla chiusura", "Session on exit")),
+        settings_combo(SETTINGS_CLOSE_SESSION, 147),
+
+        Control::label(SETTINGS_SECTIONS[3], [14, 172, 340, 12], tr!("Integrazione con Windows", "Windows integration")),
+        Control::button(SETTINGS_DEFAULT_PDF, [14, 187, 340, 23],
+            tr!("Imposta come app predefinita per i PDF…", "Set as default PDF app…")),
+        Control::button(SETTINGS_SHORTCUT, [14, 214, 340, 23],
+            tr!("Crea collegamento sul desktop", "Create desktop shortcut")),
+        Control::button(1, [202, 241, 74, 25], tr!("Salva", "Save")),
+        Control::button(2, [280, 241, 74, 25], tr!("Annulla", "Cancel")),
+    ]
 }
 
 pub fn settings(
     owner: HWND,
     initial: SettingsOptions,
 ) -> Result<Option<(SettingsOptions, SettingsAction)>> {
-    let controls = [
-        Control::label(310, [14, 12, 254, 12], tr!("Lingua", "Language")),
-        settings_combo(SETTINGS_LANG, 25),
-        Control::label(312, [14, 49, 254, 12],
-            tr!("Avvio del programma", "On startup")),
-        settings_combo(SETTINGS_STARTUP, 62),
-        Control::label(314, [14, 86, 254, 12], tr!("Tocco ai bordi", "Edge tap")),
-        settings_combo(SETTINGS_TAP, 99),
-        Control::label(318, [14, 123, 254, 12], tr!("Apertura dai PDF recenti", "Open from Recent PDFs")),
-        settings_combo(SETTINGS_RECENT, 136),
-        Control::label(320, [14, 160, 254, 12], tr!("Sessione alla chiusura", "Session on exit")),
-        settings_combo(SETTINGS_CLOSE_SESSION, 173),
-        Control::button(SETTINGS_DEFAULT_PDF, [14, 201, 254, 23],
-            tr!("Imposta come app predefinita per i PDF…", "Set as default PDF app…")),
-        Control::button(SETTINGS_SHORTCUT, [14, 227, 254, 23],
-            tr!("Crea collegamento sul desktop", "Create desktop shortcut")),
-        Control::button(1, [116, 261, 74, 25], tr!("Salva", "Save")),
-        Control::button(2, [194, 261, 74, 25], tr!("Annulla", "Cancel")),
-    ];
+    let controls = settings_controls();
     let mut options = initial;
-    let result = show(owner, tr!("Preferenze", "Settings"), [282, 297], &controls,
+    let result = show(owner, tr!("Preferenze", "Settings"), SETTINGS_DIALOG_SIZE, &controls,
         Some(settings_proc), LPARAM((&raw mut options) as isize))?;
     let action = match result as u16 {
         1 => SettingsAction::None,
@@ -1644,13 +1705,7 @@ pub fn settings(
 }
 
 fn settings_labels(id: u16) -> [&'static str; 3] {
-    if id == SETTINGS_TAP {
-        [
-            tr!("Disattivato", "Off"),
-            tr!("Attivato", "On"),
-            "",
-        ]
-    } else if id == SETTINGS_RECENT {
+    if id == SETTINGS_RECENT {
         [
             tr!("Prima pagina", "First page"),
             tr!("Ultima pagina letta", "Last page read"),
@@ -1716,7 +1771,9 @@ fn paint_settings_combo(combo: HWND, dc: HDC, bounds: RECT) {
     let selected = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 };
     let id = unsafe { GetDlgCtrlID(combo) } as u16;
     fill(dc, bounds, BACKGROUND);
-    let surface = if opened {
+    let focused = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == combo
+        && SendMessageW(combo, WM_QUERYUISTATE, None, None).0 & UISF_HIDEFOCUS as isize == 0 };
+    let surface = if opened || focused {
         rounded(dc, bounds, ACCENT, px(16));
         RECT { left: bounds.left + px(1), top: bounds.top + px(1),
             right: bounds.right - px(1), bottom: bounds.bottom - px(1) }
@@ -1764,7 +1821,7 @@ unsafe extern "system" fn settings_combo_proc(
         }
         let result = DefSubclassProc(combo, message, wp, lp);
         if matches!(message,
-            WM_SETFOCUS | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_CANCELMODE
+            WM_SETFOCUS | WM_KILLFOCUS | WM_UPDATEUISTATE | WM_CAPTURECHANGED | WM_CANCELMODE
                 | CB_SETCURSEL | CB_SHOWDROPDOWN)
         {
             // WM_PAINT is dispatched after the native focus/drop state settles.
@@ -1822,7 +1879,13 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     let startup = STARTUP_VALUES.iter().position(|v| *v == options.startup_behavior).unwrap_or(0);
                     fill_settings_combo(hwnd, SETTINGS_LANG, language);
                     fill_settings_combo(hwnd, SETTINGS_STARTUP, startup);
-                    fill_settings_combo(hwnd, SETTINGS_TAP, usize::from(options.tap_turn));
+                    if let Ok(checkbox) = GetDlgItem(Some(hwnd), i32::from(SETTINGS_TAP)) {
+                        use windows::Win32::UI::{Controls::{BST_CHECKED, BST_UNCHECKED}, Shell::SetWindowSubclass};
+                        track_button_hover(checkbox);
+                        let _ = SetWindowSubclass(checkbox, Some(checkbox_paint_proc), CHECKBOX_PAINT_SUBCLASS, 0);
+                        let check = if options.tap_turn { BST_CHECKED } else { BST_UNCHECKED };
+                        let _ = SendMessageW(checkbox, BM_SETCHECK, Some(WPARAM(check.0 as usize)), None);
+                    }
                     fill_settings_combo(hwnd, SETTINGS_RECENT, usize::from(options.recent_open_last_page));
                     let close = CLOSE_SESSION_VALUES.iter().position(|v| *v == options.close_session_behavior).unwrap_or(0);
                     fill_settings_combo(hwnd, SETTINGS_CLOSE_SESSION, close);
@@ -1898,8 +1961,9 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                             .and_then(|i| CLOSE_SESSION_VALUES.get(i).copied()) {
                             options.close_session_behavior = close;
                         }
-                        if let Some(tap) = settings_selection(hwnd, SETTINGS_TAP) {
-                            options.tap_turn = tap != 0;
+                        if let Ok(checkbox) = GetDlgItem(Some(hwnd), i32::from(SETTINGS_TAP)) {
+                            use windows::Win32::UI::Controls::BST_CHECKED;
+                            options.tap_turn = SendMessageW(checkbox, BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize;
                         }
                         if let Some(recent) = settings_selection(hwnd, SETTINGS_RECENT) {
                             options.recent_open_last_page = recent != 0;
@@ -1912,6 +1976,83 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             _ => {}
         }
         choice_proc(hwnd, msg, wp, lp)
+    }
+}
+
+#[cfg(test)]
+mod settings_regression {
+    use super::*;
+    use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
+
+    #[test]
+    fn settings_tab_order_stays_native_and_section_headings_are_not_focusable() {
+        let controls = settings_controls();
+        let tabs: Vec<_> = controls.iter().filter(|control| control.style & WS_TABSTOP.0 != 0)
+            .map(|control| control.id).collect();
+        assert_eq!(tabs, [SETTINGS_LANG, SETTINGS_TAP, SETTINGS_RECENT, SETTINGS_STARTUP,
+            SETTINGS_CLOSE_SESSION, SETTINGS_DEFAULT_PDF, SETTINGS_SHORTCUT, 1, 2]);
+        let tap = controls.iter().find(|control| control.id == SETTINGS_TAP).unwrap();
+        assert_eq!(tap.class, BUTTON);
+        assert_eq!(tap.style & 15, BS_AUTOCHECKBOX as u32);
+        assert!(!SETTINGS_COMBOS.contains(&SETTINGS_TAP));
+        // Dropdown rectangles reserve popup height; check only the collapsed width.
+        assert!(controls.iter().all(|control| control.rect[0] + control.rect[2] <= SETTINGS_DIALOG_SIZE[0]));
+        assert!(controls.iter().filter(|control| control.class != COMBOBOX)
+            .all(|control| control.rect[1] + control.rect[3] <= SETTINGS_DIALOG_SIZE[1]));
+    }
+
+    // Open the same Win32 modal template used by Settings, then exercise its
+    // native checkbox and command callback without displaying a foreground UI.
+    unsafe fn exercise_tap(hwnd: HWND, lp: LPARAM, action: u16) -> isize {
+        unsafe {
+            settings_proc(hwnd, WM_INITDIALOG, WPARAM(0), lp);
+            let Ok(checkbox) = GetDlgItem(Some(hwnd), i32::from(SETTINGS_TAP)) else {
+                let _ = EndDialog(hwnd, -2);
+                return 1;
+            };
+            let current = SendMessageW(checkbox, BM_GETCHECK, None, None).0;
+            let expected = (*(lp.0 as *const SettingsOptions)).tap_turn;
+            if (current == BST_CHECKED.0 as isize) != expected {
+                let _ = EndDialog(hwnd, -3);
+                return 1;
+            }
+            let check = if expected { BST_UNCHECKED } else { BST_CHECKED };
+            let _ = SendMessageW(checkbox, BM_SETCHECK, Some(WPARAM(check.0 as usize)), None);
+            settings_proc(hwnd, WM_COMMAND, WPARAM(action as usize), LPARAM(0))
+        }
+    }
+
+    unsafe extern "system" fn accept(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+        unsafe { if msg == WM_INITDIALOG { exercise_tap(hwnd, lp, 1) } else { settings_proc(hwnd, msg, wp, lp) } }
+    }
+
+    unsafe extern "system" fn cancel(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+        unsafe { if msg == WM_INITDIALOG { exercise_tap(hwnd, lp, 2) } else { settings_proc(hwnd, msg, wp, lp) } }
+    }
+
+    unsafe extern "system" fn shortcut(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+        unsafe { if msg == WM_INITDIALOG { exercise_tap(hwnd, lp, SETTINGS_SHORTCUT) } else { settings_proc(hwnd, msg, wp, lp) } }
+    }
+
+    #[test]
+    fn native_settings_checkbox_is_initialized_and_committed_only_on_acceptance() {
+        for (initial, action, callback) in [
+            (false, 1, Some(accept as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> isize)),
+            (true, 2, Some(cancel as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> isize)),
+            (true, SETTINGS_SHORTCUT, Some(shortcut as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> isize)),
+        ] {
+            let mut options = SettingsOptions {
+                language: LANGUAGE_VALUES[0], startup_behavior: STARTUP_VALUES[0],
+                close_session_behavior: CLOSE_SESSION_VALUES[0], tap_turn: initial,
+                recent_open_last_page: true,
+            };
+            let controls = settings_controls();
+            let result = show(HWND::default(), "Settings test", SETTINGS_DIALOG_SIZE, &controls,
+                callback, LPARAM((&raw mut options) as isize)).unwrap();
+            assert_eq!(result, action as isize);
+            assert_eq!(options.tap_turn, if action == 2 { initial } else { !initial });
+            assert!(options.recent_open_last_page);
+        }
     }
 }
 

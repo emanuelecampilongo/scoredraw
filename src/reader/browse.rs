@@ -93,7 +93,7 @@ impl Home {
             left, panel, search, list,
             open: rect(action_x, y, half, px(43)),
             setlists: rect(center + px(4), y, half, px(43)),
-            resume: rect(action_x, y + px(55), actions, px(38)),
+            resume: rect(action_x, y + px(55), actions, px(66)),
             logo: rect(center - px(38), y - px(179), px(76), px(76)),
             row: px(49).max(1),
         }
@@ -219,6 +219,37 @@ fn browse_action(dc: HDC, bounds: RECT, label: &str, primary: bool, hot: bool, s
     let background = if primary { blend_color(ACCENT, TEXT, 27) } else { blend_color(SURFACE, ACCENT, 20) };
     rounded(dc, bounds, background, (scale * 25.0).round() as i32);
     text(dc, bounds, label, if primary { BACKGROUND } else { TEXT }, (scale * 15.0).round() as i32);
+}
+
+/// Shared visual language for the navigator and organizer. Selection never
+/// changes page geometry or the hit target; keep the music, not the card, bright.
+fn page_card_style(selected: bool, hovered: bool) -> (COLORREF, Option<COLORREF>, COLORREF) {
+    if selected {
+        (blend_color(PANEL, ACCENT, if hovered { 22 } else { 12 }), Some(ACCENT), ACCENT)
+    } else {
+        (if hovered { blend_color(SURFACE, ACCENT, 13) } else { PANEL }, None, TEXT)
+    }
+}
+
+fn draw_page_card(dc: HDC, card: RECT, layout: &Layout, selected: bool, hovered: bool) -> COLORREF {
+    let (background, border, ink) = page_card_style(selected, hovered);
+    let diameter = layout.px(15);
+    if let Some(border) = border {
+        let width = layout.px(2).max(1);
+        if let Some(canvas) = Canvas::new(dc)
+            && canvas.bordered_round_rectangle(card, diameter, canvas::argb(background, 255),
+                canvas::argb(border, 255), width as f32)
+        {
+            return ink;
+        }
+        rounded(dc, card, border, diameter);
+        let inner = RECT { left: card.left + width, top: card.top + width,
+            right: card.right - width, bottom: card.bottom - width };
+        rounded(dc, inner, background, (diameter - 2 * width).max(1));
+    } else {
+        rounded(dc, card, background, diameter);
+    }
+    ink
 }
 
 fn browse_icon(dc: HDC, bounds: RECT, glyph: Glyph, hot: bool, tint: COLORREF, scale: f32) {
@@ -803,16 +834,33 @@ impl Reader {
         let hot = |bounds| self.browser.hover.is_some_and(|point| inside(bounds, point));
         browse_action(dc, home.open, tr!("Apri PDF", "Open PDF"), true, hot(home.open), layout.scale);
         browse_action(dc, home.setlists, tr!("Scalette", "Setlists"), false, hot(home.setlists), layout.scale);
-        let count = self.home_document_count();
-        if count > 0 {
-            browse_action(dc, home.resume, tr!("Riprendi sessione", "Resume previous session"), false, hot(home.resume), layout.scale);
+        if let Some((count, title)) = self.home_resume_preview() {
+            let hovered = hot(home.resume);
+            rounded(dc, home.resume, if hovered { blend_color(SURFACE, ACCENT, 16) } else { SURFACE }, px(16));
+            let stripe = RECT { left: home.resume.left + px(5), right: home.resume.left + px(8),
+                top: home.resume.top + px(10), bottom: home.resume.bottom - px(10) };
+            rounded(dc, stripe, ACCENT, px(3));
+            let narrow = home.resume.right - home.resume.left < px(190);
+            let body = RECT { left: home.resume.left + px(15),
+                right: home.resume.right - px(if narrow { 8 } else { 29 }), ..home.resume };
+            text_left(dc, RECT { top: body.top + px(5), bottom: body.top + px(27), ..body },
+                tr!("Riprendi sessione", "Resume session"), TEXT, px(if narrow { 13 } else { 15 }));
+            text_left(dc, RECT { top: body.top + px(27), bottom: body.top + px(44), ..body },
+                &title, ACCENT, px(13));
             let detail = if count == 1 { tr!("1 documento", "1 document").into() }
                 else { trf!("{count} documenti", "{count} documents") };
-            text(dc, RECT { top: home.resume.bottom + px(3), bottom: home.resume.bottom + px(34), ..home.resume },
-                &detail, MUTED, px(13));
+            text_left(dc, RECT { top: body.top + px(44), bottom: body.bottom - px(3), ..body },
+                &detail, MUTED, px(12));
+            if !narrow {
+                icons::draw(dc, Glyph::ChevronRight, RECT { left: home.resume.right - px(28),
+                    right: home.resume.right - px(5), ..home.resume }, px(18) as f32, ACCENT);
+            }
         } else {
-            rounded(dc, home.resume, PANEL, px(12));
-            text(dc, home.resume, tr!("Riprendi sessione", "Resume previous session"), DISABLED_TEXT, px(14));
+            rounded(dc, home.resume, PANEL, px(16));
+            text(dc, RECT { bottom: home.resume.top + px(34), ..home.resume },
+                tr!("Riprendi sessione", "Resume session"), DISABLED_TEXT, px(14));
+            text(dc, RECT { top: home.resume.top + px(34), ..home.resume },
+                tr!("Nessuna sessione", "No session available"), MUTED, px(12));
         }
         rounded(dc, home.panel, PANEL, px(22));
         text_left(dc, RECT { left: home.search.left, top: home.panel.top + px(8), bottom: home.search.top, ..home.search },
@@ -923,7 +971,7 @@ impl Reader {
                 if frame.is_none() {
                     let area = loading_bounds(card, layout);
                     if intersect(area, damage).is_some() {
-                        let color = if style.selected { BACKGROUND } else { MUTED };
+                        let color = if style.selected { ACCENT } else { MUTED };
                         if self.browser.requested.contains(&key) && let Some(start) = self.browser.loading_since {
                             draw_grid_loading(dc, area, color, start.elapsed());
                         } else {
@@ -944,20 +992,18 @@ impl Browser {
         let px = |value| layout.px(value);
         let draw = |dc, card: RECT| {
             fill(dc, card, BACKGROUND);
-            let color = match (style.selected, style.hovered) {
-                (true, true) => blend_color(ACCENT, TEXT, 25),
-                (true, false) => ACCENT,
-                (false, true) => blend_color(SURFACE, ACCENT, 13),
-                (false, false) => PANEL,
-            };
-            rounded(dc, card, color, px(15));
+            let ink = draw_page_card(dc, card, layout, style.selected, style.hovered);
             let preview = RECT { left: card.left + px(11), right: card.right - px(11),
                 top: card.top + px(10), bottom: card.bottom - px(31) };
             if let Some(frame) = frame {
                 draw_bitmap(dc, fit(frame, preview), frame);
             }
-            text(dc, RECT { top: preview.bottom, ..card }, &page.to_string(),
-                if style.selected { BACKGROUND } else { TEXT }, px(15));
+            let label = RECT { top: preview.bottom, ..card };
+            text(dc, label, &page.to_string(), ink, px(15));
+            if style.selected {
+                icons::draw(dc, Glyph::Check, RECT { left: card.right - px(33),
+                    right: card.right - px(7), ..label }, px(17) as f32, ACCENT);
+            }
         };
         let mut cells = self.cells.borrow_mut();
         let surface = if let Some(index) = cells.iter().position(|(key, _)| *key == style) {
@@ -1020,6 +1066,60 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_selection_uses_neutral_card_with_accessible_accent_marker() {
+        let (fill, border, ink) = page_card_style(true, false);
+        assert_ne!(fill, ACCENT);
+        assert_eq!(border, Some(ACCENT));
+        assert_eq!(ink, ACCENT);
+        assert_eq!(page_card_style(false, false), (PANEL, None, TEXT));
+        assert_eq!(page_card_style(true, true).1, Some(ACCENT));
+    }
+
+    #[test]
+    fn home_resume_card_stays_within_viewport_at_supported_layouts() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for (width, height) in [(460, 450), (650, 540), (1000, 720)] {
+                let viewport = rect(0, 0, (width as f32 * scale) as i32, (height as f32 * scale) as i32);
+                let layout = Layout { client: viewport, viewport, strip: None, scale, dpi: scale };
+                let home = Home::new(&layout);
+                assert!(home.resume.bottom <= viewport.bottom && home.logo.top >= viewport.top);
+                assert!(home.resume.top > home.open.bottom);
+                assert!(intersect(home.resume, home.panel).is_none());
+                assert!(home.resume.right <= home.left.right);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="manual native UI preview"]
+    fn render_home_design_preview() {
+        let folder = PathBuf::from(std::env::var_os("SCOREDRAW_QA_PREVIEW_DIR").expect("preview folder"));
+        crate::language::apply(crate::language::LanguagePreference::English);
+        let _drawing = canvas::Startup::new().unwrap();
+        let mut reader = Reader {
+            welcome_logo: Some(canvas::Bitmap::from_png(WELCOME_LOGO).unwrap()),
+            recent: vec![
+                ReadingPosition { path: PathBuf::from("Concert variations.pdf"), page: 17 },
+                ReadingPosition { path: PathBuf::from("Evening rehearsal.pdf"), page: 4 },
+                ReadingPosition { path: PathBuf::from("Act I practice.pdf"), page: 83 },
+            ],
+            showing_workspace_home: true,
+            ..Reader::default()
+        };
+        reader.workspace.tabs = vec![
+            sessions::document(vec![ScoreEntry::Whole(PathBuf::from("Concert variations.pdf"))], false),
+            sessions::document(vec![ScoreEntry::Whole(PathBuf::from("Evening rehearsal.pdf"))], false),
+        ];
+        reader.workspace.active = 1;
+        for (width, height) in [(1000, 720), (460, 560)] {
+            let area = rect(0, 0, width, height);
+            let layout = Layout { client: area, viewport: area, strip: None, scale: 1.0, dpi: 1.0 };
+            crate::reader::render_qa_preview(&folder.join(format!("home-design-{width}-{height}.bmp")), width, height,
+                |dc| reader.draw_home(dc, &layout, area));
+        }
+    }
 
     #[test]
     fn menu_masks_overlapping_home_search_until_the_fade_finishes() {

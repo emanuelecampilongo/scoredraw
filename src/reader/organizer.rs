@@ -6,6 +6,7 @@ pub(crate) const IMPORT:u32=WM_APP+47;
 pub(crate) const APPLY:u32=WM_APP+48;
 pub(crate) const RESULT:u32=WM_APP+49;
 pub(crate) const ADD:u32=WM_APP+50;
+pub(crate) const EXIT:u32=WM_APP+51;
 
 pub(super) struct Organizer {
     pub plan:Plan,
@@ -18,6 +19,7 @@ pub(super) struct Organizer {
     rotate_frame:Instant,
     menu_press:Option<(u32,Action)>,
     job:Option<mpsc::Receiver<std::result::Result<JobResult,String>>>,
+    close_window_after_save:bool,
     rotated:RefCell<HashMap<(PageKey,i64),Arc<Frame>>>,
 }
 struct Grab { id:u32,origin:POINT,scroll:i32,drag:bool,moved:bool,bar:Option<(overlay::Scrollbar,i32)>,index:Option<usize> }
@@ -34,7 +36,7 @@ impl Action {
         Self::Rotate=>Glyph::RotatePageRight,Self::Duplicate=>Glyph::Copy,Self::Delete=>Glyph::Trash,Self::Undo=>Glyph::Undo,Self::Redo=>Glyph::Redo,
         Self::Apply=>Glyph::Save,Self::Cancel=>Glyph::X}}
 }
-struct OrganizerLayout{grid:Grid,buttons:Vec<(Action,RECT)>,title:RECT,summary:RECT,history_divider:Option<RECT>}
+struct OrganizerLayout{grid:Grid,buttons:Vec<(Action,RECT)>,title:RECT,summary:RECT,hint:RECT,history_divider:Option<RECT>}
 impl OrganizerLayout {
     fn new(layout:&Layout)->Self{
         let v=layout.viewport;let px=|n|layout.px(n);
@@ -76,8 +78,9 @@ impl OrganizerLayout {
             summary.right=apply.left-gap;summary.bottom=apply.bottom;
         }
         buttons.push((Action::Apply,apply));
-        grid.list.top=summary.bottom.max(bottom)+px(8);
-        Self{grid,buttons,title,summary,history_divider}
+        let hint=rect(left,summary.bottom.max(bottom)+px(2),width,px(22));
+        grid.list.top=hint.bottom+px(6);
+        Self{grid,buttons,title,summary,hint,history_divider}
     }
     fn hit(&self,p:POINT)->Option<Action>{self.buttons.iter().find(|(_,r)|inside(*r,p)).map(|(a,_)|*a)}
     fn rotation_bounds(&self,layout:&Layout)->RECT {
@@ -157,8 +160,12 @@ impl Reader {
         let Some(source)=score.source.clone() else{return};let count=score.pdf_count;
         if let Err(error)=self.structure_guard(&source){self.notify(hwnd,error);return}
         self.ink.cancel_contact();
+        self.cancel_document_drag(hwnd);
+        self.cancel_document_aux_contact();
+        self.chrome_menu=None;self.chrome_visual=None;self.chrome_hover=None;
+        self.hover_document_tabs(hwnd,None);
         self.overlay.dismiss_drawer();self.open_sheet(hwnd,Sheet::Page);
-        self.browser.organizer=Some(Organizer{plan:Plan::new(count),source,session:self.session,grab:None,gap:None,rotate_menu:false,rotate_progress:0.0,rotate_frame:Instant::now(),menu_press:None,job:None,rotated:RefCell::new(HashMap::new())});
+        self.browser.organizer=Some(Organizer{plan:Plan::new(count),source,session:self.session,grab:None,gap:None,rotate_menu:false,rotate_progress:0.0,rotate_frame:Instant::now(),menu_press:None,job:None,close_window_after_save:false,rotated:RefCell::new(HashMap::new())});
         let layout=Layout::new(hwnd,self.fullscreen.is_some());self.hide_search(hwnd);
         let grid=OrganizerLayout::new(&layout).grid;self.browser.page_scroll=(self.selected as usize/grid.cols)as i32*grid.cell_height;
         self.update_thumbnails(hwnd,&layout);repaint(hwnd);
@@ -218,8 +225,16 @@ impl Reader {
         grid.visible(org.plan.pages.len(),self.browser.page_scroll).find(|i|inside(grid.cell(*i,self.browser.page_scroll),p))
     }
     pub(super) fn organizer_contact(&mut self,hwnd:HWND,msg:u32,id:u32,p:POINT)->bool{
+        let layout=Layout::new(hwnd,self.fullscreen.is_some());
+        // The editor owns the document surface, but the native window controls stay live.
+        let caption_press=self.chrome_press.is_some_and(|(contact,_)|contact==id);
+        let caption_down=msg==WM_POINTERDOWN && layout.strip.and_then(|strip|strip.hit(p))
+            .is_some_and(|target|chrome::chrome_target_enabled(target,true));
+        if caption_press||caption_down {
+            return self.chrome_contact(hwnd,msg,id,p);
+        }
         if self.organizer_busy(){return true}
-        let layout=Layout::new(hwnd,self.fullscreen.is_some());let arrangement=OrganizerLayout::new(&layout);let grid=arrangement.grid;
+        let arrangement=OrganizerLayout::new(&layout);let grid=arrangement.grid;
         let index=self.organizer_index(grid,p);
         let Some(org)=&mut self.browser.organizer else{return false};
         if org.grab.as_ref().is_some_and(|g|g.id!=id){return true}
@@ -286,9 +301,13 @@ impl Reader {
             Action::Duplicate=>org.plan.duplicate(),Action::Delete=>{org.plan.delete();},
             Action::Undo=>org.plan.undo(),Action::Redo=>org.plan.redo(),
             Action::Apply=>{post(hwnd,APPLY);return},
-            Action::Cancel=>{self.close_drawer(hwnd);return},
+            Action::Cancel=>{self.request_organizer_exit(hwnd,false);return},
         }
         self.update_organizer_thumbnails(hwnd,&Layout::new(hwnd,self.fullscreen.is_some()));repaint(hwnd);
+    }
+    pub(in crate::reader) fn request_organizer_exit(&mut self,hwnd:HWND,window:bool){
+        if self.organizer_busy(){self.notify(hwnd,tr!("Attendi il completamento dell’operazione.","Wait for the operation to finish.").into());return}
+        let _=unsafe{PostMessageW(Some(hwnd),EXIT,WPARAM(window as usize),LPARAM(0))};
     }
     pub(in crate::reader) fn organizer_key(&mut self,hwnd:HWND,key:usize){
         if self.organizer_busy(){return}
@@ -331,6 +350,7 @@ impl Reader {
                 if *action==Action::Rotate{icons::draw(dc,Glyph::ChevronDown,RECT{left:bounds.right-px(22),..*bounds},px(14)as f32,color);}
             }
             if let Some(divider)=a.history_divider {fill(dc,divider,MENU_BORDER);}
+            text_left(dc,a.hint,tr!("Applica le modifiche o esci per tornare alla lettura.","Apply changes or exit to return to reading."),ACCENT,px(12));
             let name=org.source.path.file_stem().unwrap_or_default().to_string_lossy();
             let count=org.plan.pages.len();let selected=org.plan.selected.len();
             if org.job.is_some(){
@@ -419,9 +439,9 @@ impl Reader {
             Ok(_)=>{org.job=Some(rx);repaint(hwnd)},Err(e)=>self.notify(hwnd,e.to_string())
         }
     }
-    fn apply_structure(&mut self,hwnd:HWND){
+    fn apply_structure(&mut self,hwnd:HWND,close_window:bool){
         let Some(org)=&self.browser.organizer else{return};if org.job.is_some()||org.session!=self.session{return}
-        if !org.plan.changed(){self.close_drawer(hwnd);return}
+        if !org.plan.changed(){self.close_drawer(hwnd);if close_window{post(hwnd,WM_CLOSE);}return}
         let source=org.source.clone();let plan=org.plan.clone();let index=plan.position(self.selected);
         if let Err(error)=self.structure_guard(&source){self.notify(hwnd,error);return}
         let Some(store)=self.store.clone()else{return};if !self.save_ink(hwnd){return}
@@ -433,12 +453,13 @@ impl Reader {
                 .unwrap_or_else(|_|Err(tr!("Salvataggio interrotto.","Saving was interrupted.").into()));
             if tx.send(result).is_ok(){post(HWND(hwnd_address as _),RESULT)}
         });
-        match result{Ok(_)=>{if let Some(org)=&mut self.browser.organizer{org.job=Some(rx);}self.original_export=true;repaint(hwnd)},Err(e)=>self.notify(hwnd,e.to_string())}
+        match result{Ok(_)=>{if let Some(org)=&mut self.browser.organizer{org.job=Some(rx);org.close_window_after_save=close_window;}self.original_export=true;repaint(hwnd)},Err(e)=>self.notify(hwnd,e.to_string())}
     }
     pub(in crate::reader) fn receive_organizer(&mut self,hwnd:HWND){
         let Some(org)=&mut self.browser.organizer else{return};let Some(rx)=&org.job else{return};
         let result=match rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(_)=>Err(tr!("Operazione interrotta.","Operation interrupted.").into())};
         org.job=None;self.original_export=false;
+        let close_window=std::mem::take(&mut org.close_window_after_save);
         match result{
             Ok(JobResult::Imported(source,count))=>{
                 if count==0||org.plan.pages.len().saturating_add(count as usize)>60_000{
@@ -451,6 +472,7 @@ impl Reader {
                 let entries=self.scores.iter().map(|score|score.entry.clone()).collect();
                 self.close_drawer(hwnd);self.reload_entries(hwnd,entries,index);
                 self.notify(hwnd,tr!("Pagine organizzate e PDF salvato.","Pages organized and PDF saved.").into());
+                if close_window{post(hwnd,WM_CLOSE);}
             },
             Err(error)=>self.notify(hwnd,error)
         }repaint(hwnd)
@@ -484,10 +506,63 @@ pub(crate) fn apply_dialog(hwnd:HWND,state:&RefCell<Reader>){
             Err(e) => {state.borrow_mut().notify(hwnd,e.to_string());return},
         }
     }
-    state.borrow_mut().apply_structure(hwnd)
+    state.borrow_mut().apply_structure(hwnd,false)
+}
+pub(crate) fn exit_dialog(hwnd:HWND,state:&RefCell<Reader>,window:bool){
+    let changed={let app=state.borrow();let Some(o)=&app.browser.organizer else{return};if o.job.is_some(){return}o.plan.changed()};
+    use crate::dialog::PageStructureExit as Choice;
+    let choice=if changed{crate::dialog::page_structure_exit(hwnd)}else{Ok(Choice::Discard)};
+    match choice{
+        Ok(Choice::Save)=>state.borrow_mut().apply_structure(hwnd,window),
+        Ok(Choice::Discard)=>{state.borrow_mut().close_drawer(hwnd);if window{post(hwnd,WM_CLOSE);}},
+        Ok(Choice::Cancel)=>{},
+        Err(e)=>state.borrow_mut().notify(hwnd,e.to_string()),
+    }
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    fn organizer_routes_window_controls_and_blocks_document_menus() {
+        let hwnd = unsafe { CreateWindowExW(
+            WINDOW_EX_STYLE::default(), w!("STATIC"), w!("ScoreDraw organizer input test"),
+            WS_POPUP, 0, 0, 1000, 620, None, None, None, None,
+        ) }.unwrap();
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
+        }
+        let _window=HiddenWindow(hwnd);
+        let source=ScoreFile::open(&std::env::current_exe().unwrap()).unwrap().0;
+        let mut reader=Reader{total:4,..Reader::default()};
+        reader.overlay.open(Sheet::Page);
+        reader.workspace.tabs=vec![sessions::document(vec![ScoreEntry::Whole(source.path.clone())],false)];
+        reader.browser.organizer=Some(Organizer{plan:Plan::new(4),source,session:0,grab:None,gap:None,rotate_menu:false,
+            rotate_progress:0.0,rotate_frame:Instant::now(),menu_press:None,job:None,close_window_after_save:false,rotated:RefCell::new(HashMap::new())});
+        let strip=Layout::new(hwnd,false).strip.unwrap();
+        let top=strip.rect.bottom/2;
+        let lp=|x:i32| LPARAM(((top as u16 as usize)<<16|x as u16 as usize)as isize);
+        let click=|reader:&mut Reader,x:i32|{
+            reader.handle(hwnd,WM_LBUTTONDOWN,WPARAM(0),lp(x));
+            reader.handle(hwnd,WM_LBUTTONUP,WPARAM(0),lp(x));
+        };
+        let mut queued=MSG::default();
+        for (x,expected) in [(strip.rect.right-strip.document_px(21),SC_CLOSE),(strip.rect.right-strip.document_px(64),SC_MAXIMIZE),(strip.rect.right-strip.document_px(107),SC_MINIMIZE)] {
+            click(&mut reader,x);
+            assert!(unsafe{PeekMessageW(&mut queued,Some(hwnd),WM_SYSCOMMAND,WM_SYSCOMMAND,PM_REMOVE)}.as_bool());
+            assert_eq!(queued.wParam.0,expected as usize);
+        }
+        click(&mut reader,30);
+        assert!(reader.chrome_menu.is_none());
+        assert!(reader.organizer_open());
+        reader.handle(hwnd,WM_CLOSE,WPARAM(0),LPARAM(0));
+        assert!(unsafe{PeekMessageW(&mut queued,Some(hwnd),EXIT,EXIT,PM_REMOVE)}.as_bool());
+        assert_eq!(queued.wParam.0,1);
+        assert!(reader.organizer_open()); // Do not discard before asking the user.
+        reader.organizer_action(hwnd,Action::Cancel);
+        assert!(unsafe{PeekMessageW(&mut queued,Some(hwnd),EXIT,EXIT,PM_REMOVE)}.as_bool());
+        assert_eq!(queued.wParam.0,0);
+        assert!(reader.organizer_open());
+    }
     #[test]fn organizer_turn_thumbnail_matches_clockwise_orientation(){
         let frame=Frame{width:2,height:1,pixels:vec![1,0,0,255,2,0,0,255]};
         let turned=turn_frame(&frame,90);assert_eq!((turned.width,turned.height),(1,2));assert_eq!(turned.pixels,frame.pixels);
@@ -517,8 +592,9 @@ pub(crate) fn apply_dialog(hwnd:HWND,state:&RefCell<Reader>){
         let key=PageKey{session:1,index:0,width:300,height:380};
         let mut reader=Reader{session:1,total:4,visible:Some((key,frame.clone())),
             scores:vec![ScoreInfo{title:"Concert program".into(),source:Some(source.clone()),retained:None,
-                first_page:0,count:4,pdf_start:0,pdf_count:4,entry:ScoreEntry::new(fixture,None)}],
+                first_page:0,count:4,pdf_start:0,pdf_count:4,entry:ScoreEntry::new(fixture.clone(),None)}],
             ..Reader::default()};
+        reader.workspace.tabs=vec![sessions::document(vec![ScoreEntry::Whole(fixture)],false)];
         for n in 0..4{reader.browser.previews.insert(reader.grid_key(n),Some(Arc::new(score.render_page(n,180,240).unwrap())));}
         assert!(reader.can_organize_pages());
         for width in [460,1000] {
@@ -528,11 +604,20 @@ pub(crate) fn apply_dialog(hwnd:HWND,state:&RefCell<Reader>){
         }
         let mut plan=Plan::new(4);plan.select(0,false,false);plan.rotate(90);
         reader.browser.organizer=Some(Organizer{plan,source,session:1,grab:None,gap:None,rotate_menu:false,
-            rotate_progress:0.0,rotate_frame:Instant::now(),menu_press:None,job:None,rotated:RefCell::new(HashMap::new())});
+            rotate_progress:0.0,rotate_frame:Instant::now(),menu_press:None,job:None,close_window_after_save:false,rotated:RefCell::new(HashMap::new())});
         for width in [460,1000] {
             let area=rect(0,0,width,560);let layout=Layout{client:area,viewport:area,strip:None,scale:1.0,dpi:1.0};
             crate::reader::render_qa_preview(&folder.join(format!("organizer-{width}.bmp")),width,560,
                 |dc|reader.draw_organizer(dc,&layout,area));
+            let strip=chrome::Strip::new(area,1.0);
+            let viewport=RECT{top:strip.rect.bottom,..area};
+            let layout=Layout{client:area,viewport,strip:Some(strip),scale:1.0,dpi:1.0};
+            crate::reader::render_qa_preview(&folder.join(format!("organizer-chrome-{width}.bmp")),width,560,|dc|{
+                fill(dc,area,BACKGROUND);
+                reader.draw_organizer(dc,&layout,area);
+                strip.draw(dc,"",None,None,false,true);
+                reader.draw_documents(dc,strip);
+            });
         }
     }
     #[test]fn organizer_toolbar_wraps_without_overlap(){
@@ -541,6 +626,7 @@ pub(crate) fn apply_dialog(hwnd:HWND,state:&RefCell<Reader>){
             let l=Layout{client:viewport,viewport,strip:None,scale,dpi:scale};
             let a=OrganizerLayout::new(&l);
             assert!(a.title.right>a.title.left&&a.summary.right>a.summary.left);
+            assert!(a.hint.top>=a.summary.bottom&&a.hint.bottom<a.grid.list.top);
             let undo=a.buttons.iter().find(|(action,_)|*action==Action::Undo).unwrap().1;
             let redo=a.buttons.iter().find(|(action,_)|*action==Action::Redo).unwrap().1;
             let last_edit=a.buttons.iter().filter(|(action,_)|matches!(action,Action::Add|Action::Rotate|Action::Duplicate|Action::Delete))
@@ -551,6 +637,7 @@ pub(crate) fn apply_dialog(hwnd:HWND,state:&RefCell<Reader>){
             assert!(undo.top==redo.top||undo.left==redo.left);
             for(i,(_,r))in a.buttons.iter().enumerate(){
                 assert!(r.left>=0&&r.right<=viewport.right&&r.bottom<a.grid.list.top);
+                assert!(intersect(*r,a.hint).is_none());
                 assert!(intersect(*r,a.title).is_none()&&intersect(*r,a.summary).is_none(),"overlap at {width} {scale}");
                 for(_,q)in a.buttons.iter().skip(i+1){assert!(intersect(*r,*q).is_none(),"button overlap {width} {scale}");}
             }

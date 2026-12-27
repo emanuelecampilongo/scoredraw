@@ -21,8 +21,6 @@ pub const BUTTON: u16 = 0x0080;
 pub const EDIT: u16 = 0x0081;
 pub const LABEL: u16 = 0x0082;
 pub const LIST: u16 = 0x0083;
-// Internal semantic flag, removed before constructing the native child style.
-const DESTRUCTIVE_BUTTON: u32 = 0x8000_0000;
 const FEEDBACK_ADDRESS_ID: u16 = 153;
 const FEEDBACK_COPY: u16 = 151;
 pub(crate) const ABOUT_APP_SITE: u16 = 221;
@@ -53,12 +51,6 @@ impl<'a> Control<'a> {
             title,
             style: SS_NOPREFIX,
         }
-    }
-
-    fn destructive_button(id: u16, rect: [u16; 4], title: &'a str) -> Self {
-        let mut button = Self::button(id, rect, title);
-        button.style |= DESTRUCTIVE_BUTTON;
-        button
     }
 
     pub fn button(id: u16, rect: [u16; 4], title: &'a str) -> Self {
@@ -103,7 +95,7 @@ pub fn show(
         } else {
             control.style
         };
-        dword(&mut words, (WS_CHILD | WS_VISIBLE).0 | (styled & !DESTRUCTIVE_BUTTON));
+        dword(&mut words, (WS_CHILD | WS_VISIBLE).0 | styled);
         dword(&mut words, 0);
         words.extend_from_slice(&control.rect);
         words.extend_from_slice(&[control.id, 0xffff, control.class]);
@@ -175,7 +167,6 @@ unsafe extern "system" fn button_hover_proc(
             }
             WM_NCDESTROY => {
                 let _ = RemovePropW(hwnd, marker);
-                let _ = RemovePropW(hwnd, windows::core::w!("ScoreDraw.DestructiveButton"));
                 let _ = RemoveWindowSubclass(hwnd, Some(button_hover_proc), id);
             }
             _ => {}
@@ -191,6 +182,11 @@ unsafe extern "system" fn button_hover_proc(
 
 thread_local! {
     static DIALOGS: RefCell<std::collections::HashMap<isize, DLGPROC>> = RefCell::default();
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIALOG_PREVIEW: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn apply_dark_titlebar(hwnd: HWND) {
@@ -226,9 +222,6 @@ unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARA
                     && (kind <= BS_DEFPUSHBUTTON as u32 || kind == BS_OWNERDRAW as u32)
                     && let Ok(button) = GetDlgItem(Some(hwnd), i32::from(control.id))
                 {
-                    if control.style & DESTRUCTIVE_BUTTON != 0 {
-                        let _ = SetPropW(button, windows::core::w!("ScoreDraw.DestructiveButton"), Some(HANDLE(1usize as _)));
-                    }
                     track_button_hover(button);
                 }
             }
@@ -279,39 +272,16 @@ unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARA
                     let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
                     let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
                     let primary = item.CtlID == 1;
-                    let destructive = !GetPropW(item.hwndItem, windows::core::w!("ScoreDraw.DestructiveButton")).0.is_null();
                     let hovered = button_hovered(item.hwndItem);
                     let keyboard_focus = item.itemState.0 & ODS_FOCUS.0 != 0
                         && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0;
                     let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
                     SetDCBrushColor(item.hDC, BACKGROUND);
                     FillRect(item.hDC, &item.rcItem, brush);
-                    let surface = if disabled {
-                        PANEL
-                    } else if destructive {
-                        if pressed { COLORREF(0x394765) }
-                        else if hovered { COLORREF(0x303d54) }
-                        else { COLORREF(0x2d3747) }
-                    } else if pressed {
-                        COLORREF(0x7b9182)
-                    } else if hovered && primary {
-                        COLORREF(0x9fdcc7)
-                    } else if primary {
-                        if keyboard_focus {
-                            COLORREF(0x91cfb8)
-                        } else {
-                            ACCENT
-                        }
-                    } else if hovered {
-                        COLORREF(0x485746)
-                    } else if keyboard_focus {
-                        COLORREF(0x3f4c3e)
-                    } else {
-                        SURFACE
-                    };
+                    let (surface, color) = button_palette(primary, disabled, pressed, hovered, keyboard_focus);
                     let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
                     let radius = (14 * dpi / 96) as i32;
-                    let outline = if destructive { crate::reader::ALERT } else { ACCENT };
+                    let outline = ACCENT;
                     if keyboard_focus && !disabled {
                         rounded(item.hDC, item.rcItem, outline, radius);
                         let inset = (2 * dpi / 96) as i32;
@@ -329,15 +299,6 @@ unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARA
                     } else {
                         rounded(item.hDC, item.rcItem, surface, radius);
                     }
-                    let color = if disabled {
-                        DISABLED_TEXT
-                    } else if destructive {
-                        crate::reader::ALERT
-                    } else if primary {
-                        BACKGROUND
-                    } else {
-                        TEXT
-                    };
                     use crate::icons::{self, Glyph};
                     let icon_size = 18.0 * dpi as f32 / 96.0;
                     match item.CtlID as u16 {
@@ -355,9 +316,56 @@ unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARA
             }
             _ => {}
         }
-        callback.map_or(0, |callback| callback(hwnd, msg, wp, lp))
+        let result = callback.map_or(0, |callback| callback(hwnd, msg, wp, lp));
+        #[cfg(test)]
+        if msg == WM_INITDIALOG
+            && let Some(path) = DIALOG_PREVIEW.with(|preview| preview.borrow_mut().take())
+        {
+            // The real native dialog has initialized child controls, callbacks,
+            // and the production skin; capture before it becomes visible.
+            let mut bounds = RECT::default();
+            GetWindowRect(hwnd, &mut bounds).unwrap();
+            crate::reader::render_qa_preview(&path, bounds.right - bounds.left, bounds.bottom - bounds.top, |dc| {
+                SendMessageW(hwnd, WM_PRINT, Some(WPARAM(dc.0 as usize)),
+                    Some(LPARAM((PRF_NONCLIENT | PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND) as isize)));
+            });
+            let _ = EndDialog(hwnd, 2);
+            return 1;
+        }
+        result
     }
 }
+
+fn button_palette(primary: bool, disabled: bool, pressed: bool, hovered: bool, focused: bool) -> (COLORREF, COLORREF) {
+    if disabled {
+        (PANEL, DISABLED_TEXT)
+    } else if primary {
+        (if pressed { COLORREF(0x7b9182) } else if hovered { COLORREF(0x9fdcc7) }
+            else if focused { COLORREF(0x91cfb8) } else { ACCENT }, BACKGROUND)
+    } else {
+        // Secondary/cancel/destructive buttons share a neutral treatment.
+        (if pressed { COLORREF(0x3f4c3e) } else if hovered { COLORREF(0x485746) }
+            else { SURFACE }, TEXT)
+    }
+}
+
+const FOOTER_MARGIN: u16 = 14;
+const FOOTER_GAP: u16 = 6;
+const FOOTER_HEIGHT: u16 = 26;
+const FOOTER_BOTTOM: u16 = 12;
+
+fn footer<'a, const N: usize>(width: u16, y: u16, actions: [(u16, u16, &'a str); N]) -> [Control<'a>; N] {
+    let total = actions.iter().map(|(_, width, _)| *width).sum::<u16>() + FOOTER_GAP * N.saturating_sub(1) as u16;
+    let mut x = width - FOOTER_MARGIN - total;
+    std::array::from_fn(|i| {
+        let (id, width, title) = actions[i];
+        let button = Control::button(id, [x, y, width, FOOTER_HEIGHT], title);
+        x += width + FOOTER_GAP;
+        button
+    })
+}
+
+fn footer_dialog_height(y: u16) -> u16 { y + FOOTER_HEIGHT + FOOTER_BOTTOM }
 
 fn draw_control_frame(target: HDC, area: RECT, draw: impl FnOnce(HDC)) {
     let width = area.right - area.left;
@@ -462,17 +470,40 @@ fn render_add_pages_preview(){
 fn px_for_qa()->i32{26}
 
 pub(crate) fn confirm_page_structure(owner: HWND) -> Result<bool> {
+    let [save, cancel] = footer(334, 57, [(1, 130, tr!("Applica e salva", "Apply and save")), (2, 78, tr!("Annulla", "Cancel"))]);
     let controls = [
-        Control::label(101, [14, 14, 306, 18],
+        Control::label(101, [14, 12, 306, 14],
             tr!("Salvare le modifiche nel PDF originale?", "Save changes to the original PDF?")),
-        Control::label(102, [14, 36, 306, 30],
+        Control::label(102, [14, 28, 306, 25],
             tr!("Dopo il salvataggio non sarà più possibile annullare le modifiche alle pagine.",
                 "After saving, page changes can no longer be undone.")),
-        Control::button(2, [14, 75, 96, 27], tr!("Annulla", "Cancel")),
-        Control::button(1, [190, 75, 130, 27], tr!("Applica e salva", "Apply and save")),
+        save, cancel,
     ];
-    show(owner, tr!("Applica e salva", "Apply and save"), [334, 116],
+    show(owner, tr!("Applica e salva", "Apply and save"), [334, footer_dialog_height(57)],
         &controls, Some(safe_structure_proc), LPARAM(0)).map(|choice| choice == 1)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PageStructureExit { Save, Discard, Cancel }
+
+pub(crate) fn page_structure_exit(hwnd: HWND) -> Result<PageStructureExit> {
+    let [save, discard, cancel] = footer(350, 47, [
+        (1, 118, tr!("Applica e salva", "Apply and save")),
+        (3, 92, tr!("Non salvare", "Don't save")),
+        (2, 74, tr!("Annulla", "Cancel")),
+    ]);
+    let controls = [
+        Control::label(101, [14, 12, 322, 29], tr!(
+            "Hai modifiche alle pagine non salvate. Vuoi applicarle e salvare il PDF prima di uscire?",
+            "You have unsaved page changes. Apply them and save the PDF before exiting?")),
+        save, discard, cancel,
+    ];
+    Ok(match show(hwnd, tr!("Modifiche alle pagine", "Page changes"), [350, footer_dialog_height(47)],
+        &controls, Some(safe_structure_proc), LPARAM(0))? {
+        1 => PageStructureExit::Save,
+        3 => PageStructureExit::Discard,
+        _ => PageStructureExit::Cancel,
+    })
 }
 
 unsafe extern "system" fn safe_structure_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
@@ -496,17 +527,13 @@ pub fn confirm_setlist_delete(owner: HWND, name: &str) -> Result<bool> {
     );
     let controls = [
         Control::label(100, [14, 12, 245, 37], &message),
-        Control::button(1, [99, 51, 74, 23], tr!("Annulla", "Cancel")),
-        Control::button(
-            3,
-            [178, 51, 81, 23],
-            tr!("Elimina scaletta", "Delete setlist"),
-        ),
+        Control::button(1, [99, 51, 73, FOOTER_HEIGHT], tr!("Annulla", "Cancel")),
+        Control::button(3, [178, 51, 81, FOOTER_HEIGHT], tr!("Elimina scaletta", "Delete setlist")),
     ];
     show(
         owner,
         tr!("Elimina scaletta", "Delete setlist"),
-        [273, 86],
+        [273, footer_dialog_height(51)],
         &controls,
         Some(choice_proc),
         LPARAM(0),
@@ -525,12 +552,12 @@ pub fn notice(owner: HWND, title: &str, message: &str) -> Result<()> {
     };
     let controls = [
         Control::label(100, [14, 12, 254, body_height], message),
-        Control::button(1, [193, 16 + body_height, 75, 23], "OK"),
+        Control::button(1, [193, 18 + body_height, 75, FOOTER_HEIGHT], "OK"),
     ];
     show(
         owner,
         title,
-        [282, 51 + body_height],
+        [282, footer_dialog_height(18 + body_height)],
         &controls,
         Some(choice_proc),
         LPARAM(0),
@@ -629,12 +656,12 @@ pub fn prompt_text(
     owner: HWND, caption: &str, label: &str, initial: &str, action: &str,
     validate: impl Fn(&str) -> std::result::Result<(), &'static str>,
 ) -> Result<Option<String>> {
+    let [submit, cancel] = footer(258, 85, [(1, 94, action), (2, 65, tr!("Annulla", "Cancel"))]);
     let controls = [
         Control::label(200, [14, 16, 230, 14], label),
         NAME_FIELD.control(initial, 0),
         Control::label(201, [14, 69, 230, 14], ""),
-        Control::button(2, [100, 91, 65, 23], tr!("Annulla", "Cancel")),
-        Control::button(1, [170, 91, 74, 23], action),
+        submit, cancel,
     ];
     let prompt = NamePrompt {
         validate: &validate,
@@ -643,7 +670,7 @@ pub fn prompt_text(
     show(
         owner,
         caption,
-        [258, 128],
+        [258, footer_dialog_height(85)],
         &controls,
         Some(setlist_name_proc),
         LPARAM((&raw const prompt) as isize),
@@ -699,11 +726,11 @@ pub fn placeholder_fields(owner: HWND, title: &str, note: &str, edit: bool) -> R
         BOOKMARK_TITLE.control(title, 0),
         Control::label(201, [14, 68, 259, 14], tr!("Testo o durata (facoltativo)", "Text or duration (optional)")),
         PLACEHOLDER_NOTE.control(note, 0),
-        Control::button(2, [129, 126, 68, 24], tr!("Annulla", "Cancel")),
-        Control::button(1, [203, 126, 70, 24], tr!("Salva", "Save")),
+        Control::button(1, [123, 123, 72, FOOTER_HEIGHT], tr!("Salva", "Save")),
+        Control::button(2, [201, 123, 72, FOOTER_HEIGHT], tr!("Annulla", "Cancel")),
     ];
     let selection: RefCell<Option<(String, String)>> = RefCell::default();
-    show(owner, caption, [287, 162], &controls, Some(placeholder_proc), LPARAM((&raw const selection) as isize))?;
+    show(owner, caption, [287, footer_dialog_height(123)], &controls, Some(placeholder_proc), LPARAM((&raw const selection) as isize))?;
     Ok(selection.into_inner())
 }
 
@@ -755,14 +782,14 @@ pub fn bookmark_fields(
             tr!("Pagina di destinazione", "Target page"),
         ),
         BOOKMARK_PAGE.control(page, ES_NUMBER as u32),
-        Control::button(2, [129, 126, 68, 24], tr!("Annulla", "Cancel")),
-        Control::button(1, [203, 126, 70, 24], tr!("Salva", "Save")),
+        Control::button(1, [123, 123, 72, FOOTER_HEIGHT], tr!("Salva", "Save")),
+        Control::button(2, [201, 123, 72, FOOTER_HEIGHT], tr!("Annulla", "Cancel")),
     ];
     let selection: RefCell<Option<(String, String)>> = RefCell::default();
     show(
         owner,
         caption,
-        [287, 162],
+        [287, footer_dialog_height(123)],
         &controls,
         Some(bookmark_proc),
         LPARAM((&raw const selection) as isize),
@@ -870,14 +897,24 @@ pub(crate) fn closing_recovery_choice(
     annotation_close_choice(owner, paths, window_close, true)
 }
 
+fn affected_list_height(document_count: usize) -> u16 {
+    (document_count.clamp(1, 8) * 13 + 4) as u16
+}
+
+const AFFECTED_LIST_Y: u16 = 62;
+fn affected_footer_y(document_count: usize) -> u16 {
+    AFFECTED_LIST_Y + affected_list_height(document_count) + 8
+}
+
 fn annotation_close_choice(
     owner: HWND, paths: &[std::path::PathBuf], window_close: bool, recovery: bool,
 ) -> Result<UnsavedAnnotationsChoice> {
     let labels = unsaved_pdf_labels(paths);
     let document_count = labels.len();
     let list_text = labels.join("\r\n");
-    let list_height = (document_count.clamp(2, 8) * 13 + 4) as u16;
-    let button_y = 94 + list_height;
+    let list_height = affected_list_height(document_count);
+    let list_y = AFFECTED_LIST_Y;
+    let button_y = affected_footer_y(document_count);
     let message = if recovery {
         tr!("Uno o più PDF non sono più disponibili nel percorso originale.",
             "One or more PDFs are no longer available at their original location.").to_owned()
@@ -904,24 +941,26 @@ fn annotation_close_choice(
             "Save your edits to the PDF before closing it, or discard them.")
     };
     let mut controls = vec![
-        Control::label(101, [14, 14, 340, 16], &message),
-        Control::label(102, [14, 35, 340, 23], explanation),
-        Control::label(105, [14, 59, 340, 12], tr!("PDF interessati", "Affected PDFs")),
+        Control::label(101, [14, 12, 340, 14], &message),
+        Control::label(102, [14, 28, 340, 22], explanation),
+        Control::label(105, [14, 50, 340, 12], tr!("PDF interessati", "Affected PDFs")),
         Control {
             id: UNSAVED_PDFS,
             class: EDIT,
-            rect: [14, 73, 329, list_height],
+            rect: [14, list_y, 329, list_height],
             title: &list_text,
             style: WS_TABSTOP.0 | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32,
         },
-        Control { id: UNSAVED_SCROLL, class: LABEL, rect: [343, 73, 11, list_height], title: "", style: 0x0100 },
-        Control::button(1, [14, button_y, 72, 27], if recovery { tr!("Salva…", "Save…") } else if window_close || document_count > 1 { tr!("Salva tutto", "Save all") } else { tr!("Salva", "Save") }),
-        Control::destructive_button(3, [92, button_y, 72, 27], if recovery || window_close { tr!("Non salvare", "Don't save") } else { tr!("Scarta", "Discard") }),
+        Control { id: UNSAVED_SCROLL, class: LABEL, rect: [343, list_y, 11, list_height], title: "", style: 0x0100 },
     ];
-    controls.push(Control::button(2, [282, button_y, 72, 27], tr!("Annulla", "Cancel")));
+    let save = if recovery { tr!("Salva…", "Save…") }
+        else if window_close || document_count > 1 { tr!("Salva tutto", "Save all") }
+        else { tr!("Salva", "Save") };
+    let discard = if recovery || window_close { tr!("Non salvare", "Don't save") } else { tr!("Scarta", "Discard") };
+    controls.extend(footer(368, button_y, [(1, 86, save), (3, 92, discard), (2, 74, tr!("Annulla", "Cancel"))]));
     Ok(match show(
         owner, if recovery { tr!("PDF mancanti", "Missing PDFs") } else { tr!("Modifiche non salvate", "Unsaved changes") },
-        [368, button_y + 40], &controls, Some(unsaved_annotations_proc), LPARAM(0),
+        [368, footer_dialog_height(button_y)], &controls, Some(unsaved_annotations_proc), LPARAM(0),
     )? {
         1 => UnsavedAnnotationsChoice::Save,
         3 => UnsavedAnnotationsChoice::Discard,
@@ -986,19 +1025,19 @@ mod unsaved_pdf_tests {
 const RECOVERY_ALERT: u16 = 104;
 
 pub fn recover_annotations_choice(owner: HWND) -> Result<bool> {
+    let [resume, later] = footer(340, 59, [(1, 138, tr!("Riprendi sessione", "Resume session")), (2, 83, tr!("Non ora", "Not now"))]);
     let controls = [
         Control { id: RECOVERY_ALERT, class: LABEL, rect: [14, 12, 31, 32], title: "", style: 0x0d },
-        Control::label(101, [52, 14, 274, 24],
+        Control::label(101, [52, 12, 274, 22],
             tr!("Sono state trovate annotazioni non salvate dopo un’interruzione.",
                 "Unsaved annotations were found after an interruption.")),
-        Control::label(102, [52, 41, 274, 22],
+        Control::label(102, [52, 35, 274, 18],
             tr!("Puoi riprendere la sessione ora o dalla Home più tardi.",
                 "You can resume the session now or later from Home.")),
-        Control::button(1, [14, 72, 148, 27], tr!("Riprendi sessione", "Resume session")),
-        Control::button(2, [177, 72, 149, 27], tr!("Non ora", "Not now")),
+        resume, later,
     ];
     show(owner, tr!("Recupero annotazioni", "Recover annotations"),
-        [340, 112], &controls, Some(recover_annotations_proc), LPARAM(0)).map(|choice| choice == 1)
+        [340, footer_dialog_height(59)], &controls, Some(recover_annotations_proc), LPARAM(0)).map(|choice| choice == 1)
 }
 
 unsafe extern "system" fn recover_annotations_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
@@ -1028,20 +1067,30 @@ unsafe extern "system" fn unsaved_annotations_proc(
 
 const REMEMBER_CLOSE_SESSION: u16 = 109;
 
-pub(crate) fn close_session_choice(owner: HWND) -> Result<Option<(bool, bool)>> {
-    let controls = [
-        Control::label(101, [14, 14, 316, 17], tr!("Vuoi conservare questa sessione?", "Keep this session?")),
-        Control::label(102, [14, 35, 316, 28],
+const SESSION_DIALOG_WIDTH: u16 = 344;
+const SESSION_FOOTER_Y: u16 = 76;
+
+fn close_session_controls() -> [Control<'static>; 6] {
+    let [keep, forget, cancel] = footer(SESSION_DIALOG_WIDTH, SESSION_FOOTER_Y, [
+        (1, 102, tr!("Conserva sessione", "Keep session")),
+        (3, 108, tr!("Non conservare", "Don't keep")),
+        (2, 78, tr!("Annulla", "Cancel")),
+    ]);
+    [
+        Control::label(101, [14, 12, 316, 14], tr!("Vuoi conservare questa sessione?", "Keep this session?")),
+        Control::label(102, [14, 28, 316, 20],
             tr!("Potrai riaprire queste schede, comprese le scalette, dal pulsante «Riprendi sessione».",
                 "You can reopen these tabs, including setlists, using Resume session.")),
-        Control { id: REMEMBER_CLOSE_SESSION, class: BUTTON, rect: [14, 65, 316, 24],
+        Control { id: REMEMBER_CLOSE_SESSION, class: BUTTON, rect: [14, 48, 316, 22],
             title: tr!("Ricorda la scelta (modificabile nelle Preferenze)", "Remember my choice (change it in Settings)"),
             style: WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32 },
-        Control::button(1, [14, 99, 102, 27], tr!("Conserva sessione", "Keep session")),
-        Control::destructive_button(3, [122, 99, 108, 27], tr!("Non conservare", "Don't keep")),
-        Control::button(2, [252, 99, 78, 27], tr!("Annulla", "Cancel")),
-    ];
-    let result = show(owner, tr!("Sessione", "Session"), [344, 140], &controls,
+        keep, forget, cancel,
+    ]
+}
+
+pub(crate) fn close_session_choice(owner: HWND) -> Result<Option<(bool, bool)>> {
+    let controls = close_session_controls();
+    let result = show(owner, tr!("Sessione", "Session"), [SESSION_DIALOG_WIDTH, footer_dialog_height(SESSION_FOOTER_Y)], &controls,
         Some(close_session_proc), LPARAM(0))?;
     Ok(match result {
         1 | 3 | 11 | 13 => Some((result % 10 == 1, result >= 10)),
@@ -1413,13 +1462,13 @@ fn offer(
     let message = format!("{prompt}\r\n{detail}");
     let controls = [
         Control::label(101, [13, 12, 271, 35], &message),
-        Control::button(1, [13, 50, 158, 28], action),
-        Control::button(2, [181, 50, 84, 28], cancel),
+        Control::button(1, [16, 48, 158, FOOTER_HEIGHT], action),
+        Control::button(2, [180, 48, 84, FOOTER_HEIGHT], cancel),
     ];
     show(
         owner,
         title,
-        [278, 90],
+        [278, footer_dialog_height(48)],
         &controls,
         Some(choice_proc),
         LPARAM(0),
@@ -1439,14 +1488,14 @@ fn choose(
     let message = format!("{prompt}\r\n{detail}");
     let controls = [
         Control::label(101, [13, 12, 323, 35], &message),
-        Control::button(1, [13, 50, 106, 28], first),
-        Control::button(3, [124, 50, 129, 28], second),
-        Control::button(2, [258, 50, 78, 28], cancel),
+        Control::button(1, [20, 48, 106, FOOTER_HEIGHT], first),
+        Control::button(3, [132, 48, 129, FOOTER_HEIGHT], second),
+        Control::button(2, [267, 48, 68, FOOTER_HEIGHT], cancel),
     ];
     match show(
         owner,
         title,
-        [349, 90],
+        [349, footer_dialog_height(48)],
         &controls,
         Some(choice_proc),
         LPARAM(0),
@@ -1682,8 +1731,8 @@ fn settings_controls() -> [Control<'static>; 17] {
             tr!("Imposta come app predefinita per i PDF…", "Set as default PDF app…")),
         Control::button(SETTINGS_SHORTCUT, [14, 214, 340, 23],
             tr!("Crea collegamento sul desktop", "Create desktop shortcut")),
-        Control::button(1, [202, 241, 74, 25], tr!("Salva", "Save")),
-        Control::button(2, [280, 241, 74, 25], tr!("Annulla", "Cancel")),
+        Control::button(1, [200, 241, 74, FOOTER_HEIGHT], tr!("Salva", "Save")),
+        Control::button(2, [280, 241, 74, FOOTER_HEIGHT], tr!("Annulla", "Cancel")),
     ]
 }
 
@@ -1976,6 +2025,86 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             _ => {}
         }
         choice_proc(hwnd, msg, wp, lp)
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "native visual preview"]
+fn render_secondary_dialog_previews() {
+    crate::language::apply(crate::language::LanguagePreference::English);
+    let folder = std::path::PathBuf::from(std::env::var_os("SCOREDRAW_QA_PREVIEW_DIR").expect("preview folder"));
+    let session = folder.join("session-dialog.bmp");
+    DIALOG_PREVIEW.with(|preview| *preview.borrow_mut() = Some(session.clone()));
+    assert!(close_session_choice(HWND::default()).unwrap().is_none());
+    assert!(session.is_file());
+
+    let unsaved = folder.join("unsaved-dialog.bmp");
+    DIALOG_PREVIEW.with(|preview| *preview.borrow_mut() = Some(unsaved.clone()));
+    assert_eq!(unsaved_annotations_choice(HWND::default(), &[std::path::PathBuf::from("Concert score.pdf")], false).unwrap(),
+        UnsavedAnnotationsChoice::Cancel);
+    assert!(unsaved.is_file());
+
+    let page_structure = folder.join("page-structure-exit-dialog.bmp");
+    DIALOG_PREVIEW.with(|preview| *preview.borrow_mut() = Some(page_structure.clone()));
+    assert_eq!(page_structure_exit(HWND::default()).unwrap(), PageStructureExit::Cancel);
+    assert!(page_structure.is_file());
+}
+
+#[cfg(test)]
+mod dialog_policy_tests {
+    use super::*;
+
+    #[test]
+    fn only_primary_buttons_use_green_fill_and_secondary_actions_stay_neutral() {
+        assert_eq!(button_palette(true, false, false, false, false), (ACCENT, BACKGROUND));
+        for pressed in [false, true] {
+            for hovered in [false, true] {
+                for focused in [false, true] {
+                    let (surface, label) = button_palette(false, false, pressed, hovered, focused);
+                    assert!(matches!(surface.0, 0x3f4c3e | 0x485746) || surface == SURFACE);
+                    assert_eq!(label, TEXT);
+                }
+            }
+        }
+        assert_eq!(button_palette(true, true, true, true, true), (PANEL, DISABLED_TEXT));
+    }
+
+    fn assert_footer(buttons: &[Control<'_>], width: u16, y: u16) {
+        assert!(buttons.iter().all(|button| button.class == BUTTON && button.rect[1] == y
+            && button.rect[3] == FOOTER_HEIGHT && button.style & WS_TABSTOP.0 != 0));
+        for pair in buttons.windows(2) {
+            assert_eq!(pair[0].rect[0] + pair[0].rect[2] + FOOTER_GAP, pair[1].rect[0]);
+        }
+        let last = buttons.last().unwrap();
+        assert_eq!(last.rect[0] + last.rect[2], width - FOOTER_MARGIN);
+        assert!(buttons[0].rect[0] >= FOOTER_MARGIN);
+    }
+
+    #[test]
+    fn session_template_remains_compact_and_the_three_actions_form_one_right_aligned_group() {
+        let controls = close_session_controls();
+        let checkbox = &controls[2];
+        assert_eq!(checkbox.id, REMEMBER_CLOSE_SESSION);
+        assert_eq!(checkbox.style & 15, BS_AUTOCHECKBOX as u32);
+        assert_eq!(controls[3..].iter().map(|control| control.id).collect::<Vec<_>>(), [1, 3, 2]);
+        assert_footer(&controls[3..], SESSION_DIALOG_WIDTH, SESSION_FOOTER_Y);
+        assert_eq!(SESSION_FOOTER_Y - checkbox.rect[1] - checkbox.rect[3], 6);
+        assert!(footer_dialog_height(SESSION_FOOTER_Y) < 140);
+    }
+
+    #[test]
+    fn affected_pdf_list_has_no_artificial_second_row_and_footer_stays_below_real_rows() {
+        assert_eq!(affected_list_height(0), affected_list_height(1));
+        assert_eq!(affected_list_height(1), 17);
+        assert_eq!(affected_list_height(2) - affected_list_height(1), 13);
+        assert_eq!(affected_list_height(9), affected_list_height(8));
+        for count in [0, 1, 2, 8, 24] {
+            let y = affected_footer_y(count);
+            let buttons = footer(368, y, [(1, 86, "Save"), (3, 92, "Don't save"), (2, 74, "Cancel")]);
+            assert_footer(&buttons, 368, y);
+            assert_eq!(y - AFFECTED_LIST_Y - affected_list_height(count), 8);
+        }
     }
 }
 

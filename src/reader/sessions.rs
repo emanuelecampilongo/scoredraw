@@ -549,7 +549,7 @@ impl Reader {
 
     pub(super) fn hover_document_tabs(&mut self, hwnd: HWND, point: Option<POINT>) {
         let next = point.filter(|p| p.y < 256).filter(|_| {
-            !self.workspace.tabs.is_empty() && self.fullscreen.is_none() && self.workspace.pointer.is_none()
+            !self.organizer_open() && !self.workspace.tabs.is_empty() && self.fullscreen.is_none() && self.workspace.pointer.is_none()
         }).and_then(|point| {
             let strip = Layout::new(hwnd, false).strip?;
             self.document_hit_bounds(strip, point)
@@ -583,6 +583,7 @@ impl Reader {
         let Some(strip) = Layout::new(hwnd, self.fullscreen.is_some()).strip else { return false };
         let bar = self.tab_bar(strip);
         if !inside(bar.viewport, point) { return false; }
+        if self.organizer_open() { return true; }
         if self.workspace.pointer.is_none() {
             let shift = delta * strip.document_px(90) / 120 * if horizontal { 1 } else { -1 };
             self.workspace.tab_scroll = (self.workspace.tab_scroll + shift).clamp(0, bar.max_scroll());
@@ -785,7 +786,7 @@ impl Reader {
     }
 
     pub(super) fn document_contact(&mut self, hwnd: HWND, msg: u32, id: u32, point: POINT) -> bool {
-        if self.workspace.tabs.is_empty() || self.fullscreen.is_some() { return false; }
+        if self.organizer_open() || self.workspace.tabs.is_empty() || self.fullscreen.is_some() { return false; }
         let layout = Layout::new(hwnd, false);
         let Some(strip) = layout.strip else { return false };
         let bar = self.tab_bar(strip);
@@ -881,9 +882,12 @@ impl Reader {
         let px = |n| strip.document_px(n);
         let active = !self.showing_workspace_home && self.workspace.active == index;
         let body = RECT { top: bounds.top + px(2), bottom: bounds.bottom - px(2), ..bounds };
-        let hovered = !preview && self.workspace.pointer.is_none()
+        let disabled = self.organizer_open();
+        let hovered = !disabled && !preview && self.workspace.pointer.is_none()
             && self.workspace.hover.is_some_and(|(hit, _)| hit == Hit::Tab(index));
-        let background = if active {
+        let background = if disabled {
+            if active { SURFACE } else { PANEL }
+        } else if active {
             if hovered { blend_tab_color(ACCENT, SURFACE, 0.21) } else { ACCENT }
         } else if preview {
             PANEL
@@ -892,7 +896,7 @@ impl Reader {
         } else {
             BACKGROUND
         };
-        let color = if active { BACKGROUND } else { ACCENT };
+        let color = if disabled { DISABLED_TEXT } else if active { BACKGROUND } else { ACCENT };
         let (background, border, color) = drop_heat.map_or((background, ACCENT, color),
             |heat| drag_chip_colors(background, color, active, heat));
         if preview {
@@ -950,8 +954,9 @@ impl Reader {
             });
         }
         if let Some(bounds) = bar.menu {
-            let open = self.chrome_menu == Some(chrome::Menu::Documents);
-            let hovered = self.workspace.pointer.is_none()
+            let disabled = self.organizer_open();
+            let open = !disabled && self.chrome_menu == Some(chrome::Menu::Documents);
+            let hovered = !disabled && self.workspace.pointer.is_none()
                 && self.workspace.hover.is_some_and(|(hit, _)| hit == Hit::Menu);
             rounded(dc, bounds, if open || hovered { ACCENT } else { MENU_BORDER }, px(11));
             let stroke = px(1).max(1);
@@ -959,8 +964,9 @@ impl Reader {
                 top: bounds.top + stroke, bottom: bounds.bottom - stroke },
                 if open { SURFACE } else if hovered { blend_tab_color(BACKGROUND, ACCENT, 0.19) } else { BACKGROUND },
                 px(9));
-            text(dc, RECT { right: bounds.right - px(13), ..bounds }, &bar.count.to_string(), ACCENT, px(13));
-            icons::draw(dc, Glyph::ChevronDown, RECT { left: bounds.right - px(14), ..bounds }, px(10) as f32, ACCENT);
+            let ink = if disabled { DISABLED_TEXT } else { ACCENT };
+            text(dc, RECT { right: bounds.right - px(13), ..bounds }, &bar.count.to_string(), ink, px(13));
+            icons::draw(dc, Glyph::ChevronDown, RECT { left: bounds.right - px(14), ..bounds }, px(10) as f32, ink);
         }
     }
 

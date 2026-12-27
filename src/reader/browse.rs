@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::VecDeque;
 #[path = "organizer.rs"] mod organizer;
-pub(super) use organizer::{IMPORT,APPLY,RESULT,ADD,add_dialog,import_dialog,apply_dialog};
+pub(super) use organizer::{IMPORT,APPLY,RESULT,ADD,EXIT,add_dialog,import_dialog,apply_dialog,exit_dialog};
 use windows::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETCUEBANNER};
 
 pub(super) const SEARCH_ID: u16 = 271;
@@ -675,7 +675,7 @@ impl Reader {
 
     pub(super) fn browse_wheel(&mut self, hwnd: HWND, point: POINT, delta: i32) -> bool {
         let layout = Layout::new(hwnd, self.fullscreen.is_some());
-        if self.organizer_open() {self.organizer_scroll(hwnd,&layout,self.browser.page_scroll.saturating_sub(delta));return true;}
+        if self.organizer_open() {if inside(layout.viewport,point){self.organizer_scroll(hwnd,&layout,self.browser.page_scroll.saturating_sub(delta));}return true;}
         match self.browse_mode() {
             Some(Mode::Home) if inside(Home::new(&layout).list, point) => {
                 let scroll = self.home_scroll(Home::new(&layout)).saturating_sub(delta);

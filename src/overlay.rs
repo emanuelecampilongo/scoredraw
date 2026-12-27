@@ -9,6 +9,53 @@ use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 pub const FAVORITE_ROWS: usize = 3;
 pub const FAVORITE_ROW: i32 = 48;
 pub const BOOKMARK_ROWS: usize = 7;
+const BOOKMARK_FALLBACK_ROWS: usize = 3;
+const BOOKMARK_WIDTH: i32 = 386;
+const BOOKMARK_HEIGHT: i32 = 508;
+const BOOKMARK_MENU_WIDTH: i32 = 334;
+const BOOKMARK_MENU_HEIGHT: i32 = 216;
+const BOOKMARK_ROW_TOP: i32 = 114;
+const BOOKMARK_ROW_STEP: i32 = 51;
+
+fn bookmark_scale(viewport: RECT, scale: f32) -> f32 {
+    scale.min((viewport.bottom - viewport.top) as f32 / BOOKMARK_HEIGHT as f32)
+        .min((viewport.right - viewport.left) as f32 * 0.64 / BOOKMARK_WIDTH as f32)
+}
+
+fn bookmark_menu_fits_beside(viewport: RECT, scale: f32) -> bool {
+    let px = |n: i32| (n as f32 * scale).round() as i32;
+    viewport.right - viewport.left >= px(BOOKMARK_WIDTH) + px(8) + px(BOOKMARK_MENU_WIDTH) + px(8)
+}
+
+pub fn bookmark_menu_rows(viewport: RECT, scale: f32) -> usize {
+    if bookmark_menu_fits_beside(viewport, bookmark_scale(viewport, scale)) {
+        BOOKMARK_ROWS
+    } else {
+        BOOKMARK_FALLBACK_ROWS
+    }
+}
+
+// Adjust only the menu's visible window; a selected bookmark remains visible
+// even when the narrow fallback needs fewer list rows.
+pub fn bookmark_menu_start(count: usize, offset: usize, selected: Option<usize>, rows: usize) -> usize {
+    let rows = rows.max(1);
+    let offset = offset.min(count.saturating_sub(rows));
+    selected.filter(|&index| index < count).map_or(offset, |index| {
+        offset.clamp(index.saturating_sub(rows.saturating_sub(1)), index)
+    })
+}
+
+fn bookmark_menu_bounds(viewport: RECT, drawer: RECT, scale: f32, visible_rows: usize) -> RECT {
+    let px = |n: i32| (n as f32 * scale).round() as i32;
+    let (left, top, width) = if bookmark_menu_fits_beside(viewport, scale) {
+        (drawer.right + px(8), drawer.top + px(49), px(BOOKMARK_MENU_WIDTH))
+    } else {
+        (drawer.left + px(14),
+            drawer.top + px(BOOKMARK_ROW_TOP + visible_rows.min(BOOKMARK_FALLBACK_ROWS) as i32 * BOOKMARK_ROW_STEP + 5),
+            drawer.right - drawer.left - px(28))
+    };
+    RECT { left, top, right: left + width, bottom: top + px(BOOKMARK_MENU_HEIGHT) }
+}
 
 #[derive(Clone, Copy)]
 pub struct Scrollbar {
@@ -176,6 +223,7 @@ pub struct Model<'a> {
     pub favorites: Option<&'a [Style]>,
     pub bookmarks: &'a [BookmarkRow<'a>],
     pub selected_bookmark: Option<usize>,
+    pub selected_bookmark_title: Option<&'a str>,
     pub bookmark_status: &'a str,
     pub bookmark_add_menu: bool,
     pub can_add_bookmark_child: bool,
@@ -525,7 +573,7 @@ impl Overlay {
         let Some(sheet) = self.sheet else { return cards };
         let height_dp = match sheet {
             Sheet::Page => return cards,
-            Sheet::Bookmarks => 508,
+            Sheet::Bookmarks => BOOKMARK_HEIGHT,
             Sheet::Style => {
                 if let Some(favorites) = data.favorites {
                     favorite_bottom(favorites.len()) + 12
@@ -537,7 +585,7 @@ impl Overlay {
             }
             Sheet::Preferences => 481,
         };
-        let width_dp = if sheet == Sheet::Bookmarks { 386 } else { 320 };
+        let width_dp = if sheet == Sheet::Bookmarks { BOOKMARK_WIDTH } else { 320 };
         let scale = scale
             .min(vh as f32 / height_dp as f32)
             .min(vw as f32 * 0.64 / width_dp as f32);
@@ -574,8 +622,12 @@ impl Overlay {
             Sheet::Style => card.style(self, data),
             Sheet::Preferences => card.preferences(data),
         }
+        let add_menu = (sheet == Sheet::Bookmarks && data.bookmark_add_menu && self.drawer)
+            .then(|| Card::bookmark_add_popup(viewport, card.rect, scale, data));
         cards.push(card);
         cards.sort_by_key(|card| card.dock);
+        // Keep the contextual menu above floating tools and the bottom dock.
+        cards.extend(add_menu);
         cards
     }
 
@@ -886,28 +938,21 @@ impl Card {
         let selected = data.selected_bookmark.unwrap_or(0);
         let selected_enabled = data.selected_bookmark.is_some() && data.can_add_bookmark;
         for (i, (icon, event, enabled)) in [
-            (Glyph::Plus, E::BookmarkAddMenu, data.can_add_bookmark),
             (Glyph::Pencil, E::BookmarkEdit(selected), selected_enabled),
             (Glyph::Trash, E::BookmarkDelete(selected), selected_enabled),
+            (Glyph::Plus, E::BookmarkAddMenu, data.can_add_bookmark),
         ].into_iter().enumerate() {
-            self.icon([14 + i as i32 * 51, 49, 42, 34], icon, event, enabled);
+            let x = if i == 2 { 330 } else { 14 + i as i32 * 51 };
+            self.icon([x, 49, 42, 34], icon, event, enabled);
+        }
+        if data.bookmark_add_menu {
+            if let Some(button) = self.buttons.last_mut() {
+                button.active = true;
+            }
         }
         self.label([14, 86, 355, 25], data.bookmark_status, 12, true);
-        if data.bookmark_add_menu {
-            self.label([14, 114, 355, 30], tr!("Posizione del nuovo segnalibro", "New bookmark position"), 15, false);
-            for (row, (label, position, enabled)) in [
-                (tr!("All’inizio dell’elenco", "At the beginning"), BookmarkPosition::First, true),
-                (tr!("Alla fine dell’elenco", "At the end"), BookmarkPosition::Last, true),
-                (tr!("Dopo il segnalibro selezionato", "After the selected bookmark"), BookmarkPosition::After(selected), selected_enabled),
-                (tr!("Come figlio del selezionato", "As a child of the selected bookmark"), BookmarkPosition::Child(selected), data.can_add_bookmark_child),
-            ].into_iter().enumerate() {
-                self.action([20, 151 + row as i32 * 49, 346, 41], label,
-                    E::BookmarkAdd(position), false, data.can_add_bookmark && enabled);
-            }
-            return;
-        }
         for (row, item) in data.bookmarks.iter().enumerate() {
-            let y = 114 + row as i32 * 51;
+            let y = BOOKMARK_ROW_TOP + row as i32 * BOOKMARK_ROW_STEP;
             let indent = item.depth.min(7) as i32 * 15;
             if item.branch {
                 self.icon(
@@ -926,6 +971,24 @@ impl Card {
             );
             self.label([334, y, 38, 43], &item.detail, 12, true);
         }
+    }
+
+    fn bookmark_add_popup(viewport: RECT, drawer: RECT, scale: f32, data: &Model<'_>) -> Card {
+        let bounds = bookmark_menu_bounds(viewport, drawer, scale, data.bookmarks.len());
+        let mut menu = Card::new(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, scale, None);
+        let width = ((bounds.right - bounds.left) as f32 / scale).round() as i32;
+        menu.section = Some(menu.rect([3, 3, width - 6, BOOKMARK_MENU_HEIGHT - 6]));
+        menu.label([12, 8, width - 24, 25], tr!("Posizione del nuovo segnalibro", "New bookmark position"), 14, false);
+        for (row, (label, position, enabled)) in bookmark_add_options(
+            data.selected_bookmark, data.selected_bookmark_title, data.can_add_bookmark,
+            data.can_add_bookmark_child).into_iter().enumerate()
+        {
+            menu.action([10, 39 + row as i32 * 41, width - 20, 36], &label,
+                Event::BookmarkAdd(position), false, enabled);
+        }
+        // In the narrow case the card follows the drawer's animation and clip.
+        menu.drawer = !bookmark_menu_fits_beside(viewport, scale);
+        menu
     }
 
     fn preferences(&mut self, data: &Model<'_>) {
@@ -1111,6 +1174,25 @@ impl Card {
     }
 }
 
+fn bookmark_add_options(selected: Option<usize>, title: Option<&str>, can_add: bool, can_child: bool)
+    -> [(String, BookmarkPosition, bool); 4]
+{
+    let index = selected.unwrap_or(0);
+    let title = title.filter(|_| selected.is_some());
+    let after = title.map_or_else(
+        || tr!("Dopo il segnalibro selezionato", "After the selected bookmark").into(),
+        |title| trf!("Dopo \u{00ab}{title}\u{00bb}", "After \u{201c}{title}\u{201d}"));
+    let child = title.map_or_else(
+        || tr!("Come sottosegnalibro del selezionato", "As a sub-bookmark of the selected bookmark").into(),
+        |title| trf!("Come sottosegnalibro di \u{00ab}{title}\u{00bb}", "As a sub-bookmark of \u{201c}{title}\u{201d}"));
+    [
+        (tr!("All'inizio dell'elenco", "At the beginning").into(), BookmarkPosition::First, can_add),
+        (tr!("Alla fine dell'elenco", "At the end").into(), BookmarkPosition::Last, can_add),
+        (after, BookmarkPosition::After(index), can_add && selected.is_some()),
+        (child, BookmarkPosition::Child(index), can_add && selected.is_some() && can_child),
+    ]
+}
+
 fn favorite_bottom(count: usize) -> i32 {
     393 + count.clamp(1, FAVORITE_ROWS) as i32 * FAVORITE_ROW
 }
@@ -1173,6 +1255,53 @@ pub fn contains(rect: RECT, at: POINT) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bookmark_popup_anchors_beside_drawer_when_wide_and_below_rows_when_narrow() {
+        for (w, h, dpi, expected_rows) in [
+            (1200, 720, 1.0, 7usize), (560, 760, 1.0, 3),
+            (1800, 1080, 1.5, 7), (840, 1140, 1.5, 3),
+        ] {
+            let viewport = RECT { left: 18, top: 42, right: w + 18, bottom: h + 42 };
+            let scale = bookmark_scale(viewport, dpi);
+            let px = |n: i32| (n as f32 * scale).round() as i32;
+            let drawer = RECT { right: viewport.left + px(BOOKMARK_WIDTH), ..viewport };
+            let rows = bookmark_menu_rows(viewport, dpi);
+            assert_eq!(rows, expected_rows);
+            let popup = bookmark_menu_bounds(viewport, drawer, scale, rows);
+            assert!(popup.left >= viewport.left && popup.right <= viewport.right);
+            assert!(popup.top >= viewport.top && popup.bottom <= viewport.bottom);
+            if rows == BOOKMARK_ROWS {
+                assert!(popup.left > drawer.right);
+                assert_eq!(popup.top, drawer.top + px(49));
+            } else {
+                let last_row_bottom = drawer.top + px(BOOKMARK_ROW_TOP + (rows - 1) as i32 * BOOKMARK_ROW_STEP + 43);
+                assert!(popup.top > last_row_bottom);
+                assert!(popup.left > drawer.left && popup.right < drawer.right);
+            }
+            for count in [1, 3, 7, 24] {
+                for selected in 0..count {
+                    let start = bookmark_menu_start(count, 5, Some(selected), rows);
+                    assert!(start <= selected && selected < start + rows);
+                    assert!(start <= count.saturating_sub(rows));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bookmark_popup_disables_relative_positions_without_a_selection() {
+        let none = bookmark_add_options(None, None, true, true);
+        assert!(none[0].2 && none[1].2);
+        assert!(!none[2].2 && !none[3].2);
+        let selected = bookmark_add_options(Some(5), Some("Overture"), true, true);
+        assert_eq!(selected[2].1, BookmarkPosition::After(5));
+        assert_eq!(selected[3].1, BookmarkPosition::Child(5));
+        assert!(selected[2].0.contains("Overture") && selected[3].0.contains("Overture"));
+        assert!(selected[2].2 && selected[3].2);
+        assert!(!bookmark_add_options(Some(5), Some("Overture"), true, false)[3].2);
+        assert!(bookmark_add_options(Some(5), Some("Overture"), false, true).iter().all(|option| !option.2));
+    }
 
     #[test]
     fn a_floating_card_moves_clear_of_the_radial_and_other_panels() {

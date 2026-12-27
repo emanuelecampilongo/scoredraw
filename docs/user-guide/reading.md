@@ -28,7 +28,7 @@ Pinch with two fingers on a touch screen or hold Ctrl while rolling the mouse wh
 
 Open a standalone PDF, then choose **Edit → Edit PDF** (or the **Edit PDF** button in **Go to page**). The familiar thumbnail grid now allows editing. Use the small selection squares for multi-select on touch; Ctrl-click toggles on a mouse, and Shift-click extends a range. Drag the move handle of a selected thumbnail to a new gap. Scroll normally on the rest of the grid.
 
-Use **Add → Blank page** to insert a blank A4 page or **Add → Import from PDF** to import pages from another PDF (all pages are inserted after the last selection, or at the end if none is selected). The imported page names are shown until the new PDF is saved. Select pages, then use **Rotate** to choose 90° left or right, **Duplicate**, or **Delete**; at least one page must remain. Use the Undo and Redo arrow buttons beside the page-editing tools, or press Ctrl+Z and Ctrl+Y. These controls reverse changes in the current page-editing session before you apply them. Ctrl+A selects all pages. **Exit** (×) or Escape leaves the original unchanged. **Apply and save** (Ctrl+S) asks before atomically updating the original and returning to the score.
+Use **Add → Blank page** to insert a blank A4 page or **Add → Import from PDF** to import pages from another PDF (all pages are inserted after the last selection, or at the end if none is selected). The imported page names are shown until the new PDF is saved. Select pages, then use **Rotate** to choose 90° left or right, **Duplicate**, or **Delete**; at least one page must remain. Use the Undo and Redo arrow buttons beside the page-editing tools, or press Ctrl+Z and Ctrl+Y. These controls reverse changes in the current page-editing session before you apply them. Ctrl+A selects all pages. The main menus and document tabs are disabled while editing pages; the window controls remain available. **Exit** (×), Escape or closing the window prompts you to apply and save, discard page changes, or cancel if the page structure has changed. **Apply and save** (Ctrl+S) asks before atomically updating the original and returning to the score.
 
 <img src="images/11-page-organizer.png" width="800" alt="ScoreDraw Edit PDF organizer showing thumbnail selection and page-editing tools">
 
@@ -37,9 +37,9 @@ ScoreDraw keeps annotations, including ordinary PDF annotations, attached to the
 ## Build a small cue map
 
 1. Open the page where the first scene starts and choose **View → Bookmarks**. Use **+ → At the end** to create *Act I*.
-2. Find an entrance in that act. In the bookmark panel select *Act I*, then choose **+ → As a child of the selected bookmark** where available. Name the new bookmark *Entrance* and confirm the page. If selecting *Act I* changed the displayed page, enter the entrance’s PDF page number explicitly.
+2. Find an entrance in that act. In the bookmark panel select *Act I*, then choose **+ → As a sub-bookmark of “Act I”** where available. Name the new bookmark *Entrance* and confirm the page. If selecting *Act I* changed the displayed page, enter the entrance’s PDF page number explicitly.
 3. Use the arrow beside *Act I* to fold or unfold its cues. Select *Entrance* to test the destination.
-4. Use the pencil to rename or retarget a selected bookmark and the bin to remove it. The **+** menu also offers **At the beginning** and, when there is a selection, **After the selected bookmark**. Select **File → Save** when you've finished; a bookmark-only edit is still an unsaved change.
+4. Use the pencil to rename or retarget a selected bookmark and the bin to remove it. The **+** menu keeps the bookmark list visible and also offers **At the beginning** and, when there is a selection, **After “Act I”**. Select **File → Save** when you've finished; a bookmark-only edit is still an unsaved change.
 
 <img src="images/04-bookmarks.png" width="760" alt="ScoreDraw showing a bookmark list with named page destinations">
 

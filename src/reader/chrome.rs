@@ -23,6 +23,10 @@ pub enum Target {
     Close,
 }
 
+pub(super) fn chrome_target_enabled(target: Target, organizer: bool) -> bool {
+    !organizer || !matches!(target, Target::Menu(_))
+}
+
 #[derive(Clone, Copy)]
 pub struct Strip {
     pub rect: RECT,
@@ -109,6 +113,7 @@ impl Strip {
         hover: Option<Target>,
         active: Option<Menu>,
         maximized: bool,
+        menus_disabled: bool,
     ) {
         fill(dc, self.rect, PANEL);
         let rule = RECT {
@@ -118,15 +123,15 @@ impl Strip {
         fill(dc, rule, MENU_BORDER);
         let mut caption_left = 0;
         for (menu, title, bounds) in self.tabs() {
-            let selected = active == Some(menu) || (menu == Menu::Edit && active == Some(Menu::Annotations));
-            if selected || hover == Some(Target::Menu(menu)) {
+            let selected = !menus_disabled && (active == Some(menu) || (menu == Menu::Edit && active == Some(Menu::Annotations)));
+            if selected || !menus_disabled && hover == Some(Target::Menu(menu)) {
                 rounded(dc, bounds, SURFACE, self.px(12));
             }
             text(
                 dc,
                 bounds,
                 title,
-                if selected { ACCENT } else { TEXT },
+                if menus_disabled { DISABLED_TEXT } else if selected { ACCENT } else { TEXT },
                 self.px(14),
             );
             caption_left = bounds.right + self.px(13);
@@ -246,6 +251,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn organizer_disables_menus_but_keeps_all_window_controls() {
+        for target in [Target::Minimize, Target::Maximize, Target::Close] {
+            assert!(chrome_target_enabled(target, true));
+        }
+        for menu in [Menu::File, Menu::Edit, Menu::View, Menu::Tools, Menu::Help, Menu::Documents, Menu::TabContext(0)] {
+            assert!(!chrome_target_enabled(Target::Menu(menu), true));
+            assert!(chrome_target_enabled(Target::Menu(menu), false));
+        }
+    }
+
+    #[test]
     fn custom_window_has_sizing_styles_without_native_caption() {
         assert_eq!(READER_WINDOW_STYLE.0 & WS_CAPTION.0, 0);
         for flag in [WS_THICKFRAME, WS_SYSMENU, WS_MINIMIZEBOX, WS_MAXIMIZEBOX] {
@@ -275,7 +291,7 @@ impl Reader {
         let Some(strip) = Layout::new(hwnd, false).strip else {
             return;
         };
-        let hovering = strip.hit(point);
+        let hovering = strip.hit(point).filter(|target| chrome_target_enabled(*target, self.organizer_open()));
         if self.chrome_hover != hovering {
 
             self.chrome_hover = hovering;
@@ -296,6 +312,7 @@ impl Reader {
                 else {
                     return false;
                 };
+                if !chrome_target_enabled(target, self.organizer_open()) { return true; }
                 self.chrome_press = Some((id, target));
                 true
             }
@@ -324,6 +341,7 @@ impl Reader {
     fn invoke_chrome(&mut self, hwnd: HWND, target: Target) {
         let system = match target {
             Target::Menu(menu) => {
+                if self.organizer_open() { return; }
                 let open = self.chrome_menu == Some(menu)
                     || menu == Menu::Edit && self.chrome_menu == Some(Menu::Annotations);
                 self.chrome_menu = (!open).then_some(menu);
@@ -354,6 +372,7 @@ impl Reader {
     pub(super) fn chrome_card_for(&self, layout: &Layout, menu: Menu) -> Option<overlay::Card> {
         use Command as C;
         use Event as E;
+        if self.organizer_open() { return None; }
         let strip = layout.strip?;
         if menu == Menu::Documents { return self.document_card(layout, strip); }
         if let Menu::TabContext(index) = menu { return self.tab_context_card(layout, strip, index); }

@@ -188,6 +188,13 @@ impl Reader {
                         repaint(hwnd);
                         return true;
                     }
+                    if self.bookmark_add_menu {
+                        // A click outside the popup dismisses it without marking the score.
+                        self.close_bookmark_add_menu();
+                        self.overlay.grab = Some(overlay::Grab::dismiss(id, at));
+                        repaint(hwnd);
+                        return true;
+                    }
                     return false;
                 };
                 if self.chrome_menu.is_some()
@@ -239,6 +246,7 @@ impl Reader {
                             let origin = self.bookmark_scroll_y.unwrap_or(grab.origin.y);
                             let step = (origin - at.y) / layout.px(38).max(1);
                             if step != 0 {
+                                self.close_bookmark_add_menu();
                                 self.scroll_bookmarks(step);
                                 self.bookmark_scroll_y = Some(at.y);
                             }
@@ -295,6 +303,16 @@ impl Reader {
         } else {
             Vec::new()
         };
+        let selected_bookmark = self.overlay.selected_bookmark
+            .and_then(|index| self.bookmarks.as_ref()?.entries.get(index).map(|entry| (index, entry)));
+        let selected_visible = selected_bookmark
+            .and_then(|(selected, _)| indices.iter().position(|&index| index == selected));
+        let (offset, row_count) = if self.bookmark_add_menu {
+            let count = overlay::bookmark_menu_rows(layout.viewport, layout.scale);
+            (overlay::bookmark_menu_start(indices.len(), self.overlay.bookmark_offset, selected_visible, count), count)
+        } else {
+            (self.overlay.bookmark_offset, overlay::BOOKMARK_ROWS)
+        };
         let rows: Vec<_> = self
             .bookmarks
             .as_ref()
@@ -302,8 +320,8 @@ impl Reader {
                 indices
                     .iter()
                     .copied()
-                    .skip(self.overlay.bookmark_offset)
-                    .take(overlay::BOOKMARK_ROWS)
+                    .skip(offset)
+                    .take(row_count)
                     .map(|index| {
                         let entry = &bookmarks.entries[index];
                         overlay::BookmarkRow {
@@ -356,7 +374,8 @@ impl Reader {
                 style: drawer_tool.style(&self.settings),
                 favorites: drawer_tool.favorite_group().map(|tool| self.favorites.styles(tool)),
                 bookmarks: &rows,
-                selected_bookmark: self.overlay.selected_bookmark,
+                selected_bookmark: selected_bookmark.map(|(index, _)| index),
+                selected_bookmark_title: selected_bookmark.map(|(_, entry)| entry.title.as_str()),
                 bookmark_status: &self.bookmark_status,
                 bookmark_add_menu: self.bookmark_add_menu,
                 can_add_bookmark_child: !self.original_export && self.overlay.selected_bookmark
@@ -456,15 +475,37 @@ impl Reader {
             }
             Event::BookmarkSelect(index) => {
                 self.overlay.selected_bookmark = Some(index);
+                self.close_bookmark_add_menu();
                 self.go_to_bookmark(hwnd);
             }
-            Event::BookmarkAddMenu => self.bookmark_add_menu = !self.bookmark_add_menu,
+            Event::BookmarkAddMenu => {
+                if self.bookmark_add_menu {
+                    self.close_bookmark_add_menu();
+                } else if self.bookmarks.is_some() && !self.original_export {
+                    // Reveal an existing selected child if its parent was collapsed,
+                    // while keeping unrelated branches in their previous state.
+                    if let Some((index, bookmarks)) = self.overlay.selected_bookmark.zip(self.bookmarks.as_ref())
+                        && let Some(entry) = bookmarks.entries.get(index)
+                    {
+                        let mut depth = entry.depth;
+                        for (parent, entry) in bookmarks.entries[..index].iter().enumerate().rev() {
+                            if entry.depth < depth {
+                                self.collapsed_bookmarks.remove(&parent);
+                                depth = entry.depth;
+                                if depth == 0 { break; }
+                            }
+                        }
+                    }
+                    self.bookmark_add_menu = true;
+                }
+            }
             Event::BookmarkAdd(_) | Event::BookmarkEdit(_) => {
-                self.bookmark_add_menu = false;
+                self.close_bookmark_add_menu();
                 self.bookmark_edit = Some(event);
                 post(hwnd, EDIT_BOOKMARK);
             }
             Event::BookmarkDelete(index) => {
+                self.close_bookmark_add_menu();
                 if let Some(mut bookmarks) = self.bookmarks.clone()
                     && index < bookmarks.entries.len()
                 {
@@ -473,6 +514,7 @@ impl Reader {
                 }
             }
             Event::BookmarkCollapse(index) => {
+                self.close_bookmark_add_menu();
                 if !self.collapsed_bookmarks.remove(&index) {
                     self.collapsed_bookmarks.insert(index);
                 }
@@ -748,6 +790,7 @@ impl Reader {
 
     pub(super) fn load_bookmarks(&mut self, hwnd: HWND) {
         let Some(source) = self.current_score().and_then(|score| score.source.clone()) else {
+            self.bookmark_add_menu = false;
             self.bookmark_source = None;
             self.bookmark_loading = None;
             self.bookmarks = None;
@@ -762,6 +805,7 @@ impl Reader {
         let Some(store) = self.store.clone() else {
             return;
         };
+        self.bookmark_add_menu = false;
         self.bookmark_source = Some(source.clone());
         self.bookmarks = None;
         self.collapsed_bookmarks.clear();
@@ -798,6 +842,16 @@ impl Reader {
         visible
     }
 
+    fn close_bookmark_add_menu(&mut self) {
+        if !self.bookmark_add_menu { return; }
+        self.bookmark_add_menu = false;
+        let visible = self.visible_bookmarks();
+        let selection = self.overlay.selected_bookmark
+            .and_then(|selected| visible.iter().position(|&index| index == selected));
+        self.overlay.bookmark_offset = overlay::bookmark_menu_start(
+            visible.len(), self.overlay.bookmark_offset, selection, overlay::BOOKMARK_ROWS);
+    }
+
     fn scroll_bookmarks(&mut self, step: i32) {
         let max = self
             .visible_bookmarks()
@@ -813,12 +867,13 @@ impl Reader {
     pub(super) fn bookmark_wheel(&mut self, hwnd: HWND, point: POINT, delta: i32) -> bool {
         if self.overlay.drawer && self.overlay.sheet == Some(Sheet::Bookmarks)
             && self.cards(&Layout::new(hwnd, self.fullscreen.is_some()))
-                .iter().any(|card| card.drawer && inside(card.rect, point))
+                .iter().any(|card| (card.drawer || card.buttons.iter().any(|button| matches!(button.event, Event::BookmarkAdd(_)))) && inside(card.rect, point))
         {
             self.bookmark_wheel_delta += delta;
             let step = self.bookmark_wheel_delta / 60;
             self.bookmark_wheel_delta %= 60;
             if step != 0 {
+                self.close_bookmark_add_menu();
                 self.scroll_bookmarks(-step);
                 repaint(hwnd);
             }
@@ -1090,6 +1145,12 @@ impl Reader {
                     }
                     text_left(dc, RECT { left: control.rect.left + px(11.0), right: card.rect.right - px(60.0), ..control.rect },
                         &control.text, if control.active { ACCENT } else { TEXT }, px(14.0));
+                } else if matches!(control.event, Event::BookmarkAdd(_)) {
+                    if control.enabled {
+                        rounded(dc, control.rect, if hot { blend_color(SURFACE, ACCENT, 15) } else { SURFACE }, px(10.0));
+                    }
+                    text_left(dc, RECT { left: control.rect.left + px(11.0), right: control.rect.right - px(8.0), ..control.rect },
+                        &control.text, if control.enabled { TEXT } else { DISABLED_TEXT }, px(14.0));
                 } else if matches!(control.event, Event::BookmarkCollapse(_)) {
                     if let Some(icon) = control.icon {
                         icons::draw(dc, icon, control.rect, 16.0 * card.scale, if hot { ACCENT } else { MUTED });
@@ -1108,9 +1169,9 @@ impl Reader {
                     rounded(dc, rect, color, px(15.0));
                 } else if let Some(icon) = control.icon {
                     if control.text.is_empty() {
-                        if hot {
-                            rounded(dc, control.rect, blend_color(SURFACE, ACCENT, 15), px(19.0));
-                            icons::draw(dc, icon, control.rect, 20.0 * card.scale, TEXT);
+                        if hot || control.enabled && control.active && matches!(control.event, Event::BookmarkAddMenu) {
+                            rounded(dc, control.rect, blend_color(SURFACE, ACCENT, if control.active { 24 } else { 15 }), px(19.0));
+                            icons::draw(dc, icon, control.rect, 20.0 * card.scale, if control.active { ACCENT } else { TEXT });
                         } else {
                             icon_button(dc, control.rect, icon, control.enabled, card.scale);
                         }
@@ -2016,6 +2077,53 @@ pub(super) fn settings_dialog(hwnd: HWND, state: &RefCell<Reader>) {
 #[cfg(test)]
 mod toast_tests {
     use super::*;
+
+    #[test]
+    #[ignore="manual native UI preview"]
+    fn render_bookmark_menu_preview() {
+        use crate::pdf_edit::BookmarkPosition;
+        let folder = PathBuf::from(std::env::var_os("SCOREDRAW_QA_PREVIEW_DIR").expect("preview folder"));
+        crate::language::apply(crate::language::LanguagePreference::English);
+        let mut bookmarks = Bookmarks::default();
+        for (title, page, position) in [
+            ("Overture", 1, BookmarkPosition::Last),
+            ("First scene", 3, BookmarkPosition::Last),
+            ("Introduction", 5, BookmarkPosition::Child(1)),
+            ("Solo", 9, BookmarkPosition::Child(1)),
+            ("Intermission", 15, BookmarkPosition::Last),
+            ("Finale", 20, BookmarkPosition::Last),
+        ] {
+            bookmarks.insert(position, title.into(), page).unwrap();
+        }
+        let mut reader = Reader {
+            bookmarks: Some(bookmarks),
+            bookmark_status: "6 bookmarks".into(),
+            bookmark_add_menu: true,
+            total: 24,
+            ..Reader::default()
+        };
+        reader.overlay.open(Sheet::Bookmarks);
+        reader.overlay.selected_bookmark = Some(3);
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(55));
+            reader.overlay.tick();
+        }
+        for width in [1000, 460] {
+            let area = RECT { left: 0, top: 0, right: width, bottom: 560 };
+            let layout = Layout { client: area, viewport: area, strip: None, scale: 1.0, dpi: 1.0 };
+            let cards = reader.cards(&layout);
+            let drawer = cards.iter().find(|card| card.buttons.iter().any(|button| button.event == Event::BookmarkAddMenu)).unwrap();
+            let popup = cards.iter().find(|card| card.buttons.iter().any(|button| matches!(button.event, Event::BookmarkAdd(_)))).unwrap();
+            let selected = drawer.buttons.iter().find(|button| button.event == Event::BookmarkSelect(3)).unwrap();
+            assert!(selected.active);
+            assert!(popup.rect.left >= drawer.rect.right || popup.rect.top >= selected.rect.bottom);
+            assert_eq!(popup.buttons.iter().filter(|button| matches!(button.event, Event::BookmarkAdd(_))).count(), 4);
+            crate::reader::render_qa_preview(&folder.join(format!("bookmark-menu-{width}.bmp")), width, 560, |dc| {
+                fill(dc, area, COLORREF(0x00f6f7f8));
+                reader.draw_overlays(dc, &layout, area);
+            });
+        }
+    }
 
     #[test]
     fn short_toasts_have_a_brief_hold_but_long_instructions_remain_readable() {

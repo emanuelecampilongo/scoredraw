@@ -391,6 +391,7 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
                 _ if message.hwnd == hwnd && message.message == browse::ADD => browse::add_dialog(hwnd,&state),
                 _ if message.hwnd == hwnd && message.message == browse::IMPORT => browse::import_dialog(hwnd,&state),
                 _ if message.hwnd == hwnd && message.message == browse::APPLY => browse::apply_dialog(hwnd,&state),
+                _ if message.hwnd == hwnd && message.message == browse::EXIT => browse::exit_dialog(hwnd,&state,message.wParam.0 != 0),
                 _ if message.hwnd == hwnd && message.message == annotations::SAVE => {
                     annotations::save_dialog(hwnd, &state, message.wParam.0 != 0);
                 }
@@ -775,7 +776,7 @@ impl Reader {
                 let (bounds, scale) = self.radial_area(&layout);
                 repaint_rect(hwnd, self.radial.hub(bounds, scale));
             }
-            WM_CLOSE if self.organizer_open() => {if !self.organizer_busy(){self.close_drawer(hwnd);}},
+            WM_CLOSE if self.organizer_open() => self.request_organizer_exit(hwnd, true),
             WM_CLOSE => {
                 let _ = unsafe { PostMessageW(Some(hwnd), drafts::CLOSE, WPARAM(1), LPARAM(0)) };
             }
@@ -842,6 +843,7 @@ impl Reader {
                 self.document_tab_wheel(hwnd, point, delta, msg == WM_MOUSEHWHEEL)
                     || msg == WM_MOUSEWHEEL && self.browse_wheel(hwnd, point, delta)
             } => {}
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL if self.organizer_open() => {},
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL if !self.ink.is_drawing() && self.total > 0 => {
                 let mut point = point_from_mouse(lp);
                 let _ = unsafe { ScreenToClient(hwnd, &mut point) };
@@ -869,6 +871,7 @@ impl Reader {
                 }
             }
             WM_LBUTTONDOWN => self.mouse_down(hwnd, point_from_mouse(lp)),
+            WM_MBUTTONDOWN | WM_MBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP if self.organizer_open() => {},
             WM_MBUTTONDOWN | WM_MBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
                 if self.document_aux_contact(hwnd, msg, point_from_mouse(lp)) => {}
             WM_MBUTTONDOWN if self.view.zoom() > 1.0 && !self.ink.is_drawing() => {
@@ -2712,6 +2715,7 @@ impl Reader {
                 self.chrome_hover,
                 self.chrome_menu,
                 unsafe { IsZoomed(hwnd) }.as_bool(),
+                self.organizer_open(),
             );
             self.draw_documents(dc, strip);
         }

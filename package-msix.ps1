@@ -169,6 +169,12 @@ Copy-Item -LiteralPath $assets -Destination $resourceInput -Recurse
 $config = Join-Path $resourceWork 'priconfig.xml'
 & $MakePri createconfig /cf $config /dq en-US
 if ($LASTEXITCODE -ne 0) { throw "MakePri createconfig failed: $LASTEXITCODE." }
+# This is a single MSIX, not a resource-pack bundle. Retain all scale
+# variants in the main index rather than creating separate resource packs.
+[xml]$priConfig = Get-Content -LiteralPath $config -Raw
+$packaging = $priConfig.SelectSingleNode('/resources/packaging')
+if ($packaging) { [void]$packaging.ParentNode.RemoveChild($packaging) }
+$priConfig.Save($config)
 $pri = Join-Path $stage 'resources.pri'
 & $MakePri new /pr $resourceInput /cf $config /mn (Join-Path $resourceInput 'AppxManifest.xml') /of $pri
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $pri -PathType Leaf)) {

@@ -165,7 +165,13 @@ $resourceWork = "$stage-pri"
 $resourceInput = Join-Path $resourceWork 'input'
 New-Item -ItemType Directory -Path $resourceInput | Out-Null
 Copy-Item -LiteralPath (Join-Path $stage 'AppxManifest.xml') -Destination $resourceInput
-Copy-Item -LiteralPath $assets -Destination $resourceInput -Recurse
+# The desktop shortcut ICO is an ordinary package file, not a PRI resource.
+# Indexing it causes an indirect ms-resource shortcut icon that Windows may
+# render as a blank page, even though the ICO itself is valid.
+$resourceAssets = Join-Path $resourceInput 'Assets'
+New-Item -ItemType Directory -Path $resourceAssets | Out-Null
+Get-ChildItem -LiteralPath $assets -File -Filter '*.png' |
+    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $resourceAssets }
 $config = Join-Path $resourceWork 'priconfig.xml'
 & $MakePri createconfig /cf $config /dq en-US
 if ($LASTEXITCODE -ne 0) { throw "MakePri createconfig failed: $LASTEXITCODE." }
@@ -179,6 +185,23 @@ $pri = Join-Path $stage 'resources.pri'
 & $MakePri new /pr $resourceInput /cf $config /mn (Join-Path $resourceInput 'AppxManifest.xml') /of $pri
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $pri -PathType Leaf)) {
     throw "MakePri resource indexing failed: $LASTEXITCODE."
+}
+
+# Verify the shortcut ICO remains in the payload and absent from the resource
+# index. Retain all app/taskbar and PDF type association PNG candidates.
+$priDump = Join-Path $resourceWork 'pri-dump.xml'
+& $MakePri dump /if $pri /of $priDump /dt detailed
+if ($LASTEXITCODE -ne 0) { throw "MakePri dump failed: $LASTEXITCODE." }
+[xml]$priMap = Get-Content -LiteralPath $priDump -Raw
+if ($priMap.SelectSingleNode('//*[local-name()="NamedResource" and @name="scoredraw.ico"]') -or
+    -not (Test-Path -LiteralPath (Join-Path $assets 'scoredraw.ico') -PathType Leaf)) {
+    throw 'The desktop shortcut ICO must remain in the MSIX payload but not in resources.pri.'
+}
+$shellLogo = $priMap.SelectSingleNode('//*[local-name()="NamedResource" and @name="Square44.png"]')
+$pdfLogo = $priMap.SelectSingleNode('//*[local-name()="NamedResource" and @name="Pdf.png"]')
+if (-not $shellLogo -or @($shellLogo.SelectNodes('Candidate')).Count -ne 43 -or
+    -not $pdfLogo -or @($pdfLogo.SelectNodes('Candidate')).Count -ne 3) {
+    throw 'The Windows app and PDF file icon resource candidates are incomplete.'
 }
 
 $package = Join-Path $output "ScoreDraw-$Version-$architecture.msix"

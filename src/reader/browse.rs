@@ -1,4 +1,5 @@
 use super::*;
+use crate::canvas::TextStyle;
 use std::collections::VecDeque;
 #[path = "organizer.rs"] mod organizer;
 pub(super) use organizer::{IMPORT,APPLY,RESULT,ADD,EXIT,add_dialog,import_dialog,apply_dialog,exit_dialog};
@@ -824,7 +825,7 @@ impl Reader {
             canvas.clip(clip);
             canvas.image(logo, home.logo);
         }
-        text(dc, RECT { top: home.open.top - px(99), bottom: home.open.top - px(41), ..home.left }, "ScoreDraw", TEXT, px(42));
+        draw_text_styled(dc, RECT { top: home.open.top - px(99), bottom: home.open.top - px(41), ..home.left }, "ScoreDraw", TEXT, px(42), true, DT_CENTER, TextStyle::Semibold);
         text(dc, RECT { top: home.open.top - px(44), bottom: home.open.top - px(12), ..home.left },
             tr!("I tuoi spartiti. Il tuo spazio.", "Your scores. Your space."), ACCENT, px(18));
         if !self.status.is_empty() {
@@ -863,8 +864,8 @@ impl Reader {
                 tr!("Nessuna sessione", "No session available"), MUTED, px(12));
         }
         rounded(dc, home.panel, PANEL, px(22));
-        text_left(dc, RECT { left: home.search.left, top: home.panel.top + px(8), bottom: home.search.top, ..home.search },
-            tr!("PDF recenti", "Recent PDFs"), TEXT, px(20));
+        text_left_style(dc, RECT { left: home.search.left, top: home.panel.top + px(8), bottom: home.search.top, ..home.search },
+            tr!("PDF recenti", "Recent PDFs"), TEXT, px(20), TextStyle::Medium);
         rounded(dc, home.search, SURFACE, px(12));
         self.draw_search_fallback(dc, layout, home.search, Mode::Home);
         let hits = self.recent_indices();
@@ -904,7 +905,7 @@ impl Reader {
         let px = |value| layout.px(value);
         let Some(score) = self.scores.get(self.browser.score) else { return };
         if damage.top < grid.list.top {
-            text_left(dc, grid.title, tr!("Vai a pagina", "Go to page"), TEXT, px(23));
+            text_left_style(dc, grid.title, tr!("Vai a pagina", "Go to page"), TEXT, px(23), TextStyle::Medium);
             rounded(dc, grid.search, SURFACE, px(14));
             self.draw_search_fallback(dc, layout, grid.search, Mode::Pages);
             icons::draw(dc, Glyph::Search, RECT { right: grid.search.left + px(31), ..grid.search },

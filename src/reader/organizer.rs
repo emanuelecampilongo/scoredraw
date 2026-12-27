@@ -1,4 +1,5 @@
 use super::*;
+use crate::canvas::TextStyle;
 use std::{collections::HashSet,path::Path};
 use crate::pdf_edit::page_structure::{self,Origin,Plan};
 
@@ -331,7 +332,7 @@ impl Reader {
     pub(super) fn draw_organizer(&self,dc:HDC,layout:&Layout,damage:RECT){
         let Some(org)=&self.browser.organizer else{return};let a=OrganizerLayout::new(layout);let grid=a.grid;let px=|n|layout.px(n);
         if damage.top<grid.list.top{
-            text_left(dc,a.title,tr!("Organizza pagine","Organize pages"),TEXT,px(23));
+            text_left_style(dc,a.title,tr!("Organizza pagine","Organize pages"),TEXT,px(23),TextStyle::Medium);
             for (action,bounds) in &a.buttons{
                 let enabled=controls_enabled(org,*action);
                 let primary=*action==Action::Apply&&org.plan.changed()&&enabled;
@@ -350,7 +351,7 @@ impl Reader {
                 if *action==Action::Rotate{icons::draw(dc,Glyph::ChevronDown,RECT{left:bounds.right-px(22),..*bounds},px(14)as f32,color);}
             }
             if let Some(divider)=a.history_divider {fill(dc,divider,MENU_BORDER);}
-            text_left(dc,a.hint,tr!("Applica le modifiche o esci per tornare alla lettura.","Apply changes or exit to return to reading."),ACCENT,px(12));
+            text_left_style(dc,a.hint,tr!("Applica le modifiche o esci per tornare alla lettura.","Apply changes or exit to return to reading."),ACCENT,px(12),TextStyle::Italic);
             let name=org.source.path.file_stem().unwrap_or_default().to_string_lossy();
             let count=org.plan.pages.len();let selected=org.plan.selected.len();
             if org.job.is_some(){

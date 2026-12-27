@@ -7,6 +7,22 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 
 pub(crate) mod native;
 
+/// Shared typography roles, interpreted identically by GDI and DirectWrite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum TextStyle {
+    #[default]
+    Regular,
+    Medium,
+    Semibold,
+    Italic,
+}
+impl TextStyle {
+    pub(crate) fn weight(self) -> i32 {
+        match self { Self::Regular | Self::Italic => 400, Self::Medium => 500, Self::Semibold => 600 }
+    }
+    pub(crate) fn italic(self) -> bool { self == Self::Italic }
+}
+
 pub struct Startup(usize);
 
 impl Startup {

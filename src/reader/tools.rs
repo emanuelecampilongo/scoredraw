@@ -1008,20 +1008,14 @@ impl Reader {
     }
 
     pub(super) fn notify(&mut self, hwnd: HWND, message: String) {
-        let hold = toast_hold_ms(&message);
-        self.notify_for(hwnd, message, hold);
-    }
-
-    pub(super) fn notify_for(&mut self, hwnd: HWND, message: String, milliseconds: u32) {
         let now = Instant::now();
-        let duration = Duration::from_millis(milliseconds.into());
         if let Some(toast) = self.toast.as_mut().filter(|toast| toast.opacity(now) > 0) {
             if toast.interrupted.is_none() {
                 toast.interrupted = Some((now, toast.opacity(now)));
             }
-            toast.queued = Some((message, duration));
+            toast.queued = Some(message);
         } else {
-            self.toast = Some(Toast::new(message, duration, now));
+            self.toast = Some(Toast::new(message, now));
         }
         let _ = unsafe { SetTimer(Some(hwnd), TOAST_TIMER, 16, None) };
         self.repaint_toast(hwnd);
@@ -1036,7 +1030,7 @@ impl Reader {
                 self.repaint_toast(hwnd);
                 return;
             }
-            next = toast.queued.take().map(|(message, duration)| Toast::new(message, duration, now));
+            next = toast.queued.take().map(|message| Toast::new(message, now));
         }
         self.toast = next;
         if self.toast.is_some() {
@@ -1177,9 +1171,11 @@ impl Reader {
                         }
                     } else {
                         let current_document = control.active && matches!(control.event, Event::SelectDocument(_));
-                        let foreground = if current_document { BACKGROUND } else if control.enabled { TEXT } else { MUTED };
+                        let foreground = if current_document { ACCENT } else if control.enabled { TEXT } else { MUTED };
                         if current_document {
-                            rounded(dc, control.rect, if hot { blend_color(ACCENT, TEXT, 25) } else { ACCENT }, px(16.0));
+                            rounded(dc, control.rect, blend_color(SURFACE, ACCENT, if hot { 30 } else { 18 }), px(16.0));
+                            rounded(dc, RECT { left: control.rect.left + px(4.0), right: control.rect.left + px(7.0),
+                                top: control.rect.top + px(7.0), bottom: control.rect.bottom - px(7.0) }, ACCENT, px(3.0));
                             icons::draw(dc, Glyph::Check, RECT { left: control.rect.right - px(32.0),
                                 right: control.rect.right - px(8.0), ..control.rect }, 16.0 * card.scale, foreground);
                         } else if control.enabled {
@@ -1205,13 +1201,22 @@ impl Reader {
                     }
                 } else if !control.enabled {
                     text(dc, control.rect, &control.text, DISABLED_TEXT, px(14.0));
-                } else if hot {
-                    let (fill, ink) = if control.active { (blend_color(ACCENT, TEXT, 25), BACKGROUND) }
-                        else { (blend_color(SURFACE, ACCENT, 15), TEXT) };
-                    rounded(dc, control.rect, fill, px(19.0));
-                    text(dc, control.rect, &control.text, ink, px(14.0));
                 } else {
-                    button(dc, control.rect, &control.text, control.active, card.scale);
+                    // A filled green button is a primary action, not an ordinary active selection.
+                    let primary=control.active && overlay_primary_action(control.event);
+                    let selected=control.active && !primary;
+                    if selected {
+                        rounded(dc, control.rect, blend_color(SURFACE,ACCENT,if hot { 30 } else { 18 }), px(19.0));
+                        rounded(dc, RECT { left:control.rect.left+px(5.0), right:control.rect.left+px(8.0),
+                            top:control.rect.top+px(7.0), bottom:control.rect.bottom-px(7.0) }, ACCENT,px(3.0));
+                        text(dc,control.rect,&control.text,ACCENT,px(14.0));
+                    } else if hot {
+                        let (fill,ink)=if primary {(blend_color(ACCENT,TEXT,25),BACKGROUND)} else {(blend_color(SURFACE,ACCENT,15),TEXT)};
+                        rounded(dc,control.rect,fill,px(19.0));
+                        text(dc,control.rect,&control.text,ink,px(14.0));
+                    } else {
+                        button(dc,control.rect,&control.text,primary,card.scale);
+                    }
                 }
                 });
             }
@@ -1224,12 +1229,13 @@ impl Reader {
                 } else {
                     card.rect
                 };
-                with_clip(dc, clip, || text(
+                with_clip(dc, clip, || text_style(
                     dc,
                     label.rect,
                     &label.text,
                     if label.dark { BACKGROUND } else if label.muted { MUTED } else { TEXT },
                     px(label.size as f32),
+                    label.style,
                 ));
             }
             with_clip(dc, card.favorite_clip.unwrap_or(card.rect), || for (rect, style) in card.strokes {
@@ -1272,11 +1278,14 @@ impl Reader {
     }
 }
 
-// Short status messages disappear quickly; longer instructions keep enough
-// reading time. Explicit notify_for callers retain their chosen durations.
-fn toast_hold_ms(message: &str) -> u32 {
-    (950u32.saturating_add((message.chars().count().min(250) as u32) * 28)).clamp(1800, 6500)
+// Explicit semantic roles for overlay controls: only a start/open action can
+// receive a full primary fill. Active controls and favorites are selections.
+fn overlay_primary_action(event: Event) -> bool {
+    matches!(event, Event::AudioToggle(_) | Event::OpenStore)
 }
+
+// Every normal toast has one three-second lifetime, including fades.
+const TOAST_HOLD: Duration = Duration::from_millis(2560);
 const TOAST_FADE_IN: Duration = Duration::from_millis(180);
 const TOAST_FADE_OUT: Duration = Duration::from_millis(260);
 const TOAST_REPLACE: Duration = Duration::from_millis(140);
@@ -1284,14 +1293,13 @@ const TOAST_REPLACE: Duration = Duration::from_millis(140);
 pub(super) struct Toast {
     message: String,
     started: Instant,
-    hold: Duration,
     interrupted: Option<(Instant, u8)>,
-    queued: Option<(String, Duration)>,
+    queued: Option<String>,
 }
 
 impl Toast {
-    fn new(message: String, hold: Duration, started: Instant) -> Self {
-        Self { message, started, hold, interrupted: None, queued: None }
+    fn new(message: String, started: Instant) -> Self {
+        Self { message, started, interrupted: None, queued: None }
     }
 
     fn opacity(&self, now: Instant) -> u8 {
@@ -1305,7 +1313,7 @@ impl Toast {
         } else if elapsed < TOAST_FADE_IN {
             255.0 * ease(elapsed, TOAST_FADE_IN)
         } else {
-            255.0 * (1.0 - ease(elapsed.saturating_sub(TOAST_FADE_IN + self.hold), TOAST_FADE_OUT))
+            255.0 * (1.0 - ease(elapsed.saturating_sub(TOAST_FADE_IN + TOAST_HOLD), TOAST_FADE_OUT))
         };
         opacity.round() as u8
     }
@@ -1315,7 +1323,7 @@ impl Toast {
             return (now.saturating_duration_since(at) < TOAST_REPLACE).then_some(16);
         }
         let elapsed = now.saturating_duration_since(self.started);
-        let fade_out = TOAST_FADE_IN + self.hold;
+        let fade_out = TOAST_FADE_IN + TOAST_HOLD;
         if elapsed < TOAST_FADE_IN { Some(16) }
         else if elapsed < fade_out { Some((fade_out - elapsed).as_millis().max(1) as u32) }
         else if elapsed < fade_out + TOAST_FADE_OUT { Some(16) }
@@ -1586,7 +1594,7 @@ pub(super) fn show_about(owner: HWND) {
     }
     let version = format!("{} {}", tr!("Versione", "Version"), startup::version_label().trim_start_matches('v'));
     let controls = [
-        Control::label(101, [16, 14, 150, 13], "ScoreDraw"),
+        Control::heading(101, [16, 14, 150, 13], "ScoreDraw"),
         VERSION_FIELD.control(&version, ES_READONLY as u32),
         Control::button(ABOUT_COPY_VERSION, [124, 29, 22, 20], tr!("Copia numero di versione", "Copy version number")),
         Control::button(ABOUT_APP_SITE, [172, 14, 31, 25], tr!("Sito di ScoreDraw", "ScoreDraw website")),
@@ -2126,25 +2134,37 @@ mod toast_tests {
     }
 
     #[test]
-    fn short_toasts_have_a_brief_hold_but_long_instructions_remain_readable() {
-        assert_eq!(toast_hold_ms("Chiusura delle bozze."), 1800);
-        assert_eq!(toast_hold_ms("Discarding drafts."), 1800);
-        assert!(toast_hold_ms("A longer explanation requiring the reader to see the details.") > 1800);
-        assert_eq!(toast_hold_ms(&"long ".repeat(100)), 6500);
+    fn overlay_primary_fill_is_reserved_for_main_actions() {
+        assert!(overlay_primary_action(Event::AudioToggle(0)));
+        assert!(overlay_primary_action(Event::OpenStore));
+        assert!(!overlay_primary_action(Event::ToggleZoom));
+        assert!(!overlay_primary_action(Event::LoadFavorite(0)));
+        assert!(!overlay_primary_action(Event::Language(crate::language::LanguagePreference::English)));
+    }
+
+    #[test]
+    fn every_toast_has_the_same_three_second_lifetime() {
+        assert_eq!(TOAST_FADE_IN + TOAST_HOLD + TOAST_FADE_OUT, Duration::from_secs(3));
+        let now=Instant::now();
+        for message in ["Saved".to_owned(), "long message ".repeat(100)] {
+            let toast=Toast::new(message, now);
+            assert_eq!(toast.next_tick(now+Duration::from_millis(180)),Some(2560));
+            assert_eq!(toast.next_tick(now+Duration::from_millis(3000)),None);
+        }
     }
 
     #[test]
     fn toast_fades_in_holds_fades_out_and_fades_before_replacement() {
         let now = Instant::now();
-        let mut toast = Toast::new("Saved".into(), Duration::from_secs(2), now);
+        let mut toast = Toast::new("Saved".into(), now);
         let at = |ms| now + Duration::from_millis(ms);
         assert_eq!(toast.opacity(now), 0);
         assert_eq!(toast.opacity(at(90)), 128);
         assert_eq!(toast.opacity(at(180)), 255);
-        assert_eq!(toast.next_tick(at(180)), Some(2000));
-        assert_eq!(toast.opacity(at(2310)), 128);
-        assert_eq!(toast.opacity(at(2440)), 0);
-        assert_eq!(toast.next_tick(at(2440)), None);
+        assert_eq!(toast.next_tick(at(180)), Some(2560));
+        assert_eq!(toast.opacity(at(2870)), 128);
+        assert_eq!(toast.opacity(at(3000)), 0);
+        assert_eq!(toast.next_tick(at(3000)), None);
         toast.interrupted = Some((at(90), toast.opacity(at(90))));
         assert_eq!(toast.opacity(at(160)), 64);
         assert_eq!(toast.opacity(at(230)), 0);

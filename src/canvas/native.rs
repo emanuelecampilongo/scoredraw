@@ -1,4 +1,4 @@
-use super::{Path, argb};
+use super::{Path, TextStyle, argb};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use windows::Win32::{
     Foundation::{COLORREF, RECT},
@@ -35,7 +35,7 @@ pub(crate) struct Context {
     brush: ID2D1SolidColorBrush,
     stroke: ID2D1StrokeStyle,
     layer: ID2D1Layer,
-    formats: RefCell<HashMap<(i32, bool), IDWriteTextFormat>>,
+    formats: RefCell<HashMap<(i32, bool, TextStyle), IDWriteTextFormat>>,
     shadow_brushes: RefCell<HashMap<u8, ID2D1RadialGradientBrush>>,
 }
 
@@ -241,21 +241,21 @@ impl Context {
         }
     }
 
-    fn format(&self, size: i32, centered: bool) -> Result<IDWriteTextFormat> {
+    fn format(&self, size: i32, centered: bool, style: TextStyle) -> Result<IDWriteTextFormat> {
         let mut formats = self.formats.borrow_mut();
-        if let Some(format) = formats.get(&(size, centered)) {
+        if let Some(format) = formats.get(&(size, centered, style)) {
             return Ok(format.clone());
         }
         unsafe {
             let format = self.write.CreateTextFormat(w!("Segoe UI"), None::<&IDWriteFontCollection>,
-                DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                DWRITE_FONT_WEIGHT(style.weight()), if style.italic() { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL }, DWRITE_FONT_STRETCH_NORMAL,
                 size as f32, w!("en-US"))?;
             format.SetTextAlignment(if centered { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING })?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             let ellipsis = self.write.CreateEllipsisTrimmingSign(&format)?;
             format.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &ellipsis)?;
-            formats.insert((size, centered), format.clone());
+            formats.insert((size, centered, style), format.clone());
             Ok(format)
         }
     }
@@ -263,7 +263,7 @@ impl Context {
     pub(crate) fn text_width(&self, label: &str, size: i32) -> Option<i32> {
         if label.is_empty() { return Some(0); }
         let label: Vec<u16> = label.encode_utf16().collect();
-        let format = self.format(size, true).ok()?;
+        let format = self.format(size, true, TextStyle::Regular).ok()?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         unsafe {
             let layout = self.write.CreateTextLayout(&label, &format, 16_384.0, size as f32 * 2.0).ok()?;
@@ -272,13 +272,13 @@ impl Context {
         Some(metrics.widthIncludingTrailingWhitespace.ceil() as i32)
     }
 
-    pub(crate) fn text(&self, bounds: RECT, label: &str, tint: COLORREF, mut size: i32, fit: bool, centered: bool) {
+    pub(crate) fn text(&self, bounds: RECT, label: &str, tint: COLORREF, mut size: i32, fit: bool, centered: bool, style: TextStyle) {
         let width = (bounds.right - bounds.left) as f32;
         let height = (bounds.bottom - bounds.top) as f32;
         if width <= 0.0 || height <= 0.0 { return; }
         let label: Vec<u16> = label.encode_utf16().collect();
         unsafe {
-            if fit && let Ok(format) = self.format(size, centered)
+            if fit && let Ok(format) = self.format(size, centered, style)
                 && let Ok(layout) = self.write.CreateTextLayout(&label, &format, 8192.0, height)
             {
                 let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -286,7 +286,7 @@ impl Context {
                     size = (size as f32 * width / metrics.width).floor().max(1.0) as i32;
                 }
             }
-            if let Ok(format) = self.format(size, centered) {
+            if let Ok(format) = self.format(size, centered, style) {
                 self.brush.SetColor(&color(argb(tint, 255)));
                 self.target.DrawText(&label, &format, &rect(bounds), &self.brush,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -377,7 +377,13 @@ mod tests {
             path.line((48.0, 16.0), (68.0, 16.0));
             context.path(&path, 0xff00ff00, Some(4.0));
             let text_bounds = RECT { left: 84, top: 0, right: 144, bottom: 45 };
-            context.text(text_bounds, "Text", COLORREF(0xffffff), 18, false, true);
+            context.text(text_bounds, "Text", COLORREF(0xffffff), 18, false, true, TextStyle::Regular);
+            for style in [TextStyle::Regular, TextStyle::Medium, TextStyle::Semibold, TextStyle::Italic] {
+                let format=context.format(18,true,style).unwrap();
+                assert_eq!(format.GetFontWeight(),DWRITE_FONT_WEIGHT(style.weight()));
+                assert_eq!(format.GetFontStyle(),if style.italic(){DWRITE_FONT_STYLE_ITALIC}else{DWRITE_FONT_STYLE_NORMAL});
+            }
+            assert_eq!(context.formats.borrow().len(),4);
             target.EndDraw(None, None).unwrap();
             assert!((120..=136).contains(&(GetPixel(buffer.dc, 16, 16).0 & 255)));
             assert!(GetPixel(buffer.dc, 56, 16).0 & 0xff00 > 0);

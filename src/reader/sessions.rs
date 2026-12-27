@@ -1,4 +1,5 @@
 use super::*;
+use crate::canvas::TextStyle;
 use crate::data;
 use std::borrow::Cow;
 
@@ -230,12 +231,12 @@ fn trash_disc(target: RECT, heat: f32) -> RECT {
     }
 }
 
-fn drag_chip_colors(background: COLORREF, ink: COLORREF, active: bool, heat: f32) -> (COLORREF, COLORREF, COLORREF) {
+fn drag_chip_colors(background: COLORREF, ink: COLORREF, _active: bool, heat: f32) -> (COLORREF, COLORREF, COLORREF) {
     let fill = blend_tab_color(background, TRASH_TAB_GRAY, heat);
     let border = blend_tab_color(ACCENT, TRASH_TAB_EDGE, heat);
-    let ink = if active || heat == 0.0 { ink } else {
-        // Keep the glyph, label and dirty marker readable while an inactive
-        // chip goes from a dark panel to the same light gray as an active one.
+    let ink = if heat == 0.0 { ink } else {
+        // Both active and inactive chips now start from a dark panel. Keep
+        // their glyph, label and dirty marker readable as the trash fill lightens.
         let linear = |shift| {
             let channel = ((fill.0 >> shift) & 255u32) as f32 / 255.0;
             if channel <= 0.04045 { channel / 12.92 }
@@ -888,7 +889,7 @@ impl Reader {
         let background = if disabled {
             if active { SURFACE } else { PANEL }
         } else if active {
-            if hovered { blend_tab_color(ACCENT, SURFACE, 0.21) } else { ACCENT }
+            blend_tab_color(PANEL, ACCENT, if hovered { 0.22 } else { 0.15 })
         } else if preview {
             PANEL
         } else if hovered {
@@ -896,7 +897,7 @@ impl Reader {
         } else {
             BACKGROUND
         };
-        let color = if disabled { DISABLED_TEXT } else if active { BACKGROUND } else { ACCENT };
+        let color = if disabled { DISABLED_TEXT } else if active { ACCENT } else { TEXT };
         let (background, border, color) = drop_heat.map_or((background, ACCENT, color),
             |heat| drag_chip_colors(background, color, active, heat));
         if preview {
@@ -907,6 +908,11 @@ impl Reader {
             RECT { left: body.left + 1, right: body.right - 1, top: body.top + 1, bottom: body.bottom - 1 }
         } else { body };
         rounded(dc, body, background, px(9));
+        if active && !disabled && !preview {
+            let marker = RECT { left: body.left + px(7), right: body.right - px(7),
+                top: body.bottom - px(3).max(1), bottom: body.bottom - px(1).max(1) };
+            rounded(dc, marker, ACCENT, px(2).max(1));
+        }
         let glyph = if self.workspace.tabs[index].concert { Glyph::List } else { Glyph::FileText };
         icons::draw(dc, glyph, RECT { left: body.left + px(5), right: body.left + px(24), ..body }, px(13) as f32, color);
         let dirty = self.tab_is_dirty(index);
@@ -1041,7 +1047,7 @@ impl Reader {
                     // Draw beside the leading glyph so ellipsized titles never hide the dot.
                     card.labels.push(overlay::Label {
                         rect: RECT { left: button.rect.left + px(34), right: button.rect.left + px(45), ..button.rect },
-                        text: "•".into(), size: 15, muted: false, dark: button.active,
+                        text: "•".into(), size: 15, muted: false, dark: false, style: TextStyle::Regular,
                     });
                 }
             }
@@ -1297,6 +1303,8 @@ mod tests {
         assert_eq!(drag_chip_colors(ACCENT, BACKGROUND, true, 0.0), (ACCENT, ACCENT, BACKGROUND));
         assert_eq!(drag_chip_colors(PANEL, ACCENT, false, 0.0), (PANEL, ACCENT, ACCENT));
         assert_eq!(drag_chip_colors(ACCENT, BACKGROUND, true, 1.0).0, TRASH_TAB_GRAY);
+        assert_eq!(drag_chip_colors(blend_tab_color(PANEL, ACCENT, 0.15), ACCENT, true, 1.0),
+            (TRASH_TAB_GRAY, TRASH_TAB_EDGE, COLORREF(0)));
         assert_eq!(drag_chip_colors(PANEL, ACCENT, false, 1.0), (TRASH_TAB_GRAY, TRASH_TAB_EDGE, COLORREF(0)));
     }
 

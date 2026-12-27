@@ -1,7 +1,8 @@
+use crate::canvas::TextStyle;
 use crate::data::{ScoreEntry, Setlist, Store};
 use crate::dialog::{self, Control, LIST};
 use crate::icons::{self, Glyph};
-use crate::reader::{ACCENT, ALERT, BACKGROUND, MUTED, PANEL, SURFACE, TEXT, Surface, fill, inside, point_from_mouse, rounded, text, text_left};
+use crate::reader::{ACCENT, ALERT, BACKGROUND, MUTED, PANEL, SURFACE, TEXT, Surface, fill, inside, point_from_mouse, rounded, text_style, text_left};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -66,18 +67,18 @@ pub fn show(owner: HWND, store: &Store, lists: Vec<Setlist>, open: Vec<String>, 
             | LBS_HASSTRINGS as u32,
     };
     let controls = [
-        Control::label(200, [15, 18, 57, 13], tr!("Scalette", "Setlists")),
+        Control::heading(200, [15, 18, 57, 13], tr!("Scalette", "Setlists")),
         Control::button(CREATE, [74, 12, 17, 22], tr!("Nuova scaletta", "New setlist")),
         Control::button(RENAME, [93, 12, 17, 22], tr!("Rinomina", "Rename")),
         Control::button(DELETE, [112, 12, 17, 22], tr!("Elimina scaletta", "Delete setlist")),
         list(LISTS, [16, 41, 111, 159]),
-        Control::label(201, [141, 18, 52, 13], tr!("Brani", "Pieces")),
+        Control::heading(201, [141, 18, 52, 13], tr!("Brani", "Pieces")),
         Control::button(ADD_PLACEHOLDER, [210, 12, 104, 22], tr!("Segnaposto +", "Placeholder +")),
         Control::button(ADD_PDFS, [318, 12, 96, 22], tr!("Aggiungi PDF", "Add PDFs")),
         list(SCORES, [141, 41, 269, 159]),
-        Control::label(STATUS, [14, 217, 245, 17], ""),
-        Control::button(CANCEL, [268, 212, 57, 25], tr!("Chiudi", "Close")),
-        Control::button(PLAY, [331, 212, 83, 25], tr!("Apri scaletta", "Open setlist")),
+        Control::button(PLAY, [12, 212, 83, 25], tr!("Apri scaletta", "Open setlist")),
+        Control::label(STATUS, [104, 217, 243, 17], ""),
+        Control::button(CANCEL, [357, 212, 57, 25], tr!("Chiudi", "Close")),
     ];
     dialog::show(
         owner,
@@ -466,7 +467,8 @@ impl Library {
             let rect = dialog::area(hwnd, frame);
             rounded(dc, rect, PANEL, px(22));
             if let Some(label) = empty {
-                text(dc, rect, label, MUTED, px(14));
+                text_style(dc, rect, label, MUTED, px(14),
+                    if frame == SCORES_PANEL { TextStyle::Italic } else { TextStyle::Regular });
             }
         }
         let divider = dialog::area(hwnd, [12, 208, 402, 1]);

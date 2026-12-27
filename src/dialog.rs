@@ -21,6 +21,10 @@ pub const BUTTON: u16 = 0x0080;
 pub const EDIT: u16 = 0x0081;
 pub const LABEL: u16 = 0x0082;
 pub const LIST: u16 = 0x0083;
+// Template-only roles for native static labels; strip both before Win32 sees the child style.
+const LABEL_HEADING: u32 = 0x8000_0000;
+const LABEL_NOTE: u32 = 0x4000_0000;
+const LABEL_ROLE_MASK: u32 = LABEL_HEADING | LABEL_NOTE;
 const FEEDBACK_ADDRESS_ID: u16 = 153;
 const FEEDBACK_COPY: u16 = 151;
 pub(crate) const ABOUT_APP_SITE: u16 = 221;
@@ -53,6 +57,18 @@ impl<'a> Control<'a> {
         }
     }
 
+    pub fn heading(id: u16, rect: [u16; 4], title: &'a str) -> Self {
+        let mut label = Self::label(id, rect, title);
+        label.style |= LABEL_HEADING;
+        label
+    }
+
+    pub fn note(id: u16, rect: [u16; 4], title: &'a str) -> Self {
+        let mut label = Self::label(id, rect, title);
+        label.style |= LABEL_NOTE;
+        label
+    }
+
     pub fn button(id: u16, rect: [u16; 4], title: &'a str) -> Self {
         Self {
             id,
@@ -60,6 +76,38 @@ impl<'a> Control<'a> {
             rect,
             title,
             style: WS_TABSTOP.0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DialogFonts(RefCell<Vec<HFONT>>);
+
+impl Drop for DialogFonts {
+    fn drop(&mut self) {
+        // DialogBox has returned, including destruction of all children that use these fonts.
+        for font in self.0.get_mut().drain(..) {
+            let _ = unsafe { DeleteObject(font.into()) };
+        }
+    }
+}
+
+fn style_label_font(label: HWND, role: u32, owned: &DialogFonts) {
+    if !matches!(role, LABEL_HEADING | LABEL_NOTE) { return; }
+    unsafe {
+        let inherited = HFONT(SendMessageW(label, WM_GETFONT, None, None).0 as _);
+        if inherited.is_invalid() { return; }
+        let mut metrics = LOGFONTW::default();
+        if GetObjectW(inherited.into(), size_of::<LOGFONTW>() as i32, Some((&raw mut metrics).cast())) == 0 {
+            return;
+        }
+        // Keep the native dialog font metrics, DPI, charset and face exactly as inherited.
+        metrics.lfWeight = if role == LABEL_HEADING { 500 } else { 400 };
+        metrics.lfItalic = u8::from(role == LABEL_NOTE);
+        let font = CreateFontIndirectW(&metrics);
+        if !font.is_invalid() {
+            owned.0.borrow_mut().push(font);
+            let _ = SendMessageW(label, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(0)));
         }
     }
 }
@@ -95,7 +143,8 @@ pub fn show(
         } else {
             control.style
         };
-        dword(&mut words, (WS_CHILD | WS_VISIBLE).0 | styled);
+        let native_style = if control.class == LABEL { styled & !LABEL_ROLE_MASK } else { styled };
+        dword(&mut words, (WS_CHILD | WS_VISIBLE).0 | native_style);
         dword(&mut words, 0);
         words.extend_from_slice(&control.rect);
         words.extend_from_slice(&[control.id, 0xffff, control.class]);
@@ -107,7 +156,8 @@ pub fn show(
         .map(|pair| u32::from(pair[0]) | (u32::from(pair.get(1).copied().unwrap_or(0)) << 16))
         .collect();
     let module = unsafe { GetModuleHandleW(None)? };
-    let init = (callback, data, controls);
+    let fonts = DialogFonts::default();
+    let init = (callback, data, controls, &fonts);
     let result = unsafe {
         DialogBoxIndirectParamW(
             Some(HINSTANCE(module.0)),
@@ -209,7 +259,7 @@ pub(crate) fn dark_title(hwnd: HWND) {
 unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARAM) -> isize {
     let key = hwnd.0 as isize;
     if msg == WM_INITDIALOG {
-        let (callback, payload, controls) = unsafe { *(lp.0 as *const (DLGPROC, LPARAM, &[Control<'_>])) };
+        let (callback, payload, controls, fonts) = unsafe { *(lp.0 as *const (DLGPROC, LPARAM, &[Control<'_>], &DialogFonts)) };
         DIALOGS.with(|dialogs| {
             dialogs.borrow_mut().insert(key, callback);
         });
@@ -217,6 +267,11 @@ unsafe extern "system" fn themed(hwnd: HWND, msg: u32, wp: WPARAM, mut lp: LPARA
         apply_dark_titlebar(hwnd);
         unsafe {
             for control in controls {
+                if control.class == LABEL && control.style & LABEL_ROLE_MASK != 0
+                    && let Ok(label) = GetDlgItem(Some(hwnd), i32::from(control.id))
+                {
+                    style_label_font(label, control.style & LABEL_ROLE_MASK, fonts);
+                }
                 let kind = control.style & 15;
                 if control.class == BUTTON
                     && (kind <= BS_DEFPUSHBUTTON as u32 || kind == BS_OWNERDRAW as u32)
@@ -355,12 +410,20 @@ const FOOTER_HEIGHT: u16 = 26;
 const FOOTER_BOTTOM: u16 = 12;
 
 fn footer<'a, const N: usize>(width: u16, y: u16, actions: [(u16, u16, &'a str); N]) -> [Control<'a>; N] {
-    let total = actions.iter().map(|(_, width, _)| *width).sum::<u16>() + FOOTER_GAP * N.saturating_sub(1) as u16;
-    let mut x = width - FOOTER_MARGIN - total;
+    // Keep consecutive actions on the left; reserve the far right for
+    // dismissal, including "Not now" / "No, thanks" variants of Cancel.
+    let mut x = FOOTER_MARGIN;
     std::array::from_fn(|i| {
-        let (id, width, title) = actions[i];
-        let button = Control::button(id, [x, y, width, FOOTER_HEIGHT], title);
-        x += width + FOOTER_GAP;
+        let (id, button_width, title) = actions[i];
+        let left = if id == 2 && i + 1 == N {
+            let right_aligned = width - FOOTER_MARGIN - button_width;
+            debug_assert!(right_aligned >= x, "footer actions overlap");
+            right_aligned
+        } else {
+            x
+        };
+        let button = Control::button(id, [left, y, button_width, FOOTER_HEIGHT], title);
+        x = left + button_width + FOOTER_GAP;
         button
     })
 }
@@ -527,15 +590,15 @@ pub fn confirm_setlist_delete(owner: HWND, name: &str) -> Result<bool> {
     );
     let controls = [
         Control::label(100, [14, 12, 245, 37], &message),
-        Control::button(1, [99, 51, 73, FOOTER_HEIGHT], tr!("Annulla", "Cancel")),
-        Control::button(3, [178, 51, 81, FOOTER_HEIGHT], tr!("Elimina scaletta", "Delete setlist")),
+        Control::button(2, [186, 51, 73, FOOTER_HEIGHT], tr!("Annulla", "Cancel")),
+        Control::button(3, [14, 51, 81, FOOTER_HEIGHT], tr!("Elimina scaletta", "Delete setlist")),
     ];
     show(
         owner,
         tr!("Elimina scaletta", "Delete setlist"),
         [273, footer_dialog_height(51)],
         &controls,
-        Some(choice_proc),
+        Some(safe_structure_proc),
         LPARAM(0),
     )
     .map(|choice| choice == 3)
@@ -552,7 +615,7 @@ pub fn notice(owner: HWND, title: &str, message: &str) -> Result<()> {
     };
     let controls = [
         Control::label(100, [14, 12, 254, body_height], message),
-        Control::button(1, [193, 18 + body_height, 75, FOOTER_HEIGHT], "OK"),
+        Control::button(1, [14, 18 + body_height, 75, FOOTER_HEIGHT], "OK"),
     ];
     show(
         owner,
@@ -726,7 +789,7 @@ pub fn placeholder_fields(owner: HWND, title: &str, note: &str, edit: bool) -> R
         BOOKMARK_TITLE.control(title, 0),
         Control::label(201, [14, 68, 259, 14], tr!("Testo o durata (facoltativo)", "Text or duration (optional)")),
         PLACEHOLDER_NOTE.control(note, 0),
-        Control::button(1, [123, 123, 72, FOOTER_HEIGHT], tr!("Salva", "Save")),
+        Control::button(1, [14, 123, 72, FOOTER_HEIGHT], tr!("Salva", "Save")),
         Control::button(2, [201, 123, 72, FOOTER_HEIGHT], tr!("Annulla", "Cancel")),
     ];
     let selection: RefCell<Option<(String, String)>> = RefCell::default();
@@ -782,7 +845,7 @@ pub fn bookmark_fields(
             tr!("Pagina di destinazione", "Target page"),
         ),
         BOOKMARK_PAGE.control(page, ES_NUMBER as u32),
-        Control::button(1, [123, 123, 72, FOOTER_HEIGHT], tr!("Salva", "Save")),
+        Control::button(1, [14, 123, 72, FOOTER_HEIGHT], tr!("Salva", "Save")),
         Control::button(2, [201, 123, 72, FOOTER_HEIGHT], tr!("Annulla", "Cancel")),
     ];
     let selection: RefCell<Option<(String, String)>> = RefCell::default();
@@ -943,7 +1006,7 @@ fn annotation_close_choice(
     let mut controls = vec![
         Control::label(101, [14, 12, 340, 14], &message),
         Control::label(102, [14, 28, 340, 22], explanation),
-        Control::label(105, [14, 50, 340, 12], tr!("PDF interessati", "Affected PDFs")),
+        Control::heading(105, [14, 50, 340, 12], tr!("PDF interessati", "Affected PDFs")),
         Control {
             id: UNSAVED_PDFS,
             class: EDIT,
@@ -1031,7 +1094,7 @@ pub fn recover_annotations_choice(owner: HWND) -> Result<bool> {
         Control::label(101, [52, 12, 274, 22],
             tr!("Sono state trovate annotazioni non salvate dopo un’interruzione.",
                 "Unsaved annotations were found after an interruption.")),
-        Control::label(102, [52, 35, 274, 18],
+        Control::note(102, [52, 35, 274, 18],
             tr!("Puoi riprendere la sessione ora o dalla Home più tardi.",
                 "You can resume the session now or later from Home.")),
         resume, later,
@@ -1078,7 +1141,7 @@ fn close_session_controls() -> [Control<'static>; 6] {
     ]);
     [
         Control::label(101, [14, 12, 316, 14], tr!("Vuoi conservare questa sessione?", "Keep this session?")),
-        Control::label(102, [14, 28, 316, 20],
+        Control::note(102, [14, 28, 316, 20],
             tr!("Potrai riaprire queste schede, comprese le scalette, dal pulsante «Riprendi sessione».",
                 "You can reopen these tabs, including setlists, using Resume session.")),
         Control { id: REMEMBER_CLOSE_SESSION, class: BUTTON, rect: [14, 48, 316, 22],
@@ -1462,7 +1525,7 @@ fn offer(
     let message = format!("{prompt}\r\n{detail}");
     let controls = [
         Control::label(101, [13, 12, 271, 35], &message),
-        Control::button(1, [16, 48, 158, FOOTER_HEIGHT], action),
+        Control::button(1, [14, 48, 158, FOOTER_HEIGHT], action),
         Control::button(2, [180, 48, 84, FOOTER_HEIGHT], cancel),
     ];
     show(
@@ -1488,8 +1551,8 @@ fn choose(
     let message = format!("{prompt}\r\n{detail}");
     let controls = [
         Control::label(101, [13, 12, 323, 35], &message),
-        Control::button(1, [20, 48, 106, FOOTER_HEIGHT], first),
-        Control::button(3, [132, 48, 129, FOOTER_HEIGHT], second),
+        Control::button(1, [14, 48, 106, FOOTER_HEIGHT], first),
+        Control::button(3, [126, 48, 129, FOOTER_HEIGHT], second),
         Control::button(2, [267, 48, 68, FOOTER_HEIGHT], cancel),
     ];
     match show(
@@ -1707,11 +1770,11 @@ fn settings_controls() -> [Control<'static>; 17] {
     // Keep a single native modal and its top-to-bottom Tab order.
     // Section headers remain informational and do not receive focus.
     [
-        Control::label(SETTINGS_SECTIONS[0], [14, 10, 340, 12], tr!("Generali", "General")),
+        Control::heading(SETTINGS_SECTIONS[0], [14, 10, 340, 12], tr!("Generali", "General")),
         Control::label(310, [14, 29, 127, 12], tr!("Lingua", "Language")),
         settings_combo(SETTINGS_LANG, 24),
 
-        Control::label(SETTINGS_SECTIONS[1], [14, 48, 340, 12], tr!("Lettura", "Reading")),
+        Control::heading(SETTINGS_SECTIONS[1], [14, 48, 340, 12], tr!("Lettura", "Reading")),
         Control {
             id: SETTINGS_TAP, class: BUTTON, rect: [14, 62, 340, 22],
             title: tr!("Cambia pagina con un tocco ai bordi", "Turn pages by tapping the edges"),
@@ -1720,18 +1783,18 @@ fn settings_controls() -> [Control<'static>; 17] {
         Control::label(318, [14, 90, 127, 12], tr!("Apertura dai PDF recenti", "Open from Recent PDFs")),
         settings_combo(SETTINGS_RECENT, 85),
 
-        Control::label(SETTINGS_SECTIONS[2], [14, 110, 340, 12], tr!("Sessione", "Session")),
+        Control::heading(SETTINGS_SECTIONS[2], [14, 110, 340, 12], tr!("Sessione", "Session")),
         Control::label(312, [14, 129, 127, 12], tr!("Avvio del programma", "On startup")),
         settings_combo(SETTINGS_STARTUP, 124),
         Control::label(320, [14, 152, 127, 12], tr!("Sessione alla chiusura", "Session on exit")),
         settings_combo(SETTINGS_CLOSE_SESSION, 147),
 
-        Control::label(SETTINGS_SECTIONS[3], [14, 172, 340, 12], tr!("Integrazione con Windows", "Windows integration")),
+        Control::heading(SETTINGS_SECTIONS[3], [14, 172, 340, 12], tr!("Integrazione con Windows", "Windows integration")),
         Control::button(SETTINGS_DEFAULT_PDF, [14, 187, 340, 23],
             tr!("Imposta come app predefinita per i PDF…", "Set as default PDF app…")),
         Control::button(SETTINGS_SHORTCUT, [14, 214, 340, 23],
             tr!("Crea collegamento sul desktop", "Create desktop shortcut")),
-        Control::button(1, [200, 241, 74, FOOTER_HEIGHT], tr!("Salva", "Save")),
+        Control::button(1, [14, 241, 74, FOOTER_HEIGHT], tr!("Salva", "Save")),
         Control::button(2, [280, 241, 74, FOOTER_HEIGHT], tr!("Annulla", "Cancel")),
     ]
 }
@@ -1971,14 +2034,21 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     if selected || focus {
                         let highlight = RECT { left: item.rcItem.left + 2, right: item.rcItem.right - 2,
                             top: item.rcItem.top + 1, bottom: item.rcItem.bottom - 1 };
-                        rounded(dc, highlight, if selected { ACCENT } else { SURFACE }, 11);
+                        rounded(dc, highlight, if selected { COLORREF(0x465746) } else { SURFACE }, 11);
+                        if selected {
+                            let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
+                            let px = |n: u32| (n * dpi / 96).max(1) as i32;
+                            rounded(dc, RECT { left: highlight.left + px(3),
+                                right: highlight.left + px(5), top: highlight.top + px(4),
+                                bottom: highlight.bottom - px(4) }, ACCENT, px(3));
+                        }
                     }
                     if let Some(label) = settings_labels(id).get(item.itemID as usize).copied() {
                         let mut bounds = item.rcItem;
                         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
                         bounds.left += (13 * dpi / 96) as i32;
                         crate::reader::text_left(dc, bounds, label,
-                            if selected { BACKGROUND } else { TEXT }, (14 * dpi / 96) as i32);
+                            TEXT, (14 * dpi / 96) as i32);
                     }
                 });
                 return 1;
@@ -2055,6 +2125,43 @@ fn render_secondary_dialog_previews() {
 mod dialog_policy_tests {
     use super::*;
 
+    unsafe extern "system" fn inspect_text_roles(hwnd: HWND, msg: u32, _: WPARAM, _: LPARAM) -> isize {
+        if msg != WM_INITDIALOG { return 0; }
+        let role_metrics = |id| -> Option<LOGFONTW> {
+            unsafe {
+                let label = GetDlgItem(Some(hwnd), id).ok()?;
+                let font = HFONT(SendMessageW(label, WM_GETFONT, None, None).0 as _);
+                let mut metrics = LOGFONTW::default();
+                if font.is_invalid() || GetObjectW(font.into(), size_of::<LOGFONTW>() as i32, Some((&raw mut metrics).cast())) == 0 {
+                    None
+                } else {
+                    Some(metrics)
+                }
+            }
+        };
+        let success = role_metrics(501).zip(role_metrics(502)).zip(role_metrics(503))
+            .is_some_and(|((regular, heading), note)| {
+                regular.lfWeight == 400 && regular.lfItalic == 0
+                    && heading.lfWeight == 500 && heading.lfItalic == 0
+                    && note.lfWeight == 400 && note.lfItalic == 1
+                    && regular.lfHeight == heading.lfHeight && regular.lfHeight == note.lfHeight
+                    && regular.lfFaceName == heading.lfFaceName && regular.lfFaceName == note.lfFaceName
+            });
+        let _ = unsafe { EndDialog(hwnd, if success { 1 } else { 2 }) };
+        1
+    }
+
+    #[test]
+    fn native_label_roles_keep_the_dialog_metrics_and_only_change_weight_or_italic() {
+        let controls = [
+            Control::label(501, [14, 10, 160, 12], "Regular text"),
+            Control::heading(502, [14, 25, 160, 12], "Section heading"),
+            Control::note(503, [14, 40, 160, 12], "A short note"),
+        ];
+        assert_eq!(show(HWND::default(), "Font roles", [190, 65], &controls,
+            Some(inspect_text_roles), LPARAM(0)).unwrap(), 1);
+    }
+
     #[test]
     fn only_primary_buttons_use_green_fill_and_secondary_actions_stay_neutral() {
         assert_eq!(button_palette(true, false, false, false, false), (ACCENT, BACKGROUND));
@@ -2074,15 +2181,20 @@ mod dialog_policy_tests {
         assert!(buttons.iter().all(|button| button.class == BUTTON && button.rect[1] == y
             && button.rect[3] == FOOTER_HEIGHT && button.style & WS_TABSTOP.0 != 0));
         for pair in buttons.windows(2) {
-            assert_eq!(pair[0].rect[0] + pair[0].rect[2] + FOOTER_GAP, pair[1].rect[0]);
+            let minimum_left = pair[0].rect[0] + pair[0].rect[2] + FOOTER_GAP;
+            if pair[1].id == 2 {
+                assert!(pair[1].rect[0] >= minimum_left, "Cancel overlaps an action");
+            } else {
+                assert_eq!(minimum_left, pair[1].rect[0]);
+            }
         }
         let last = buttons.last().unwrap();
         assert_eq!(last.rect[0] + last.rect[2], width - FOOTER_MARGIN);
-        assert!(buttons[0].rect[0] >= FOOTER_MARGIN);
+        assert_eq!(buttons[0].rect[0], FOOTER_MARGIN);
     }
 
     #[test]
-    fn session_template_remains_compact_and_the_three_actions_form_one_right_aligned_group() {
+    fn session_template_remains_compact_with_actions_left_and_cancel_right() {
         let controls = close_session_controls();
         let checkbox = &controls[2];
         assert_eq!(checkbox.id, REMEMBER_CLOSE_SESSION);
@@ -2091,6 +2203,17 @@ mod dialog_policy_tests {
         assert_footer(&controls[3..], SESSION_DIALOG_WIDTH, SESSION_FOOTER_Y);
         assert_eq!(SESSION_FOOTER_Y - checkbox.rect[1] - checkbox.rect[3], 6);
         assert!(footer_dialog_height(SESSION_FOOTER_Y) < 140);
+    }
+
+    #[test]
+    fn narrow_footer_actions_never_overlap_the_right_aligned_cancel() {
+        let [submit, cancel] = footer(258, 85, [(1, 94, "Create setlist"), (2, 65, "Cancel")]);
+        assert_footer(&[submit, cancel], 258, 85);
+        let [save, discard, cancel] = footer(350, 47, [(1, 118, "Apply and save"), (3, 92, "Don't save"), (2, 74, "Cancel")]);
+        assert_footer(&[save, discard, cancel], 350, 47);
+        // Here the minimum possible gap is exactly the standard gap.
+        let [yes, no] = footer(188, 48, [(1, 90, "Continue"), (2, 64, "Cancel")]);
+        assert_footer(&[yes, no], 188, 48);
     }
 
     #[test]

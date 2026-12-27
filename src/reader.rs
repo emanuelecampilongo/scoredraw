@@ -1,6 +1,6 @@
 use crate::audio::Sound;
 use crate::data::{self, ReadingPosition, ScoreEntry};
-use crate::canvas::{self, Canvas};
+use crate::canvas::{self, Canvas, TextStyle};
 use crate::data::{StartupBehavior, Favorites, ResumeSession, ScoreFile, Settings, Store};
 use crate::icons::{self, Glyph};
 use crate::ink::{Ink, InkArea, LayerVersion, MOUSE, SAVE_RESULT, SaveStatus, Saver, Tool};
@@ -662,7 +662,7 @@ impl Reader {
                     (_, false) => tr!("Copia non riuscita. Riprova.", "Couldn't copy. Try again."),
                     _ => return None,
                 };
-                self.notify_for(hwnd, message.to_owned(), 2200);
+                self.notify(hwnd, message.to_owned());
             }
             WM_PAINT => self.paint(hwnd),
             WM_ERASEBKGND => return Some(LRESULT(1)),
@@ -3675,8 +3675,16 @@ pub(crate) fn text_left(dc: HDC, rect: RECT, label: &str, color: COLORREF, size:
     draw_text(dc, rect, label, color, size, false, DT_LEFT);
 }
 
+pub(crate) fn text_style(dc: HDC, rect: RECT, label: &str, color: COLORREF, size: i32, style: TextStyle) {
+    draw_text_styled(dc, rect, label, color, size, false, DT_CENTER, style);
+}
+
+pub(crate) fn text_left_style(dc: HDC, rect: RECT, label: &str, color: COLORREF, size: i32, style: TextStyle) {
+    draw_text_styled(dc, rect, label, color, size, false, DT_LEFT, style);
+}
+
 #[derive(Default)]
-struct TextFonts(HashMap<i32, HFONT>);
+struct TextFonts(HashMap<(i32, TextStyle), HFONT>);
 
 impl Drop for TextFonts {
     fn drop(&mut self) {
@@ -3690,11 +3698,13 @@ thread_local! {
     static TEXT_FONTS: RefCell<TextFonts> = RefCell::default();
 }
 
-fn text_font(height: i32) -> HFONT {
+fn text_font(height: i32) -> HFONT { text_font_styled(height, TextStyle::Regular) }
+
+pub(crate) fn text_font_styled(height: i32, style: TextStyle) -> HFONT {
     TEXT_FONTS.with(|fonts| {
-        *fonts.borrow_mut().0.entry(height).or_insert_with(|| unsafe {
+        *fonts.borrow_mut().0.entry((height, style)).or_insert_with(|| unsafe {
             CreateFontW(
-                -height, 0, 0, 0, FW_MEDIUM.0 as i32, 0, 0, 0, DEFAULT_CHARSET,
+                -height, 0, 0, 0, style.weight(), style.italic() as u32, 0, 0, DEFAULT_CHARSET,
                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                 DEFAULT_PITCH.0 as u32, w!("Segoe UI"),
             )
@@ -3702,7 +3712,11 @@ fn text_font(height: i32) -> HFONT {
     })
 }
 
-fn draw_text(
+fn draw_text(dc: HDC, rect: RECT, label: &str, color: COLORREF, size: i32, fit: bool, alignment: DRAW_TEXT_FORMAT) {
+    draw_text_styled(dc, rect, label, color, size, fit, alignment, TextStyle::Regular);
+}
+
+fn draw_text_styled(
     dc: HDC,
     mut rect: RECT,
     label: &str,
@@ -3710,19 +3724,20 @@ fn draw_text(
     size: i32,
     fit: bool,
     alignment: DRAW_TEXT_FORMAT,
+    style: TextStyle,
 ) {
     // An empty Vec has no backing buffer to pass to DrawTextW.
     if label.is_empty() || rect.right <= rect.left || size < 1 {
         return;
     }
     if let Some(context) = canvas::native::current(dc) {
-        context.text(rect, label, color, size, fit, alignment == DT_CENTER);
+        context.text(rect, label, color, size, fit, alignment == DT_CENTER, style);
         return;
     }
     let mut utf16: Vec<u16> = label.encode_utf16().collect();
     unsafe {
         let mut font_size = size;
-        let prior = SelectObject(dc, text_font(font_size).into());
+        let prior = SelectObject(dc, text_font_styled(font_size, style).into());
         if fit {
             let mut extent = SIZE::default();
             let width = (rect.right - rect.left - 3).max(1);
@@ -3731,7 +3746,7 @@ fn draw_text(
                 && extent.cx > width
             {
                 font_size = (font_size * width / extent.cx).clamp(1, font_size - 1);
-                SelectObject(dc, text_font(font_size).into());
+                SelectObject(dc, text_font_styled(font_size, style).into());
             }
         }
         SetTextColor(dc, color);
@@ -3900,6 +3915,23 @@ pub(crate) fn choose_files(hwnd: HWND, multiple: bool) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gdi_typography_weights_and_italic_are_distinct_and_cached() {
+        let styles=[TextStyle::Regular,TextStyle::Medium,TextStyle::Semibold,TextStyle::Italic];
+        let mut fonts=Vec::new();
+        for style in styles {
+            let font=text_font_styled(18,style);
+            let mut description=LOGFONTW::default();
+            let read=unsafe{GetObjectW(font.into(),size_of::<LOGFONTW>() as i32,Some((&raw mut description).cast()))};
+            assert_ne!(read,0);
+            assert_eq!(description.lfWeight,style.weight());
+            assert_eq!(description.lfItalic != 0,style.italic());
+            assert!(!fonts.contains(&font));
+            assert_eq!(text_font_styled(18,style),font);
+            fonts.push(font);
+        }
+    }
 
     #[test]
     fn radial_disc_uses_one_opaque_border_with_inset_fill() {

@@ -40,8 +40,8 @@ pub fn pick(owner: HWND, initial: u32) -> Option<u32> {
         RGB[2].control(&b, ES_NUMBER as u32),
         Control::label(204, [19, 138, 137, 13], tr!("Luminosità", "Brightness")),
         Control::label(205, [176, 152, 105, 22], ""),
-        Control::button(2, [114, 181, 72, 24], tr!("Annulla", "Cancel")),
-        Control::button(1, [192, 181, 80, 24], tr!("Usa colore", "Use color")),
+        Control::button(2, [200, 181, 72, 24], tr!("Annulla", "Cancel")),
+        Control::button(1, [14, 181, 80, 24], tr!("Usa colore", "Use color")),
     ];
     let result = dialog::show(
         owner,

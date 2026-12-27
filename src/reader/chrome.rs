@@ -1,4 +1,5 @@
 use super::*;
+use crate::canvas::TextStyle;
 
 const HEIGHT: i32 = 42;
 const CAPTION_WIDTH: i32 = 43;
@@ -161,7 +162,7 @@ impl Strip {
             caption_right = bounds.left - self.px(11);
         }
         if caption_right - caption_left >= self.px(54) {
-            text(
+            text_style(
                 dc,
                 RECT {
                     left: caption_left,
@@ -171,6 +172,7 @@ impl Strip {
                 caption,
                 MUTED,
                 self.px(13),
+                TextStyle::Medium,
             );
         }
     }
@@ -591,7 +593,7 @@ impl Reader {
                 if let Some(row) = card.buttons.last() {
                     card.labels.push(overlay::Label {
                         rect: RECT { left: row.rect.right - px(24), right: row.rect.right - px(8), ..row.rect },
-                        text: "›".into(), size: 19, muted: !enabled, dark: false,
+                        text: "›".into(), size: 19, muted: !enabled, dark: false, style: TextStyle::Regular,
                     });
                 }
             }

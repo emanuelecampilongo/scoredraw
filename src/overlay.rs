@@ -311,6 +311,7 @@ pub struct Label {
     pub rect: RECT,
     pub text: String,
     pub size: i32,
+    pub style: crate::canvas::TextStyle,
     pub muted: bool,
     pub dark: bool,
 }
@@ -492,7 +493,7 @@ impl Overlay {
                 } else {
                     data.compact_pitch.into()
                 };
-                card.label([9, 4, 161, 38], label, 17, false);
+                card.heading([9, 4, 161, 38], label, 17, false);
                 card.icon([174, 7, 34, 30], Glyph::Expand, Event::AudioCompact(slot), true);
                 card.icon([210, 7, 34, 30], Glyph::X, Event::AudioClose(slot), true);
                 if slot == 0 {
@@ -512,7 +513,7 @@ impl Overlay {
                 cards.push(card);
                 continue;
             }
-            card.label([14, 4, 194, 38], title, 18, false);
+            card.heading([14, 4, 194, 38], title, 18, false);
             card.icon([216, 7, 34, 30], Glyph::Minus, Event::AudioCompact(slot), true);
             card.icon([253, 7, 34, 30], Glyph::X, Event::AudioClose(slot), true);
             if slot == 0 {
@@ -609,7 +610,7 @@ impl Overlay {
             }
             Sheet::Preferences => tr!("Preferenze", "Settings"),
         };
-        card.label([52, 6, 203, 36], title, 20, false);
+        card.heading([52, 6, 203, 36], title, 20, false);
         card.icon(
             [10, 9, 34, 32],
             Glyph::ChevronLeft,
@@ -750,7 +751,7 @@ impl Card {
         }
         let x = viewport.left + (viewport.right - viewport.left - w) / 2;
         let mut card = Self::new(x, viewport.top + px(8), w, h, scale, None);
-        card.label(
+        card.heading(
             [14, 8, width - 28, 27],
             tr!("Aggiornamento disponibile", "Update available"),
             16,
@@ -866,12 +867,21 @@ impl Card {
     }
 
     fn label(&mut self, rect: [i32; 4], text: impl Into<String>, size: i32, muted: bool) {
+        self.label_styled(rect,text,size,muted,crate::canvas::TextStyle::Regular);
+    }
+
+    fn heading(&mut self, rect: [i32; 4], text: impl Into<String>, size: i32, muted: bool) {
+        self.label_styled(rect,text,size,muted,crate::canvas::TextStyle::Medium);
+    }
+
+    fn label_styled(&mut self, rect: [i32; 4], text: impl Into<String>, size: i32, muted: bool, style: crate::canvas::TextStyle) {
         let rect = self.rect(rect);
         if rect.top < rect.bottom {
             self.labels.push(Label {
                 rect,
                 text: text.into(),
                 size,
+                style,
                 muted,
                 dark: false,
             });
@@ -978,7 +988,7 @@ impl Card {
         let mut menu = Card::new(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, scale, None);
         let width = ((bounds.right - bounds.left) as f32 / scale).round() as i32;
         menu.section = Some(menu.rect([3, 3, width - 6, BOOKMARK_MENU_HEIGHT - 6]));
-        menu.label([12, 8, width - 24, 25], tr!("Posizione del nuovo segnalibro", "New bookmark position"), 14, false);
+        menu.heading([12, 8, width - 24, 25], tr!("Posizione del nuovo segnalibro", "New bookmark position"), 14, false);
         for (row, (label, position, enabled)) in bookmark_add_options(
             data.selected_bookmark, data.selected_bookmark_title, data.can_add_bookmark,
             data.can_add_bookmark_child).into_iter().enumerate()
@@ -1018,7 +1028,7 @@ impl Card {
             E::DesktopShortcut,
             false,
         );
-        self.label([18, 233, 282, 28], tr!("Lingua", "Language"), 15, true);
+        self.heading([18, 233, 282, 28], tr!("Lingua", "Language"), 15, true);
         for (index, (preference, label)) in [
             (LanguagePreference::System, tr!("Automatica", "Automatic")),
             (LanguagePreference::Italian, "Italiano"),
@@ -1034,7 +1044,7 @@ impl Card {
                 data.language == preference,
             );
         }
-        self.label([18, 317, 282, 29], tr!("Avvio del programma", "On startup"), 15, true);
+        self.heading([18, 317, 282, 29], tr!("Avvio del programma", "On startup"), 15, true);
         for (index, (choice, label)) in [
             (StartupBehavior::Home, tr!("Mostra la schermata iniziale", "Show the Home screen")),
             (StartupBehavior::Restore, tr!("Riprendi la sessione precedente", "Resume the previous session")),
@@ -1131,7 +1141,7 @@ impl Card {
         if let Some(favorites) = data.favorites {
             let bottom = favorite_bottom(favorites.len());
             self.section = Some(self.rect([12, 345, 296, bottom - 345]));
-            self.label([20, 352, 90, 32], tr!("Preferiti", "Favorites"), 16, false);
+            self.heading([20, 352, 90, 32], tr!("Preferiti", "Favorites"), 16, false);
             self.button(
                 [113, 352, 185, 32],
                 tr!("Aggiungi ai preferiti", "Add to favorites"),
@@ -1162,9 +1172,6 @@ impl Card {
                     11,
                     style != data.style,
                 );
-                if style == data.style {
-                    for label in self.labels.iter_mut().rev().take(2) { label.dark = true; }
-                }
             }
             self.favorite_bar = Scrollbar::new(
                 self.rect([298, 393, 11, height]), favorite_max_scroll(favorites.len()),

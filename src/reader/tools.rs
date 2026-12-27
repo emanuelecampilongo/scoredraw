@@ -1789,11 +1789,7 @@ impl ExportTarget {
         store: &Store,
         snapshots: &pdf_edit::Snapshots,
     ) -> std::result::Result<Option<PathBuf>, Box<dyn std::error::Error>> {
-        let bookmarks = if store.bookmarks_path(source).try_exists()? {
-            Some(Bookmarks::read(source, store)?)
-        } else {
-            None
-        };
+        let bookmarks = Bookmarks::draft(source, store)?;
         let bookmarks = bookmarks.as_ref();
         match self {
             Self::Original => {

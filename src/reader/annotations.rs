@@ -178,11 +178,7 @@ fn start_write(hwnd: HWND, app: &mut Reader, destination: Option<PathBuf>, delet
             }
             // Editable Save must carry local bookmark changes too: publishing creates
             // a new document revision and otherwise strands revision-keyed drafts.
-            let bookmarks = if store.bookmarks_path(&source).is_file() {
-                Some(Bookmarks::read(&source, &store).map_err(|error| error.to_string())?)
-            } else {
-                None
-            };
+            let bookmarks = Bookmarks::draft(&source, &store).map_err(|error| error.to_string())?;
             let changed = pdf_edit::save_editable(
                 &source, destination.as_deref(), &store, bookmarks.as_ref(), &snapshots
             ).map_err(|error| error.to_string())?;

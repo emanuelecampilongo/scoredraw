@@ -368,7 +368,16 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
                     }
                 }
                 _ if message.hwnd == hwnd && message.message == OPEN_LIBRARY => {
-                    let result = store.setlists().map_err(|error| error.to_string()).and_then(|lists| {
+                    let result = store.setlist_catalog().map_err(|error| error.to_string()).and_then(|catalog| {
+                        if !catalog.unavailable.is_empty() {
+                            let details = catalog.unavailable.join("\r\n");
+                            let message = trf!(
+                                "Alcune scalette non possono essere lette. I file non sono stati modificati; le altre scalette restano disponibili.\r\n\r\n{details}",
+                                "Some setlists could not be read. Their files have not been changed; the other setlists remain available.\r\n\r\n{details}"
+                            );
+                            let _ = crate::dialog::notice(hwnd, tr!("Scalette non disponibili", "Unavailable setlists"), &message);
+                        }
+                        let lists = catalog.lists;
                         let (open, active) = {
                             let mut app = state.borrow_mut();
                             app.bind_setlist_ids(&lists);

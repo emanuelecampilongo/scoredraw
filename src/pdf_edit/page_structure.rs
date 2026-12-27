@@ -238,7 +238,7 @@ fn restructure(doc:&mut Document,plan:&Plan)->EditResult<()>{
 pub(crate) fn save_structure(source:&ScoreFile,store:&Store,plan:&Plan,snapshots:&Snapshots)->EditResult<bool>{
     if !plan.changed(){return Ok(false)}let(_,mut doc)=load_writable(source)?;
     guard(&doc,false)?;
-    let bookmarks=if store.bookmarks_path(source).is_file(){Some(Bookmarks::read(source,store)?)}else{None};
+    let bookmarks=Bookmarks::draft(source,store)?;
     editable::write_pages(&mut doc,source,store,snapshots,false)?;
     if let Some(b)=&bookmarks{b.write_pdf(&mut doc)?;}
     restructure(&mut doc,plan)?;ensure_transparency(&mut doc);
@@ -277,6 +277,18 @@ mod tests{
         assert_eq!(doc.get_dictionary(ordered[&2]).unwrap().get(b"Rotate").unwrap().as_i64().unwrap(),90);
         let a=annotation_refs(&doc,ordered[&1]).unwrap()[0].as_reference().unwrap();let c=annotation_refs(&doc,ordered[&2]).unwrap()[0].as_reference().unwrap();
         assert_ne!(a,c);assert_eq!(doc.get_dictionary(c).unwrap().get(b"P").unwrap().as_reference().unwrap(),ordered[&2]);assert!(source.open_checked().is_err());
+    }
+    #[test]fn structure_fails_closed_for_unreadable_bookmark_draft(){
+        let scratch=data::Scratch::new();let path=scratch.0.join("score.pdf");fixture(&path,3,true);
+        let before=std::fs::read(&path).unwrap();let(source,_)=ScoreFile::open(&path).unwrap();
+        let store=Store::at(scratch.0.join("state"));let draft=store.bookmarks_path(&source);
+        // A non-file at the draft location must not be interpreted as no draft.
+        std::fs::create_dir_all(&draft).unwrap();
+        assert!(Bookmarks::draft(&source,&store).is_err());
+        let mut plan=Plan::new(3);plan.select(1,false,false);plan.rotate(90);
+        assert!(save_structure(&source,&store,&plan,&Snapshots::new()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),before);
+        assert!(draft.is_dir());assert!(source.open_checked().is_ok());
     }
     #[test]fn structure_rejects_deleting_bookmarked_page_and_keeps_bytes(){
         let scratch=data::Scratch::new();let path=scratch.0.join("score.pdf");fixture(&path,3,true);let bytes=std::fs::read(&path).unwrap();

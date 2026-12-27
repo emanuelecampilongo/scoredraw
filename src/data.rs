@@ -40,6 +40,11 @@ pub struct Setlist {
     pub scores: Vec<ScoreEntry>,
 }
 
+pub(crate) struct SetlistCatalog {
+    pub lists: Vec<Setlist>,
+    pub unavailable: Vec<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum ScoreEntry {
@@ -346,43 +351,76 @@ impl Store {
         write_json(&self.root.join("recent.json"), recent)
     }
 
+    // Callers that need to reason about every saved page range must fail
+    // closed when a single setlist cannot be inspected.
     pub fn setlists(&self) -> io::Result<Vec<Setlist>> {
-        let mut lists = Vec::new();
+        let catalog = self.setlist_catalog()?;
+        if !catalog.unavailable.is_empty() {
+            return Err(io::Error::other(catalog.unavailable.join("\n")));
+        }
+        Ok(catalog.lists)
+    }
+
+    // Browsing, unlike changing PDF page structure, can safely expose the
+    // independently valid setlists. Report unreadable files without modifying them.
+    pub(crate) fn setlist_catalog(&self) -> io::Result<SetlistCatalog> {
+        let mut catalog = SetlistCatalog { lists: Vec::new(), unavailable: Vec::new() };
         let folder = self.root.join("setlists");
         let files = match fs::read_dir(&folder) {
             Ok(files) => files,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(lists),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(catalog),
             Err(error) => return Err(error),
         };
         for entry in files {
-            let path = entry?.path();
-            if path.extension().is_some_and(|ext| ext == "json") {
-                let list: Setlist = serde_json::from_slice(&fs::read(&path)?)?;
-                if self.setlist_path(&list.id)? != path {
-                    return Err(io::Error::other(trf!(
-                        "Identificativo scaletta incongruente in {}.",
-                        "Setlist ID mismatch in {}.",
-                        path.display()
-                    )));
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => {
+                    catalog.unavailable.push(format!("{}: {error}", folder.display()));
+                    continue;
                 }
-                lists.push(list);
+            };
+            if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+                match self.read_setlist(&path) {
+                    Ok(list) => catalog.lists.push(list),
+                    Err(error) => catalog.unavailable.push(format!("{}: {error}", path.display())),
+                }
             }
         }
-        lists.sort_by(|a, b| {
+        catalog.lists.sort_by(|a, b| {
             a.name
                 .to_lowercase()
                 .cmp(&b.name.to_lowercase())
                 .then_with(|| a.id.cmp(&b.id))
         });
-        Ok(lists)
+        catalog.unavailable.sort();
+        Ok(catalog)
+    }
+
+    fn read_setlist(&self, path: &Path) -> io::Result<Setlist> {
+        let list: Setlist = serde_json::from_slice(&fs::read(path)?)?;
+        if self.setlist_path(&list.id)?.as_path() != path {
+            return Err(io::Error::other(tr!(
+                "Identificativo scaletta incongruente.",
+                "Setlist ID mismatch."
+            )));
+        }
+        Ok(list)
     }
 
     pub fn save_setlist(&self, list: &Setlist) -> io::Result<()> {
-        write_json(&self.setlist_path(&list.id)?, list)
+        let path = self.setlist_path(&list.id)?;
+        if path.try_exists()? {
+            // A setlist might have become corrupt while its editor was open.
+            // Never replace an unreadable or mismatched record implicitly.
+            self.read_setlist(&path)?;
+        }
+        write_json(&path, list)
     }
 
     pub fn delete_setlist(&self, id: &str) -> io::Result<()> {
-        fs::remove_file(self.setlist_path(id)?)
+        let path = self.setlist_path(id)?;
+        self.read_setlist(&path)?;
+        fs::remove_file(path)
     }
 
     fn setlist_path(&self, id: &str) -> io::Result<PathBuf> {
@@ -405,7 +443,24 @@ impl Store {
         let Some(content) = &document.content else { return legacy; };
         let current = self.draft_identity_directory(document).join(hex_digest(content.digest));
         // Older drafts are associated only when their original stamp still matches.
-        if !current.exists() && legacy.exists() { legacy } else { current }
+        // On a metadata error, keep the inaccessible path rather than silently
+        // selecting an unrelated revision's directory.
+        if !current.try_exists().unwrap_or(true) && legacy.try_exists().unwrap_or(true) {
+            legacy
+        } else {
+            current
+        }
+    }
+
+    pub(crate) fn annotation_directory_checked(&self, document: &ScoreFile) -> io::Result<PathBuf> {
+        let legacy = self.legacy_annotation_directory(document);
+        let Some(content) = &document.content else { return Ok(legacy) };
+        let current = self.draft_identity_directory(document).join(hex_digest(content.digest));
+        if !current.try_exists()? && legacy.try_exists()? {
+            Ok(legacy)
+        } else {
+            Ok(current)
+        }
     }
 
     fn draft_identity_directory(&self, document: &ScoreFile) -> PathBuf {
@@ -419,7 +474,7 @@ impl Store {
 
     pub(crate) fn open_draft_source(&self, path: &Path) -> io::Result<ScoreFile> {
         let (source, mut file) = ScoreFile::open_metadata(path)?;
-        if self.draft_identity_directory(&source).exists() {
+        if self.draft_identity_directory(&source).try_exists()? {
             source.with_content(&mut file)
         } else {
             Ok(source)
@@ -446,7 +501,7 @@ impl Store {
         source: &ScoreFile,
         write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     ) -> io::Result<()> {
-        let root = self.annotation_directory(source);
+        let root = self.annotation_directory_checked(source)?;
         fs::create_dir_all(&root)?;
         let _lock = OpenOptions::new()
             .write(true)
@@ -463,6 +518,10 @@ impl Store {
 
     pub fn bookmarks_path(&self, document: &ScoreFile) -> PathBuf {
         self.annotation_directory(document).join("bookmarks.json")
+    }
+
+    pub(crate) fn bookmarks_path_checked(&self, document: &ScoreFile) -> io::Result<PathBuf> {
+        Ok(self.annotation_directory_checked(document)?.join("bookmarks.json"))
     }
 }
 
@@ -843,7 +902,7 @@ pub fn write_recovery<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Resu
     Ok(recovery)
 }
 
-fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -862,17 +921,21 @@ pub(crate) fn atomic_write_new(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
+    staged_write(path, write, |stage| rename_new(stage, path))
+}
+
+pub(crate) fn rename_new(source: &Path, destination: &Path) -> io::Result<()> {
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
     use windows::core::HSTRING;
 
-    staged_write(path, write, |stage| unsafe {
+    unsafe {
         MoveFileExW(
-            &HSTRING::from(stage.as_os_str()),
-            &HSTRING::from(path.as_os_str()),
+            &HSTRING::from(source.as_os_str()),
+            &HSTRING::from(destination.as_os_str()),
             MOVE_FILE_FLAGS(0),
         )
         .map_err(|error| io::Error::from_raw_os_error(error.code().0 & 0xffff))
-    })
+    }
 }
 
 fn staged_write(
@@ -1196,6 +1259,41 @@ mod tests {
         assert_eq!(rest.range(), None);
         assert_eq!(loaded.scores[3].placeholder_id(), rest.placeholder_id());
         assert_eq!(ScoreEntry::with_pdf(PathBuf::from("score.pdf"), None, "  "), legacy);
+    }
+
+    #[test]
+    fn browses_healthy_setlists_but_never_ignores_corruption_for_structure_changes() {
+        let scratch = Scratch::new();
+        let store = Store::at(scratch.0.clone());
+        let mut good = Setlist::new("Healthy".into());
+        good.scores.push(ScoreEntry::new(PathBuf::from("score.pdf"), Some((2, 4))));
+        store.save_setlist(&good).unwrap();
+
+        let damaged = store.setlist_path("aaaa").unwrap();
+        fs::write(&damaged, b"{truncated").unwrap();
+        let mismatch = store.setlist_path("bbbb").unwrap();
+        let wrong = Setlist { id: "cccc".into(), name: "Wrong ID".into(), scores: Vec::new() };
+        write_json(&mismatch, &wrong).unwrap();
+        let mismatch_before = fs::read(&mismatch).unwrap();
+
+        let catalog = store.setlist_catalog().unwrap();
+        assert_eq!(catalog.lists.len(), 1);
+        assert_eq!(catalog.lists[0].scores, good.scores);
+        assert_eq!(catalog.unavailable.len(), 2);
+        for name in ["aaaa.json", "bbbb.json"] {
+            assert!(catalog.unavailable.iter().any(|issue| issue.contains(name)));
+        }
+        // PDF page reorganization depends on the strict full catalog.
+        assert!(store.setlists().is_err());
+
+        good.name = "Renamed healthy list".into();
+        store.save_setlist(&good).unwrap();
+        assert_eq!(store.setlist_catalog().unwrap().lists[0].name, good.name);
+        let replacement = Setlist { id: "aaaa".into(), name: "Replacement".into(), scores: Vec::new() };
+        assert!(store.save_setlist(&replacement).is_err());
+        assert!(store.delete_setlist("bbbb").is_err());
+        assert_eq!(fs::read(&damaged).unwrap(), b"{truncated");
+        assert_eq!(fs::read(&mismatch).unwrap(), mismatch_before);
     }
 
     #[test]

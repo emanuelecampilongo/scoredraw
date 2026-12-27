@@ -45,12 +45,23 @@ pub enum BookmarkPosition {
 impl Bookmarks {
     pub fn read(source: &ScoreFile, store: &Store) -> EditResult<Self> {
         let file = source.open_checked()?;
-        let path = store.bookmarks_path(source);
-        if path.try_exists()? {
-            return Ok(data::read_or_default(&path)?);
+        if let Some(draft) = Self::draft(source, store)? {
+            return Ok(draft);
         }
         let doc = Document::load_from(file)?;
         Self::from_pdf(&doc)
+    }
+
+    // Only a genuinely absent draft means "leave the PDF's outlines alone".
+    // Reading directly avoids both is_file() swallowing metadata errors and
+    // a separate existence check followed by read_or_default() returning empty.
+    // The source PDF itself may be detached when saving a retained copy.
+    pub(crate) fn draft(source: &ScoreFile, store: &Store) -> EditResult<Option<Self>> {
+        let path = store.bookmarks_path_checked(source)?;
+        match data::read_optional(&path)? {
+            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            None => Ok(None),
+        }
     }
 
     fn from_pdf(doc: &Document) -> EditResult<Self> {

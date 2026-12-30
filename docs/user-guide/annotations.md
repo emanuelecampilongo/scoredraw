@@ -15,7 +15,7 @@
 | **Pen** | Write a breath mark, fingering or pronunciation note. A compatible pen can supply pressure to vary the stroke. |
 | **Highlight** | Draw attention to an entrance or lyric with a translucent mark. |
 | **Eraser** | Remove ScoreDraw marks without erasing the score underneath. |
-| **Select** | Tap a rectangle or a drawn staff, then drag the shape to move it or drag a handle to resize it. Press **Delete**, choose **Edit → Delete selected object**, or use the bin on the selection to remove it. |
+| **Select** | Tap a rectangle or a drawn staff, then drag the shape to move it or drag a handle to resize it. Press **Delete**, choose **Edit → Delete selected object**, or use the bin on the selection to remove it. For marks saved in other PDF apps, see [compatibility below](#marks-made-in-other-pdf-apps). |
 | **Staff** | Add blank staff lines in spare space for a reminder or an alternative line. |
 | **More → Rectangle** | Box a cue or an ending you need to spot quickly. |
 | **Browse** | Read or pan around the page without drawing. |
@@ -47,8 +47,6 @@ A compatible pen can switch to **Eraser** when you use its eraser end or barrel 
 > [!WARNING]
 > The **Entire PDF** delete action cannot be undone. ScoreDraw also cannot hide or erase marks that have already been made permanent, because they are part of the page content.
 
-Next: [Save, share, and recover](saving.md)
-
 ## Marks made in other PDF apps
 
 ScoreDraw can edit compatible PDF ink strokes and filled rectangles. Use the eraser on an imported ink stroke, or **Select** to move or delete an imported rectangle. For some marks with more complex appearances, such as a highlight blended with the page or a rectangle with a separate border and fill, **Select** offers move and delete without converting their appearance to ScoreDraw ink. These marks do not show resize handles or style controls. During a drag, the selection outline moves first; the mark catches up when you release. **Undo** and **Redo** work on these edits.
@@ -56,3 +54,5 @@ ScoreDraw can edit compatible PDF ink strokes and filled rectangles. Use the era
 For example, compatible pen, highlighter and rectangle annotations saved in Drawboard PDF can be selected, moved or deleted in ScoreDraw. ScoreDraw marks saved as editable annotations can also be edited in Drawboard PDF; when you reopen the file in ScoreDraw, supported externally revised marks retain their updated PDF appearance. Some highlights and grouped pen strokes are treated as a single selectable object rather than individual eraser-editable strokes. Select the object to move or delete it. Rotation in ScoreDraw and arbitrary external annotation styles are not supported by this workflow. Compatibility depends on the annotation's PDF appearance and is not guaranteed for every annotation or PDF application.
 
 Unchanged annotations keep their original PDF appearance. Text highlights, comments, links, forms, locked or linked marks, and appearances ScoreDraw cannot safely edit remain in the PDF as before. Complex PDF appearances are left visible but not editable in files larger than 64 MiB. **Hide ScoreDraw annotations** does not hide these native PDF appearances. **Entire PDF** deletion still targets only ScoreDraw annotations. To keep the source untouched, choose **Save as**.
+
+Next: [Save, share, and recover](saving.md)

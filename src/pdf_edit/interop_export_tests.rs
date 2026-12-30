@@ -421,3 +421,32 @@ fn page_organizer_duplicates_rotates_moves_and_reopens_external_appearance_with_
     assert_eq!(known[&1].proxies[0].1.external_id(),Some(square));
     assert_ne!(known[&0].proxies[0].1.appearance_info(),known[&1].proxies[0].1.appearance_info());
 }
+
+#[test]
+fn returned_native_ink_uses_only_verified_public_geometry() {
+    let mut fixture = Fixture::new(0.35, 0);
+    let id = fixture.ink;
+    let form = fixture.pdf.get_dictionary(id).unwrap().get(b"AP").unwrap().as_dict().unwrap()
+        .get(b"N").unwrap().as_reference().unwrap();
+    fixture.pdf.get_object_mut(form).unwrap().as_stream_mut().unwrap().dict
+        .set("Matrix", vec![1.into(),0.into(),0.into(),1.into(),24.into(),0.into()]);
+    fixture.pdf.get_dictionary_mut(id).unwrap().set("M",text_string("D:20250101000000Z"));
+    // Even at the original position the revised form must not become native again.
+    fixture.save_mutation();
+    let load = |path: &Path| editable::read_editable_from(File::open(path).unwrap()).unwrap();
+    let imported = load(&fixture.mutated);
+    assert!(imported[&0].marks.is_empty());
+    assert_eq!(imported[&0].proxies[0].1.external_id(), Some(id));
+    fixture.translate_rect(24.,0.);
+    let dict = fixture.pdf.get_dictionary_mut(id).unwrap();
+    dict.set("SDMark",text_string("not a usable private payload"));
+    let line = &mut dict.get_mut(b"InkList").unwrap().as_array_mut().unwrap()[0];
+    for x in line.as_array_mut().unwrap().iter_mut().step_by(2) {
+        *x = Object::Real(x.as_float().unwrap()+24.);
+    }
+    fixture.save_mutation();
+    assert_eq!(load(&fixture.mutated)[&0].proxies.len(), 1);
+    fixture.translate_rect(100.,0.);
+    fixture.save_mutation();
+    assert!(load(&fixture.mutated).is_empty());
+}

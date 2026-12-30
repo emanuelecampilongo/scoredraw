@@ -161,7 +161,7 @@ fn owned_mark(doc: &Document, object: &Object) -> Option<(String, Mark)> {
     if dict.has(b"F") && resolve(doc, dict.get(b"F").ok()?)?.as_i64().ok()? & !4 != 0 { return None; }
     let name = dict.get(b"NM").ok()?;
     let name = decode_text_string(resolve(doc, name)?).ok()?;
-    if !name.starts_with(NAME_PREFIX) {
+    if !name.starts_with(NAME_PREFIX) || proxy::revised_form(doc, dict) {
         return None;
     }
     let actual = resolve(doc, dict.get(b"Rect").ok()?)?.as_array().ok()?;

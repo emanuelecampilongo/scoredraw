@@ -203,27 +203,73 @@ pub(crate) struct EditablePage {
     pub(crate) proxies: Vec<(usize, Mark)>,
 }
 
-fn external_exclusions(doc: &Document) -> EditResult<HashSet<ObjectId>> {
-    let mut excluded = HashSet::new();
-    let mut seen = HashSet::new();
-    for (_, id) in doc.get_pages() {
-        for object in annotation_array(doc, id)?.0 {
-            if let (Some(oid), _) = doc.dereference(&object)? && !seen.insert(oid) { excluded.insert(oid); }
-            if let Some(dict) = resolve(doc, &object).and_then(|obj| obj.as_dict().ok()) {
-                for key in [b"IRT".as_slice(), b"Parent", b"Popup"] {
-                    if let Ok(relation) = dict.get(key) { if let Ok(oid) = object.as_reference() { excluded.insert(oid); } if let (Some(oid), _) = doc.dereference(relation)? { excluded.insert(oid); } }
+// Membership is derived from the verified PDF, never from draft-supplied IDs.
+#[derive(Default)]
+struct Relations {
+    blocked: HashSet<ObjectId>,
+    groups: HashMap<ObjectId, Vec<ObjectId>>,
+}
+
+impl Relations {
+    fn members(&self, id: ObjectId) -> impl Iterator<Item = ObjectId> + '_ {
+        std::iter::once(id).chain(self.groups.get(&id).into_iter().flat_map(|ids| ids[1..].iter().copied()))
+    }
+}
+
+fn external_exclusions(doc: &Document) -> EditResult<Relations> {
+    let mut relations = Relations::default();
+    let mut pages = HashMap::new();
+    let mut invalid_members = HashSet::new();
+    for (_, page) in doc.get_pages() {
+        for object in annotation_array(doc, page)?.0 {
+            let (oid, value) = doc.dereference(&object)?;
+            if let Some(id) = oid {
+                if pages.insert(id, page).is_some() || object.as_reference().ok() != Some(id) {
+                    invalid_members.insert(id);
+                }
+            }
+            let Ok(dict) = value.as_dict() else { continue };
+            if (dict.has(b"RT") && !dict.has(b"IRT")) || dict.has(b"GroupNesting") {
+                relations.blocked.extend(oid);
+            }
+            for key in [b"IRT".as_slice(), b"Parent", b"Popup"] {
+                let Ok(relation) = dict.get(key) else { continue };
+                let (target, _) = doc.dereference(relation)?;
+                relations.blocked.extend(oid);
+                relations.blocked.extend(target);
+                if key == b"IRT" && let (Some(child), Some(root)) = (oid, target)
+                    && relation.as_reference().ok() == Some(root)
+                    && dict.get(b"RT").and_then(Object::as_name).ok() == Some(b"Group")
+                {
+                    relations.groups.entry(root).or_insert_with(|| vec![root]).push(child);
+                } else {
+                    invalid_members.extend(oid);
+                    invalid_members.extend(target);
                 }
             }
         }
     }
-    Ok(excluded)
+    // A nested root, a cycle, a reply or a shared member invalidates the entire set.
+    let roots: HashSet<_> = relations.groups.keys().copied().collect();
+    relations.groups.retain(|root, members| {
+        let Some(page) = pages.get(root) else { return false };
+        members.len() <= 128 && members.iter().all(|id| {
+            !invalid_members.contains(id) && pages.get(id) == Some(page)
+        }) && members[1..].iter().all(|id| !roots.contains(id))
+            && doc.get_dictionary(*root).is_ok_and(|d| !d.has(b"IRT") && !d.has(b"RT"))
+    });
+    relations.blocked.extend(invalid_members);
+    Ok(relations)
 }
 
-fn external_marks(doc: &Document, objects: &[Object], id: ObjectId, excluded: &HashSet<ObjectId>) -> HashMap<ObjectId, Mark> {
+fn external_marks(doc: &Document, objects: &[Object], id: ObjectId, excluded: &Relations) -> HashMap<ObjectId, Mark> {
     let Ok(page) = PageGeometry::new(doc, id) else { return HashMap::new(); };
     objects.iter().filter_map(|obj| {
         let oid = obj.as_reference().ok()?;
-        if excluded.contains(&oid) { return None; }
+        if let Some(members) = excluded.groups.get(&oid) {
+            return Some((oid, proxy::group(doc, members, id, &page)?));
+        }
+        if excluded.blocked.contains(&oid) { return None; }
         // Reject reference aliases; only direct, unique annotation dictionaries
         // can be safely changed in place. If /P exists, it must be this page.
         let dict = doc.objects.get(&oid)?.as_dict().ok()?;
@@ -278,8 +324,11 @@ pub(crate) fn appearance_preview_from(mut input: impl std::io::Read, page: u32,
     let known = external_marks(&doc, &records, id, &excluded);
     let mut unique = HashSet::new();
     if edits.iter().any(|edit| !unique.insert(edit.id) || !known.get(&edit.id).is_some_and(|mark| mark.appearance_info().is_some())) { return Err("Unverified external appearance edit".into()); }
+    let removed: HashSet<_> = edits.iter().filter(|e| e.origin.is_none())
+        .filter_map(|e| excluded.groups.get(&e.id)).flatten().copied().collect();
     let mut entries = Vec::with_capacity(records.len());
     for object in records {
+        if object.as_reference().is_ok_and(|id| removed.contains(&id)) { continue; }
         if owned_mark(&doc, &object).is_some() { continue; }
         if let Ok(oid) = object.as_reference() && let Some(mark) = known.get(&oid) {
             if mark.appearance_info().is_none() {
@@ -287,7 +336,7 @@ pub(crate) fn appearance_preview_from(mut input: impl std::io::Read, page: u32,
             }
             if let Some(edit) = edits.iter().find(|edit| edit.id == oid) {
                 let Some(origin) = edit.origin else { continue; };
-                proxy::translate(&mut doc, oid, &geometry, mark, origin)?;
+                proxy::translate(&mut doc, excluded.members(oid), &geometry, mark, origin)?;
             }
         }
         entries.push(object);
@@ -369,10 +418,16 @@ pub(super) fn write_pages(doc: &mut Document, source: &ScoreFile, store: &Store,
                 if edits.insert(oid, mark).is_some() { return Err("Duplicate external annotation identity in draft".into()); }
             }
         }
+        let removed_group: HashSet<_> = draft.deleted.iter()
+            .filter_map(|id| excluded.as_ref()?.groups.get(id)).flatten().copied().collect();
         let mut annotations = Vec::with_capacity(old.len() + local.len());
         let mut page_changed = replace_local;
         let flattened = if flatten { local.clone() } else { Vec::new() };
         for object in old {
+            if object.as_reference().is_ok_and(|id| removed_group.contains(&id)) {
+                page_changed = true;
+                continue;
+            }
             if replace_local && owned_mark(doc, &object).is_some() { continue; }
             if let Ok(oid) = object.as_reference()
                 && draft.admitted.contains(&oid)
@@ -389,7 +444,7 @@ pub(super) fn write_pages(doc: &mut Document, source: &ScoreFile, store: &Store,
                         let (edited_kind, origin) = edit.appearance_info().ok_or("Invalid PDF appearance edit")?;
                         if kind != edited_kind { return Err("External appearance subtype changed in draft".into()); }
                         let geometry = PageGeometry::new(doc, id)?;
-                        proxy::translate(doc, oid, &geometry, &original, origin)?;
+                        proxy::translate(doc, excluded.as_ref().unwrap().members(oid), &geometry, &original, origin)?;
                         annotations.push(object);
                         page_changed = true;
                         continue;
@@ -450,6 +505,103 @@ mod tests {
     use super::*;
     use pdfium_render::prelude::{PdfBitmapFormat, PdfRenderConfig};
 
+    fn ink_group() -> (Document, ObjectId, ObjectId, ObjectId) {
+        let mut doc = Document::with_version("1.7");
+        let parent = doc.new_object_id();
+        let ap = doc.add_object(Stream::new(dictionary! {
+            "Subtype"=>"Form", "BBox"=>vec![0.into(),0.into(),20.into(),20.into()],
+        }, b"q 0 0 m 20 20 l S Q".to_vec()));
+        let mut stroke = |x: i64| doc.add_object(dictionary! {
+            "Type"=>"Annot", "Subtype"=>"Ink", "F"=>4,
+            "Rect"=>vec![x.into(),10.into(),(x+20).into(),30.into()],
+            "InkList"=>vec![Object::Array(vec![x.into(),10.into(),(x+20).into(),30.into()])],
+            "AP"=>dictionary! {"N"=>Object::Reference(ap)}
+        });
+        let root = stroke(10);
+        let child = stroke(60);
+        let member = doc.get_dictionary_mut(child).unwrap();
+        member.set("IRT", Object::Reference(root));
+        member.set("RT", "Group");
+        let page = doc.add_object(dictionary! {"Type"=>"Page","Parent"=>Object::Reference(parent),
+            "Annots"=>vec![Object::Reference(child),Object::Reference(root)]});
+        doc.set_object(parent,dictionary! {"Type"=>"Pages","Count"=>1,
+            "Kids"=>vec![Object::Reference(page)],
+            "MediaBox"=>vec![0.into(),0.into(),100.into(),100.into()]});
+        let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>Object::Reference(parent)});
+        doc.trailer.set("Root",Object::Reference(catalog));
+        (doc, page, root, child)
+    }
+
+    #[test]
+    fn child_first_group_moves_and_deletes_as_one_or_not_at_all() {
+        let (mut doc, page, root, child) = ink_group();
+        let relations = external_exclusions(&doc).unwrap();
+        let objects = annotation_array(&doc, page).unwrap().0;
+        let known = external_marks(&doc, &objects, page, &relations);
+        assert_eq!(known.len(), 1);
+        let mark = &known[&root];
+        let geometry = PageGeometry::new(&doc, page).unwrap();
+        let (_, [x,y]) = mark.appearance_info().unwrap();
+        let before = doc.get_dictionary(root).unwrap().clone();
+        assert!(proxy::translate(&mut doc, relations.members(root), &geometry, mark, [x+0.3,y]).is_err());
+        assert_eq!(doc.get_dictionary(root).unwrap(), &before);
+        let mut input = Vec::new();
+        doc.save_to(&mut input).unwrap();
+        let preview = |id, origin| appearance_preview_from(input.as_slice(), 0, &[AppearanceEdit {id, origin}]);
+        assert!(preview(child, None).is_err());
+        let moved = Document::load_mem(&preview(root, Some([x+0.1,y])).unwrap()).unwrap();
+        assert_eq!(annotation_array(&moved, page).unwrap().0, objects);
+        for (id, left) in [(root, 20.0), (child, 70.0)] {
+            let d = moved.get_dictionary(id).unwrap();
+            let rect = d.get(b"Rect").unwrap().as_array().unwrap();
+            assert!((rect[0].as_float().unwrap()-left).abs() < 0.001);
+            assert_eq!(d.get(b"AP").unwrap(), doc.get_dictionary(id).unwrap().get(b"AP").unwrap());
+        }
+        let deleted = Document::load_mem(&preview(root, None).unwrap()).unwrap();
+        assert!(annotation_array(&deleted, page).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_groups_stay_read_only() {
+        for case in 0..12 {
+            let (mut doc, page, root, child) = ink_group();
+            match case {
+                0 => { doc.get_dictionary_mut(child).unwrap().remove(b"RT"); }
+                1 => doc.get_dictionary_mut(child).unwrap().set("RT", "R"),
+                2 => doc.get_dictionary_mut(child).unwrap().set("F", 128),
+                3 => { doc.get_dictionary_mut(root).unwrap().remove(b"AP"); }
+                4 => doc.get_dictionary_mut(root).unwrap().set("Popup", Object::Reference(child)),
+                5 => doc.get_dictionary_mut(child).unwrap().set("P", Object::Reference(root)),
+                6 => doc.get_dictionary_mut(page).unwrap().set("Annots", vec![
+                    Object::Reference(root),Object::Reference(child),Object::Reference(child)]),
+                7 => {
+                    let d = doc.get_dictionary_mut(root).unwrap();
+                    d.set("IRT",Object::Reference(child));
+                    d.set("RT","Group");
+                }
+                8 => doc.get_dictionary_mut(root).unwrap().set("GroupNesting", vec![text_string("Group")]),
+                9 => doc.get_dictionary_mut(child).unwrap().set("Subtype","Text"),
+                10 => {
+                    let parent = doc.get_dictionary(page).unwrap().get(b"Parent").unwrap().as_reference().unwrap();
+                    let other = doc.add_object(dictionary! {"Type"=>"Page","Parent"=>Object::Reference(parent),
+                        "Annots"=>vec![Object::Reference(child)]});
+                    doc.get_dictionary_mut(page).unwrap().set("Annots", vec![Object::Reference(root)]);
+                    let pages = doc.get_dictionary_mut(parent).unwrap();
+                    pages.set("Count", 2);
+                    pages.set("Kids", vec![Object::Reference(page), Object::Reference(other)]);
+                }
+                _ => {
+                    let reply = doc.add_object(dictionary! {"Subtype"=>"Text","IRT"=>Object::Reference(child)});
+                    doc.get_dictionary_mut(page).unwrap().set("Annots", vec![Object::Reference(root),
+                        Object::Reference(child),Object::Reference(reply)]);
+                }
+            }
+            let relations = external_exclusions(&doc).unwrap();
+            let objects = annotation_array(&doc, page).unwrap().0;
+            assert!(external_marks(&doc, &objects, page, &relations).is_empty(), "case {case}");
+        }
+    }
+
     #[test]
     fn shared_or_cross_page_linked_foreign_annotations_are_not_admitted() {
         let mut doc = Document::with_version("1.7");
@@ -470,9 +622,9 @@ mod tests {
         let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>Object::Reference(parent)});
         doc.trailer.set("Root",Object::Reference(catalog));
         let excluded = external_exclusions(&doc).unwrap();
-        assert!(excluded.contains(&ink));
-        assert!(excluded.contains(&replied_to));
-        assert!(excluded.contains(&reply));
+        assert!(excluded.blocked.contains(&ink));
+        assert!(excluded.blocked.contains(&replied_to));
+        assert!(excluded.blocked.contains(&reply));
         assert!(external_marks(&doc,&annotation_array(&doc,page1).unwrap().0,page1,&excluded).is_empty());
         assert!(external_marks(&doc,&annotation_array(&doc,page2).unwrap().0,page2,&excluded).is_empty());
     }

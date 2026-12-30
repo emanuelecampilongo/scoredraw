@@ -157,7 +157,7 @@ impl Bounds {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) enum AppearanceKind { Ink, Square }
+pub(crate) enum AppearanceKind { Ink, Square, InkGroup }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct AppearanceTrace { origin: [f32;2], width: f32, points: Arc<Vec<Point>> }
@@ -1565,9 +1565,15 @@ mod tests {
 
     #[test]
     fn appearance_selection_moves_deletes_and_undoes_without_resizing() {
+        for kind in [AppearanceKind::Ink, AppearanceKind::InkGroup] {
+            check_appearance_undo(kind);
+        }
+    }
+
+    fn check_appearance_undo(kind: AppearanceKind) {
         let area = RECT { left: 0, top: 0, right: 1000, bottom: 1000 };
         let settings = Settings::default();
-        let original = Mark::appearance((41,0), AppearanceKind::Ink, [0.2,0.2], [0.4,0.4]);
+        let original = Mark::appearance((41,0), kind, [0.2,0.2], [0.4,0.4]);
         let mut ink = Ink::default();
         let scratch = data::Scratch::new();
         let saver = Saver::start(None).unwrap();

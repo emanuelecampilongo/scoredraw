@@ -343,8 +343,7 @@ pub(super) fn write_pages(doc: &mut Document, source: &ScoreFile, store: &Store,
         let draft = if let Some(draft) = snapshots.get(&path) {
             draft.as_ref()
         } else {
-            let (value, revision, recovered) = data::read_page::<PageMarks>(&path)?;
-            if recovered { return Err("Annotation draft requires explicit recovery before saving this PDF".into()); }
+            let (value, revision) = checked_page_draft(&path, page)?;
             disk = value;
             if revision.is_some() {
                 &disk
@@ -413,8 +412,7 @@ pub(super) fn write_pages(doc: &mut Document, source: &ScoreFile, store: &Store,
         }
         if !page_changed {
             if snapshots.contains_key(&path) && draft.marks.is_empty() {
-                let (old_local, _, recovered) = data::read_page::<PageMarks>(&path)?;
-                if recovered { return Err("Annotation draft requires explicit recovery before saving this PDF".into()); }
+                let (old_local, _) = checked_page_draft(&path, page)?;
                 changed |= !old_local.marks.is_empty();
             }
             continue;

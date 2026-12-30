@@ -184,11 +184,10 @@ fn start_write(hwnd: HWND, app: &mut Reader, destination: Option<PathBuf>, delet
             if deleting {
                 for page in 0..count {
                     let path = store.page_path(&source, page);
-                    let mut draft = match snapshots.get(&path) {
-                        Some(existing) => existing.as_ref().clone(),
-                        None => crate::data::read_page::<crate::ink::PageMarks>(&path)
-                            .map_err(|error| error.to_string())?.0,
-                    };
+                    // Bulk deletion keeps foreign edits. Never derive their new snapshot
+                    // from an older backup without first recovering the damaged draft.
+                    let (mut draft, _) = pdf_edit::checked_page_draft(&path, page + 1)
+                        .map_err(|error| error.to_string())?;
                     draft.marks.retain(|mark| mark.external_id().is_some());
                     snapshots.insert(path, Arc::new(draft));
                 }

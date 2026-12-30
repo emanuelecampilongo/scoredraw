@@ -23,6 +23,18 @@ type EditResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 pub(crate) type Snapshots = HashMap<PathBuf, Arc<PageMarks>>;
 
+pub(crate) fn checked_page_draft(path: &Path, page: u32) -> EditResult<(PageMarks, data::Revision)> {
+    let (draft, revision, recovered) = data::read_page::<PageMarks>(path)?;
+    if recovered {
+        return Err(trf!(
+            "Bozza danneggiata. Apri la pagina {page} per recuperare le annotazioni, poi riprova.",
+            "Damaged draft. Open page {page} to recover the annotations, then try again."
+        ).into());
+    }
+    Ok((draft, revision))
+}
+
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Bookmarks {
     pub entries: Vec<Bookmark>,

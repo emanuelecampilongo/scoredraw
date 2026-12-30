@@ -381,6 +381,7 @@ fn corrupt_recovered_draft_is_not_silently_embedded_in_pdf() {
     let empty = PageMarks::original(Vec::new());
     assert!(serde_json::to_value(&empty).unwrap().is_array());
     std::fs::write(path.with_extension("bak"),serde_json::to_vec(&empty).unwrap()).unwrap();
+    assert!(checked_page_draft(&path, 1).is_err());
     assert!(save_editable(&source,None,&store,None,&Snapshots::new()).is_err());
     assert_eq!(std::fs::read(&fixture.saved).unwrap(),before);
 }

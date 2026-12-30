@@ -1,4 +1,4 @@
-use super::Mark;
+use super::{Mark, PageMarks};
 use crate::data::{self, Revision};
 use std::collections::HashMap;
 use std::io;
@@ -36,23 +36,24 @@ struct Ledger {
 
 struct Entry {
     revision: Revision,
+    admitted: std::collections::BTreeSet<lopdf::ObjectId>,
     pending: Option<Pending>,
     recovered: Option<Recovery>,
 }
 
 struct Recovery {
     path: PathBuf,
-    marks: Arc<Vec<Mark>>,
+    marks: Arc<PageMarks>,
 }
 
 struct Pending {
     id: u64,
-    marks: Arc<Vec<Mark>>,
+    marks: Arc<PageMarks>,
     error: Option<String>,
 }
 
 impl Saver {
-    pub(crate) fn snapshots(&self) -> HashMap<PathBuf, Arc<Vec<Mark>>> {
+    pub(crate) fn snapshots(&self) -> HashMap<PathBuf, Arc<PageMarks>> {
         lock(&self.ledger)
             .pages
             .iter()
@@ -105,20 +106,31 @@ impl Saver {
     pub(super) fn load_with_import(&self, path: &Path, imported: &[Mark]) -> io::Result<(Vec<Mark>, Revision, bool)> {
         if let Some(entry) = lock(&self.ledger).pages.get(path) {
             if let Some(latest) = &entry.pending {
-                return Ok((latest.marks.as_ref().clone(), entry.revision, false));
+                return Ok((latest.marks.marks.clone(), entry.revision, false));
             }
             if let Some(recovery) = &entry.recovered {
-                return Ok((recovery.marks.as_ref().clone(), entry.revision, false));
+                return Ok((recovery.marks.marks.clone(), entry.revision, false));
             }
         }
-        let (mut marks, revision, recovered): (Vec<Mark>, _, _) = data::read_page(path)?;
-        if revision.is_none() {
-            marks.extend_from_slice(imported);
+        let (mut draft, revision, recovered): (PageMarks, _, _) = data::read_page(path)?;
+        let mut present: std::collections::BTreeSet<_> = draft.marks.iter().filter_map(Mark::external_id).collect();
+        for mark in imported {
+            if let Some(id) = mark.external_id() {
+                draft.admitted.insert(id);
+                if !draft.deleted.contains(&id) && present.insert(id) {
+                    draft.marks.push(mark.clone());
+                }
+            } else if revision.is_none() {
+                draft.marks.push(mark.clone());
+            }
         }
-        if let Some(entry) = lock(&self.ledger).pages.get_mut(path) {
-            entry.revision = revision;
-        }
-        Ok((marks, revision, recovered))
+        let mut ledger = lock(&self.ledger);
+        let entry = ledger.pages.entry(path.to_owned()).or_insert(Entry {
+            revision, admitted: Default::default(), pending: None, recovered: None,
+        });
+        entry.revision = revision;
+        entry.admitted = draft.admitted;
+        Ok((draft.marks, revision, recovered))
     }
 
     pub(super) fn submit(
@@ -132,12 +144,16 @@ impl Saver {
         let id = ledger.sequence;
         let entry = ledger.pages.entry(path.clone()).or_insert(Entry {
             revision,
+            admitted: Default::default(),
             pending: None,
             recovered: None,
         });
+        let live = marks.iter().filter_map(Mark::external_id).collect();
+        let deleted = entry.admitted.difference(&live).copied().collect();
+        let draft = PageMarks { version: 1, marks, admitted: entry.admitted.clone(), deleted };
         let previous = entry.pending.replace(Pending {
             id,
-            marks: Arc::new(marks),
+            marks: Arc::new(draft),
             error: None,
         });
         if let Err(error) = self.send(path) {
@@ -295,7 +311,7 @@ enum Saved {
     Recovery(PathBuf),
 }
 
-fn persist_primary(path: &Path, revision: Revision, marks: &Arc<Vec<Mark>>) -> io::Result<Saved> {
+fn persist_primary(path: &Path, revision: Revision, marks: &Arc<PageMarks>) -> io::Result<Saved> {
     let mut outcome = data::write_page(path, revision, marks.as_ref());
     for delay in [15, 40, 80] {
         if !outcome
@@ -344,6 +360,7 @@ mod tests {
         let path = scratch.0.join("0.json");
         let saver = Saver::start(None).unwrap();
         let mark = Mark::Stroke {
+            external: None,
             style: data::Settings::default().pen,
             variable: true,
             points: Arc::new(Vec::new()),
@@ -374,7 +391,7 @@ mod tests {
         assert_eq!(copies.len(), 1);
         assert_eq!(data::read_page::<Vec<Mark>>(&copies[0]).unwrap().0.len(), 1);
         // Save-as/exports to a separate destination can still use snapshots.
-        assert_eq!(saver.snapshots().get(&path).unwrap().len(), 1);
+        assert_eq!(saver.snapshots().get(&path).unwrap().marks.len(), 1);
     }
 
     #[test]
@@ -385,6 +402,7 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let saver = Saver::start(None).unwrap();
         let mark = Mark::Stroke {
+            external: None,
             style: data::Settings::default().pen,
             variable: true,
             points: Arc::new(Vec::new()),
@@ -393,9 +411,32 @@ mod tests {
         let status = saver.barrier().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(matches!(status, SaveStatus::Failed(_)));
         assert!(Saver::wait_for_barrier(Some(saver.barrier().unwrap())).is_err());
-        assert_eq!(saver.snapshots().get(&path).unwrap().len(), 1);
+        assert_eq!(saver.snapshots().get(&path).unwrap().marks.len(), 1);
         assert!(path.is_dir());
     }
+    #[test]
+    fn legacy_draft_merges_external_and_persists_only_admitted_deletions() {
+        let scratch = data::Scratch::new();
+        let path = scratch.0.join("page.json");
+        data::write_json(&path, &Vec::<Mark>::new()).unwrap();
+        let saver = Saver::start(None).unwrap();
+        let mark = Mark::external_stroke((3, 0), data::Settings::default().pen, vec![[0.1, 0.1], [0.2, 0.2]]);
+        let (imported, revision, _) = saver.load_with_import(&path, &[mark.clone()]).unwrap();
+        assert_eq!(imported[0].external_id(), Some((3, 0)));
+        saver.submit(path.clone(), revision, Vec::new()).unwrap();
+        let start = std::time::Instant::now();
+        while matches!(saver.status(), SaveStatus::Saving) {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (draft, _, _) = data::read_page::<PageMarks>(&path).unwrap();
+        assert_eq!(draft.admitted, [(3, 0)].into_iter().collect());
+        assert_eq!(draft.deleted, [(3, 0)].into_iter().collect());
+        let next = Saver::start(None).unwrap();
+        let (reopened, _, _) = next.load_with_import(&path, &[mark]).unwrap();
+        assert!(reopened.is_empty());
+    }
+
 
     #[test]
     fn retains_conflicting_edits_when_revisiting_a_page_and_reuses_the_copy() {
@@ -404,6 +445,7 @@ mod tests {
         data::write_json(&path, &Vec::<Mark>::new()).unwrap();
         let saver = Saver::start(None).unwrap();
         let mark = Mark::Stroke {
+            external: None,
             style: data::Settings::default().pen,
             variable: true,
             points: Arc::new(Vec::new()),
@@ -421,7 +463,7 @@ mod tests {
             .unwrap();
         assert_eq!(recovery_paths(&saver), copies);
         assert_eq!(saver.load(&path).unwrap().0.len(), 2);
-        assert_eq!(data::read_page::<Vec<Mark>>(&copies[0]).unwrap().0.len(), 2);
+        assert_eq!(data::read_page::<PageMarks>(&copies[0]).unwrap().0.marks.len(), 2);
         assert!(data::read_page::<Vec<Mark>>(&path).unwrap().0.is_empty());
 
         let another = scratch.0.join("1.json");

@@ -156,24 +156,152 @@ impl Bounds {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum AppearanceKind { Ink, Square }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct AppearanceTrace { origin: [f32;2], width: f32, points: Arc<Vec<Point>> }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Mark {
     Stroke {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external: Option<lopdf::ObjectId>,
         style: Style,
         variable: bool,
         points: Arc<Vec<Point>>,
     },
     Shape {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        appearance: Option<AppearanceKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        appearance_trace: Option<AppearanceTrace>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external: Option<lopdf::ObjectId>,
         style: Style,
         staff: bool,
         bounds: Bounds,
     },
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PageMarks {
+    version: u8,
+    pub(crate) marks: Vec<Mark>,
+    pub(crate) admitted: std::collections::BTreeSet<lopdf::ObjectId>,
+    pub(crate) deleted: std::collections::BTreeSet<lopdf::ObjectId>,
+}
+
+impl PageMarks {
+    pub(crate) fn original(marks: Vec<Mark>) -> Self {
+        Self { version: 1, marks, ..Self::default() }
+    }
+}
+
+impl Serialize for PageMarks {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Local-only drafts retain the existing on-disk array format for
+        // compatibility with previous releases. Provenance is needed only for imported marks.
+        if self.admitted.is_empty() && self.deleted.is_empty() && self.marks.iter().all(|m| m.external_id().is_none()) {
+            return self.marks.serialize(serializer);
+        }
+        #[derive(Serialize)]
+        struct Versioned<'a> {
+            version: u8,
+            marks: &'a [Mark],
+            admitted: &'a std::collections::BTreeSet<lopdf::ObjectId>,
+            deleted: &'a std::collections::BTreeSet<lopdf::ObjectId>,
+        }
+        Versioned { version: self.version, marks: &self.marks, admitted: &self.admitted, deleted: &self.deleted }.serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for PageMarks {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Legacy(Vec<Mark>),
+            Versioned {
+                version: u8,
+                marks: Vec<Mark>,
+                admitted: std::collections::BTreeSet<lopdf::ObjectId>,
+                deleted: std::collections::BTreeSet<lopdf::ObjectId>,
+            }
+        }
+        match Stored::deserialize(input)? {
+            Stored::Legacy(mut marks) => {
+                for mark in &mut marks { mark.forget_external(); }
+                Ok(Self::original(marks))
+            }
+            Stored::Versioned { version: 1, marks, admitted, deleted } if deleted.is_subset(&admitted) =>
+                Ok(Self { version: 1, marks, admitted, deleted }),
+            _ => Err(serde::de::Error::custom("Unsupported annotation draft version or provenance")),
+        }
+    }
+}
+
+
+
 impl Mark {
+    pub(crate) fn appearance(id: lopdf::ObjectId, kind: AppearanceKind, [a,b]: [f32;2], [c,d]: [f32;2]) -> Self {
+        Self::Shape { appearance: Some(kind), appearance_trace: None, external: Some(id), staff: false,
+            style: Style {color: 0, opacity: 0, width: 0.0},
+            bounds: Bounds {x: a.min(c), y: b.min(d), w: (a-c).abs(), h: (b-d).abs()} }
+    }
+
+    pub(crate) fn appearance_info(&self) -> Option<(AppearanceKind, [f32;2])> {
+        if let Self::Shape { appearance: Some(kind), bounds, .. } = self {
+            Some((*kind, [bounds.x,bounds.y]))
+        } else { None }
+    }
+
+    pub(crate) fn external_id(&self) -> Option<lopdf::ObjectId> {
+        match self { Self::Stroke { external, .. } | Self::Shape { external, .. } => *external }
+    }
+
+    pub(crate) fn forget_external(&mut self) {
+        match self {
+            Self::Stroke { external, .. } => *external = None,
+            Self::Shape { appearance, appearance_trace, external, .. } => {
+                *appearance = None; *appearance_trace = None; *external = None;
+            }
+        }
+    }
+
+    pub(crate) fn external_stroke(id: lopdf::ObjectId, style: Style, positions: Vec<[f32; 2]>) -> Self {
+        Self::Stroke { external: Some(id), style, variable: true, points: Arc::new(positions
+            .into_iter().map(|[x, y]| Point { x, y, pressure: (1.0 - 0.18) / 1.72 }).collect()) }
+    }
+
+    pub(crate) fn external_rectangle_geometry(&self) -> Option<(Style, [f32; 4])> {
+        if let Self::Shape { appearance: None, external: Some(_), style, staff: false, bounds, .. } = self {
+            Some((*style, [bounds.x, bounds.y, bounds.w, bounds.h]))
+        } else { None }
+    }
+    pub(crate) fn external_rectangle(id: lopdf::ObjectId, style: Style, [a, b]: [f32; 2], [c, d]: [f32; 2]) -> Self {
+        Self::Shape { appearance: None, appearance_trace: None, external: Some(id), style, staff: false,
+            bounds: Bounds { x: a.min(c), y: b.min(d), w: (a-c).abs(), h: (b-d).abs() } }
+    }
+
+    pub(crate) fn keep_appearance_hit_geometry(mut self, equivalent: Option<&Self>) -> Self {
+        if let (Self::Shape { bounds, appearance_trace, .. }, Some(Self::Stroke { style, points, .. }))
+            = (&mut self, equivalent)
+        {
+            *appearance_trace = Some(AppearanceTrace {origin: [bounds.x,bounds.y],
+                width: style.width, points: points.clone()});
+        }
+        self
+    }
+
     fn hit(&self, point: Point) -> bool {
         match self {
+            Self::Shape { bounds, appearance_trace: Some(trace), .. } => {
+                let p = Point {x: point.x - (bounds.x - trace.origin[0]), y: point.y - (bounds.y - trace.origin[1]), ..point};
+                let radius = (trace.width * 0.75 + 0.012).clamp(0.01, 0.065);
+                trace.points.first().is_some_and(|first| distance(p,*first,*first) <= radius)
+                    || trace.points.windows(2).any(|line| distance(p,line[0],line[1]) <= radius)
+            }
             Self::Shape { .. } => false,
             Self::Stroke { points, style, .. } => {
                 let radius = (style.width * 0.75 + 0.012).clamp(0.01, 0.065);
@@ -283,6 +411,19 @@ impl Damage {
 }
 
 impl Ink {
+    pub(crate) fn appearance_edits(&self, originals: &[Mark]) -> Vec<crate::pdf_edit::AppearanceEdit> {
+        // Only called on pages with admitted PDF appearance objects, after edits.
+        let committed = self.gesture.as_ref().map_or(self.marks.as_slice(), |g| g.before.as_slice());
+        let current: std::collections::HashMap<_,_> = committed.iter().filter_map(|m|
+            Some((m.external_id()?, m.appearance_info()?.1))).collect();
+        originals.iter().filter_map(|m| {
+            let id = m.external_id()?;
+            let (_, original) = m.appearance_info()?;
+            let origin = current.get(&id).copied();
+            (origin != Some(original)).then_some(crate::pdf_edit::AppearanceEdit {id, origin})
+        }).collect()
+    }
+
     pub fn bind(&mut self, path: Option<PathBuf>, saver: &Saver) -> io::Result<bool> {
         self.bind_with_import(path, saver, &[])
     }
@@ -431,12 +572,12 @@ impl Ink {
     }
 
     pub fn selected_hit(&self, geometry: InkArea, position: POINT) -> bool {
-        let Some(Mark::Shape { bounds, .. }) = self.selected.and_then(|i| self.marks.get(i)) else {
+        let Some(mark @ Mark::Shape { bounds, .. }) = self.selected.and_then(|i| self.marks.get(i)) else {
             return false;
         };
         let rect = bounds.pixels(geometry.page);
         contains(geometry.selection_rect(rect), position)
-            || geometry.resize_hit(rect, position).is_some()
+            || (mark.appearance_info().is_none() && geometry.resize_hit(rect, position).is_some())
             || geometry
                 .trash(rect)
                 .is_some_and(|button| contains(button, position))
@@ -627,6 +768,7 @@ impl Ink {
                     self.damage = Damage::Full;
                 }
                 self.marks.push(Mark::Stroke {
+                    external: None,
                     style,
                     variable: tool == Tool::Pen,
                     points: Arc::new(vec![point]),
@@ -652,6 +794,9 @@ impl Ink {
                     h,
                 };
                 self.marks.push(Mark::Shape {
+                    appearance: None,
+                    appearance_trace: None,
+                    external: None,
                     style,
                     staff,
                     bounds: default,
@@ -687,8 +832,8 @@ impl Ink {
                 let selected = selected
                     .and_then(|(index, bounds)| {
                         let rect = bounds.pixels(area);
-                        geometry
-                            .resize_hit(rect, position)
+                        self.marks[index].appearance_info().is_none()
+                            .then(|| geometry.resize_hit(rect, position)).flatten()
                             .or_else(|| {
                                 contains(geometry.selection_rect(rect), position).then_some((0, 0))
                             })
@@ -875,7 +1020,7 @@ impl Ink {
             draw_mark(&canvas, area, mark, clip);
         }
         if tool == Tool::Select
-            && let Some(Mark::Shape { bounds, .. }) = self.selected.and_then(|i| self.marks.get(i))
+            && let Some(mark @ Mark::Shape { bounds, .. }) = self.selected.and_then(|i| self.marks.get(i))
             && let Some(canvas) = Canvas::new(dc)
         {
             canvas.clip(clip);
@@ -892,7 +1037,7 @@ impl Ink {
             canvas.rectangle(x, y + h - line, w, line, outline);
             canvas.rectangle(x, y, line, h, outline);
             canvas.rectangle(x + w - line, y, line, h, outline);
-            for (_, point) in handles(rect) {
+            for (_, point) in handles(rect).into_iter().filter(|_| mark.appearance_info().is_none()) {
                 canvas.ellipse(
                     around(point, geometry.px(9.0)),
                     0xfff6fbff,
@@ -915,16 +1060,17 @@ impl Ink {
 }
 
 fn draw_mark(canvas: &Canvas, area: RECT, mark: &Mark, clip: RECT) {
+    if mark.appearance_info().is_some() { return; }
     match mark {
         Mark::Stroke {
             style,
             variable,
-            points,
+            points, ..
         } => {
             let scale = (area.right - area.left).min(area.bottom - area.top) as f32;
             let width = style.width * scale;
             let points = stroke_points_in_clip(points, area, clip, width);
-            let samples = stroke_samples(points, area, width, *variable);
+            let samples = stroke_samples(points, area, width, *variable, mark.external_id().is_none());
             draw_stroke_clipped(
                 canvas,
                 &samples,
@@ -936,7 +1082,7 @@ fn draw_mark(canvas: &Canvas, area: RECT, mark: &Mark, clip: RECT) {
         Mark::Shape {
             style,
             staff,
-            bounds,
+            bounds, ..
         } => {
             let rect = bounds.pixels(area);
             let (x, y) = (rect.left as f32, rect.top as f32);
@@ -1011,7 +1157,7 @@ fn stroke_points_in_clip(points: &[Point], area: RECT, clip: RECT, width: f32) -
     &points[first.saturating_sub(3)..(last + 6).min(points.len())]
 }
 
-fn stroke_samples(points: &[Point], area: RECT, width: f32, variable: bool) -> Vec<StrokeSample> {
+fn stroke_samples(points: &[Point], area: RECT, width: f32, variable: bool, smooth: bool) -> Vec<StrokeSample> {
     let (w, h) = (
         (area.right - area.left) as f32,
         (area.bottom - area.top) as f32,
@@ -1035,7 +1181,7 @@ fn stroke_samples(points: &[Point], area: RECT, width: f32, variable: bool) -> V
             }
         })
         .collect();
-    if raw.len() < 3 {
+    if !smooth || raw.len() < 3 {
         return raw;
     }
 
@@ -1216,7 +1362,7 @@ impl Mark {
                 variable, points, ..
             } => {
                 let scale = (area.right - area.left).min(area.bottom - area.top) as f32;
-                let samples = stroke_samples(points, area, style.width * scale, *variable);
+                let samples = stroke_samples(points, area, style.width * scale, *variable, self.external_id().is_none());
                 if !variable {
                     for polygon in highlighter_polygons(&samples) {
                         let [first, rest @ ..] = polygon;
@@ -1418,6 +1564,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn appearance_selection_moves_deletes_and_undoes_without_resizing() {
+        let area = RECT { left: 0, top: 0, right: 1000, bottom: 1000 };
+        let settings = Settings::default();
+        let original = Mark::appearance((41,0), AppearanceKind::Ink, [0.2,0.2], [0.4,0.4]);
+        let mut ink = Ink::default();
+        let scratch = data::Scratch::new();
+        let saver = Saver::start(None).unwrap();
+        ink.bind_with_import(Some(scratch.0.join("proxy.json")), &saver, std::slice::from_ref(&original)).unwrap();
+        let originals = [original];
+        assert!(ink.select_shape(area, POINT { x: 300, y: 300 }));
+        assert!(ink.begin(1, area, POINT { x: 200, y: 200 }, 0.5, Tool::Select, &settings));
+        ink.contact_update(1, area, POINT { x: 300, y: 300 });
+        assert!(ink.appearance_edits(&originals).is_empty(), "don't render each sample");
+        ink.complete_contact();
+        let edits = ink.appearance_edits(&originals);
+        assert_eq!(edits.len(), 1);
+        let [x,y] = edits[0].origin.unwrap();
+        assert!((x-0.3).abs() < 1e-5 && (y-0.3).abs() < 1e-5);
+        let Mark::Shape {bounds, ..} = &ink.marks[0] else { panic!("missing appearance"); };
+        assert!((bounds.w-0.2).abs() < 1e-5 && (bounds.h-0.2).abs() < 1e-5);
+        assert!(ink.select_shape(area, POINT { x: 400, y: 400 }));
+        assert!(ink.delete_selected_shape());
+        assert_eq!(ink.appearance_edits(&originals)[0].origin,None);
+        ink.undo();
+        assert_eq!(ink.appearance_edits(&originals), edits);
+        ink.undo();
+        assert!(ink.appearance_edits(&originals).is_empty());
+        ink.redo();
+        assert_eq!(ink.appearance_edits(&originals), edits);
+    }
+
+
+    #[test]
     fn thin_staff_keeps_large_handles_separate_at_high_dpi() {
         let page = RECT {
             left: 0,
@@ -1465,9 +1644,9 @@ mod tests {
         let clipped = stroke_points_in_clip(&points, area, clip, 80.0);
         assert!(clipped.len() < points.len() / 2);
         let visible = |p: &StrokeSample| p.x + p.radius >= clip.left as f32;
-        let full: Vec<_> = stroke_samples(&points, area, 80.0, true).into_iter()
+        let full: Vec<_> = stroke_samples(&points, area, 80.0, true, true).into_iter()
             .filter(visible).map(|p| (p.x, p.y, p.radius)).collect();
-        let optimised: Vec<_> = stroke_samples(clipped, area, 80.0, true).into_iter()
+        let optimised: Vec<_> = stroke_samples(clipped, area, 80.0, true, true).into_iter()
             .filter(visible).map(|p| (p.x, p.y, p.radius)).collect();
         assert_eq!(full, optimised);
     }
@@ -1729,8 +1908,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(matches!(saver.status(), SaveStatus::Idle));
-        let (saved, _, _) = data::read_page::<Vec<Mark>>(&path).unwrap();
-        assert!(matches!(saved[1], Mark::Shape { bounds, .. } if bounds.y > 0.4));
+        let (saved, _, _) = data::read_page::<PageMarks>(&path).unwrap();
+        assert!(matches!(saved.marks[1], Mark::Shape { bounds, .. } if bounds.y > 0.4));
     }
 
     #[test]
@@ -1763,7 +1942,7 @@ mod tests {
             right: 800,
             bottom: 1200,
         };
-        let sample = stroke_samples(&points, rect, 4.0, true);
+        let sample = stroke_samples(&points, rect, 4.0, true, true);
         assert!(sample.len() > points.len());
         assert_eq!(sample.first().unwrap().x, 80.0);
         assert_eq!(sample.last().unwrap().x, 400.0);

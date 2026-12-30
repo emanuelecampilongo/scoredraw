@@ -74,6 +74,7 @@ pub enum Request {
     Reopen(u64, Vec<ScoreEntry>, Vec<Option<RetainedPdf>>),
     Close(u64),
     Thumbnails(Vec<PageKey>),
+    Appearance(PageKey, u64, Vec<crate::pdf_edit::AppearanceEdit>, Vec<u32>),
     Render {
         first_page_preview: bool,
         pages: Vec<PageKey>,
@@ -83,6 +84,7 @@ pub enum Request {
 pub enum Response {
     Opened(u64, Vec<ScoreInfo>, u32),
     OwnedAnnotations(PageKey, Arc<Vec<crate::ink::Mark>>),
+    AppearanceRendered(PageKey, u64, Result<Arc<Frame>, String>),
     Preview(PageKey, Arc<Frame>),
     Rendered(PageKey, Arc<Frame>),
     Thumbnail(PageKey, Option<Arc<Frame>>),
@@ -135,6 +137,8 @@ fn work(engine: &Pdfium, inbox: Receiver<Request>, cache: Option<ThumbnailCache>
     let mut thumbnails = VecDeque::new();
     let mut session = 0;
     let mut scores = Vec::new();
+    let mut appearances = std::collections::HashMap::<u32, (u64, Vec<crate::pdf_edit::AppearanceEdit>)>::new();
+    let mut scratch = None;
 
     loop {
         let request = if pending.is_empty() && thumbnails.is_empty() {
@@ -155,6 +159,8 @@ fn work(engine: &Pdfium, inbox: Receiver<Request>, cache: Option<ThumbnailCache>
                 thumbnails.clear();
                 session = epoch;
                 scores.clear();
+                appearances.clear();
+                scratch = None;
             }
             Some(request @ (Request::Open(..) | Request::Reopen(..))) => {
                 let (epoch, files, retained) = match request {
@@ -166,6 +172,8 @@ fn work(engine: &Pdfium, inbox: Receiver<Request>, cache: Option<ThumbnailCache>
                 thumbnails.clear();
                 session = epoch;
                 scores.clear();
+                appearances.clear();
+                scratch = None;
                 match open_scores(engine, files, retained) {
                     Ok((new_scores, info, page_count)) => {
                         scores = new_scores;
@@ -182,6 +190,12 @@ fn work(engine: &Pdfium, inbox: Receiver<Request>, cache: Option<ThumbnailCache>
                 if first_page_preview && let Some(&(first, _)) = pending.front() {
                     pending.push_front((first, true));
                 }
+            }
+            Some(Request::Appearance(key, revision, edits, aliases)) => {
+                if key.session != session { continue; }
+                for alias in aliases { appearances.insert(alias, (revision, edits.clone())); }
+                pending.retain(|(old,_)| *old != key);
+                pending.push_front((key, false));
             }
             Some(Request::Thumbnails(pages)) => thumbnails = pages.into(),
             None => {
@@ -229,6 +243,26 @@ fn work(engine: &Pdfium, inbox: Receiver<Request>, cache: Option<ThumbnailCache>
                         if let (Some(cache), Some(frame)) = (&cache, frame) {
                             cache.write(digest, &frame);
                         }
+                        continue;
+                    }
+                    if let Some((revision, edits)) = appearances.get(&key.index) {
+                        let frame = if edits.is_empty() {
+                            if scratch.as_ref().is_some_and(|(index,_,_)| *index == key.index) { scratch = None; }
+                            score.render_editable(pdf_page, key.width, key.height).map(|(frame,_)| frame)
+                        } else {
+                            if scratch.as_ref().is_none_or(|(index, old, _)| *index != key.index || *old != *revision) {
+                                match score.build_appearance_view(engine, pdf_page, edits) {
+                                    Ok(document) => scratch = Some((key.index,*revision,document)),
+                                    Err(error) => {
+                                        notify(Response::AppearanceRendered(key, *revision, Err(error.to_string())));
+                                        continue;
+                                    }
+                                }
+                            }
+                            let (_,_,document) = scratch.as_ref().expect("appearance view built");
+                            score.render_appearance_view(document,pdf_page,key.width,key.height)
+                        };
+                        notify(Response::AppearanceRendered(key, *revision, frame.map(Arc::new).map_err(|error| error.to_string())));
                         continue;
                     }
                     if preview {
@@ -382,6 +416,76 @@ mod tests {
         drop(requests);
         worker.join().unwrap();
     }
+
+
+    #[test]
+    fn appearance_edits_are_revisioned_and_other_pages_keep_the_normal_render_path() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("long-appearance.pdf");
+        let mut pdf = Document::with_version("1.7");
+        let parent = pdf.new_object_id();
+        let bg = pdf.add_object(Stream::new(Dictionary::new(), b"0.3 0.6 0.8 rg 0 0 220 300 re f".to_vec()));
+        let ap = pdf.add_object(Stream::new(dictionary! {
+            "Subtype"=>"Form","BBox"=>vec![0.into(),0.into(),40.into(),30.into()],
+            "Resources"=>dictionary! {"ExtGState"=>dictionary! {"G"=>dictionary! {"ca"=>0.5,"BM"=>"Multiply"}}},
+        }, b"q /G gs 1 1 0 rg 0 0 40 30 re f Q".to_vec()));
+        let annot = pdf.add_object(dictionary! {"Type"=>"Annot","Subtype"=>"Square","F"=>4,
+            "Rect"=>vec![30.into(),130.into(),70.into(),160.into()],"AP"=>dictionary! {"N"=>Object::Reference(ap)}});
+        let mut pages = Vec::new();
+        for index in 0..100 {
+            let mut page = dictionary! {"Type"=>"Page","Parent"=>Object::Reference(parent),"Contents"=>Object::Reference(bg)};
+            if index == 0 { page.set("Annots",vec![Object::Reference(annot)]); }
+            pages.push(Object::Reference(pdf.add_object(page)));
+        }
+        pdf.set_object(parent,dictionary! {"Type"=>"Pages","Count"=>100,"Kids"=>pages,
+            "MediaBox"=>vec![0.into(),0.into(),220.into(),300.into()]});
+        let catalog = pdf.add_object(dictionary! {"Type"=>"Catalog","Pages"=>Object::Reference(parent)});
+        pdf.trailer.set("Root",Object::Reference(catalog));
+        pdf.save(&path).unwrap();
+        let (send, inbox) = channel();
+        let (out, responses) = channel();
+        let worker = std::thread::spawn(move || {
+            let _guard = crate::pdf::TEST_ENGINE_LOCK.lock().unwrap();
+            let engine = open_engine().unwrap();
+            work(&engine, inbox, None, |item| out.send(item).unwrap());
+        });
+        let until = Duration::from_secs(10);
+        let key = PageKey {session: 1,index: 0,width: 330,height: 450};
+        let other = PageKey {index: 99,..key};
+        let alias = PageKey {index: 100,..key};
+        let zoom = PageKey {width: 660,height: 900,..key};
+        send.send(Request::Open(1,vec![ScoreEntry::new(path.clone(),None), ScoreEntry::new(path,None)])).unwrap();
+        assert!(matches!(responses.recv_timeout(until).unwrap(), Response::Opened(1,_,200)));
+        send.send(Request::Render { first_page_preview: false, pages: vec![key] }).unwrap();
+        let Response::OwnedAnnotations(_, marks) = responses.recv_timeout(until).unwrap() else { panic!("proxy not selected"); };
+        assert_eq!(marks[0].external_id(),Some(annot));
+        assert!(marks[0].appearance_info().is_some());
+        let Response::Rendered(_, original) = responses.recv_timeout(until).unwrap() else { panic!("original"); };
+        use crate::pdf_edit::AppearanceEdit;
+        let start = Instant::now();
+        send.send(Request::Appearance(key,1,vec![AppearanceEdit {id: annot,origin: Some([0.6,0.2])}],vec![key.index,alias.index])).unwrap();
+        let Response::AppearanceRendered(_,1,Ok(moved)) = responses.recv_timeout(until).unwrap() else { panic!("move"); };
+        let move_elapsed = start.elapsed();
+        assert_ne!(original.pixels,moved.pixels);
+        let start = Instant::now();
+        send.send(Request::Render {first_page_preview:false,pages:vec![other,zoom,alias]}).unwrap();
+        assert!(matches!(responses.recv_timeout(until).unwrap(),Response::Rendered(k,_) if k == other));
+        let other_elapsed = start.elapsed();
+        assert!(matches!(responses.recv_timeout(until).unwrap(),Response::AppearanceRendered(k,1,Ok(_)) if k == zoom));
+        let zoom_elapsed = start.elapsed()-other_elapsed;
+        let Response::AppearanceRendered(k,1,Ok(duplicated)) = responses.recv_timeout(until).unwrap() else { panic!("alias preview"); };
+        assert_eq!(k,alias); assert_eq!(duplicated.pixels,moved.pixels);
+        send.send(Request::Appearance(key,2,vec![AppearanceEdit {id: annot,origin: None}],vec![key.index,alias.index])).unwrap();
+        let Response::AppearanceRendered(_,2,Ok(deleted)) = responses.recv_timeout(until).unwrap() else { panic!("delete"); };
+        assert_ne!(deleted.pixels,moved.pixels);
+        send.send(Request::Appearance(key,3,vec![],vec![key.index,alias.index])).unwrap();
+        let Response::AppearanceRendered(_,3,Ok(undone)) = responses.recv_timeout(until).unwrap() else { panic!("undo"); };
+        assert_eq!(original.pixels,undone.pixels);
+        drop(send);
+        worker.join().unwrap();
+        eprintln!("100-page vector proxy: move {move_elapsed:?}; unrelated page {other_elapsed:?}; cached proxy zoom {zoom_elapsed:?}");
+    }
+
 
     #[test]
     fn renders_the_first_physical_page_of_the_next_range() {

@@ -58,7 +58,7 @@ pub struct Score<'a> {
     document: PdfDocument<'a>,
     pub first_page: u32,
     pub count: u32,
-    owned_pdf_marks: OnceCell<HashMap<u32, Vec<(String, Mark)>>>,
+    owned_pdf_marks: OnceCell<HashMap<u32, crate::pdf_edit::EditablePage>>,
     imported_pages: RefCell<HashMap<u32, Arc<Vec<Mark>>>>,
 }
 
@@ -100,33 +100,60 @@ impl<'a> Score<'a> {
     pub fn render_editable(&self, pdf_page: u32, width: u32, height: u32)
         -> PdfResult<(Frame, Option<Arc<Vec<Mark>>>)> {
         let mut page = self.document.pages().get(pdf_page.try_into()?)?;
-        // Ordinary PDFs never go through the full-file parser. First inspect names on
-        // only the page the worker needs, and parse native metadata once per document.
+        use pdfium_render::prelude::PdfPageAnnotationType::{Ink, Square};
+        // Only pages with likely editable annotations trigger a full-file parse.
         if self.owned_pdf_marks.get().is_none()
-            && page.annotations().iter().any(|a| a.name().is_some_and(|s| s.starts_with("ScoreDraw-mark-")))
+            && page.annotations().iter().any(|a| matches!(a.annotation_type(), Ink | Square)
+                || a.name().is_some_and(|s| s.starts_with("ScoreDraw-mark-")))
         {
             self.owned_pdf_marks.get_or_init(|| {
-                crate::pdf_edit::read_owned_from(self.retained.reader()).unwrap_or_default()
+                crate::pdf_edit::read_editable_from(self.retained.reader()).unwrap_or_default()
             });
         }
-        if let Some(known) = self.owned_pdf_marks.get().and_then(|marks| marks.get(&pdf_page)) {
-            // Remove known editable marks only from this worker's in-memory PDF handle.
-            // The independently drawn local layer stays editable; foreign PDF objects are untouched.
-            page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
-            let known_names = known.iter().map(|(name, _)| name.as_str())
-                .collect::<std::collections::HashSet<_>>();
-            for i in page.annotations().as_range().rev() {
-                let a = page.annotations_mut().get(i)?;
-                if a.name().is_some_and(|name| known_names.contains(name.as_str())) {
-                    page.annotations_mut().delete_annotation(a)?;
+        if !self.imported_pages.borrow().contains_key(&pdf_page)
+            && let Some(known) = self.owned_pdf_marks.get().and_then(|marks| marks.get(&pdf_page))
+        {
+            let count = page.annotations().len() as usize;
+            let aligned = count == known.count && known.marks.iter().all(|(index, name, mark)| {
+                let Ok(annotation) = page.annotations().get(*index as _) else { return false; };
+                if let Some(name) = name { return annotation.name().as_ref() == Some(name); }
+                mark.external_id().is_some() && match mark {
+                    Mark::Stroke { .. } => annotation.annotation_type() == Ink,
+                    Mark::Shape { .. } => annotation.annotation_type() == Square,
                 }
-            }
-            self.imported_pages.borrow_mut().entry(pdf_page).or_insert_with(|| {
-                Arc::new(known.iter().map(|(_, mark)| mark.clone()).collect())
             });
+            if aligned {
+                page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+                for (index, _, _) in known.marks.iter().rev() {
+                    let annotation = page.annotations_mut().get(*index as _)?;
+                    page.annotations_mut().delete_annotation(annotation)?;
+                }
+                let allow_proxies = !known.proxies.is_empty()
+                    && self.source.path.metadata().is_ok_and(|info| info.len() <= crate::pdf_edit::MAX_APPEARANCE_PREVIEW_BYTES);
+                self.imported_pages.borrow_mut().insert(pdf_page,
+                    Arc::new(known.marks.iter().map(|(_, _, mark)| mark.clone())
+                        .chain(known.proxies.iter().filter(|(index, mark)| {
+                            allow_proxies
+                                && (*index < count) && mark.appearance_info().is_some()
+                        }).map(|(_, mark)| mark.clone())).collect()));
+            }
         }
+
         let marks = self.imported_pages.borrow().get(&pdf_page).cloned();
         Ok((self.raster_page(&page, width, height)?, marks))
+    }
+
+    pub(crate) fn build_appearance_view(&self, engine: &'a Pdfium, page: u32,
+        edits: &[crate::pdf_edit::AppearanceEdit]) -> PdfResult<PdfDocument<'a>> {
+        self.retained.verify()?;
+        let bytes = crate::pdf_edit::appearance_preview_from(self.retained.reader(), page, edits)?;
+        self.retained.verify()?;
+        Ok(engine.load_pdf_from_byte_vec(bytes, None)?)
+    }
+
+    pub(crate) fn render_appearance_view(&self, document: &PdfDocument<'_>, page: u32,
+        width: u32, height: u32) -> PdfResult<Frame> {
+        self.raster_page(&document.pages().get(page.try_into()?)?, width, height)
     }
 
     fn raster_page(&self, page: &pdfium_render::prelude::PdfPage<'_>, width: u32, height: u32)
@@ -233,7 +260,7 @@ mod annotation_tests {
             {"kind":"stroke","style":{"color":255,"opacity":186,"width":0.04},"variable":true,
                 "points":[{"x":0.2,"y":0.2,"pressure":0.35},{"x":0.7,"y":0.65,"pressure":0.9}]}
         ])).unwrap();
-        let snapshots = [(store.page_path(&source, 0), Arc::new(marks))].into_iter().collect();
+        let snapshots = [(store.page_path(&source, 0), Arc::new(crate::ink::PageMarks::original(marks)))].into_iter().collect();
         assert!(crate::pdf_edit::save_editable(&source, Some(&copy), &store, None, &snapshots).unwrap());
         let before = std::fs::read(&copy).unwrap();
 

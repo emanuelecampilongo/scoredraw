@@ -772,6 +772,8 @@ struct Reader {
     annotation_job: Option<mpsc::Receiver<std::result::Result<annotations::Saved, String>>>,
     annotations_hidden: bool,
     annotation_marks: HashMap<u32, Arc<Vec<crate::ink::Mark>>>,
+    appearance_changes: HashMap<u32, (u64, Vec<crate::pdf_edit::AppearanceEdit>)>,
+    appearance_revision: u64,
     scene_transition: Option<SceneTransition>,
     welcome_logo: Option<canvas::Bitmap>,
     recent: Vec<ReadingPosition>,
@@ -1323,6 +1325,7 @@ impl Reader {
         self.radial.begin_document_load(keep_chrome);
         self.scene_transition = None;
         self.annotation_marks.clear();
+        self.appearance_changes.clear();
         self.annotations_hidden = false;
         self.session += 1;
         self.resume_page = None;
@@ -1533,7 +1536,7 @@ impl Reader {
                 Response::Preview(key, frame)
                     if self.desired == Some(key)
                         && self.queued.contains(&key)
-                        && self.visible.is_none() =>
+                        && self.visible.is_none() && !self.appearance_changes.contains_key(&key.index) =>
                 {
                     self.present(hwnd, key, frame);
                     changed = true;
@@ -1542,7 +1545,24 @@ impl Reader {
                     self.annotation_marks.insert(key.index, marks);
                 }
                 Response::Thumbnail(key, frame) => self.thumbnail(hwnd, key, frame),
-                Response::Rendered(key, frame) if self.queued.contains(&key) => {
+                Response::AppearanceRendered(key, rev, result)
+                    if key.session == self.session
+                        && self.appearance_changes.get(&key.index).is_some_and(|(expected,_)| *expected == rev) => {
+                    self.queued.retain(|queued| *queued != key);
+                    match result {
+                        Ok(frame) => {
+                            self.cache.insert(key, frame.clone());
+                            if self.desired == Some(key) {
+                                if self.ink.is_drawing() { self.defer_view_refresh(hwnd); }
+                                else { self.present(hwnd, key, frame); changed = true; }
+                            }
+                        }
+                        Err(error) => self.notify(hwnd, trf!("Impossibile aggiornare l’aspetto PDF: {error}",
+                            "Couldn't update the PDF appearance: {error}")),
+                    }
+                }
+                Response::Rendered(key, frame) if self.queued.contains(&key)
+                    && !self.appearance_changes.contains_key(&key.index) => {
                     self.queued.retain(|queued| *queued != key);
                     self.cache.insert(key, frame.clone());
                     if key.index.abs_diff(self.selected) <= 2 {
@@ -1808,12 +1828,10 @@ impl Reader {
                     ),
                 }
             }
-            if self.recovered_page {
-                self.save_ink(hwnd);
-            }
         }
         self.ink.set_hidden(self.annotations_hidden);
         self.visible = Some((key, frame));
+        if previous != Some((key.session, key.index)) { self.sync_appearance(hwnd); if self.recovered_page { self.save_ink(hwnd); } }
         if previous.is_none() {
             if !self.radial.showing_during_load() { self.reveal_utilities(hwnd); }
             let layout = Layout::new(hwnd, self.fullscreen.is_some());
@@ -1906,8 +1924,37 @@ impl Reader {
         self.prepared_neighbors.len() != before
     }
 
+    fn appearance_aliases(&self, index: u32) -> Vec<u32> {
+        let Some(current) = self.scores.iter().find(|score| score.first_page <= index && index - score.first_page < score.count)
+            else { return vec![index] };
+        let Some(source) = current.source.as_ref() else { return vec![index] };
+        let page = current.pdf_page(index);
+        self.scores.iter().filter(|score| score.source.as_ref() == Some(source))
+            .filter_map(|score| score.index(page)).collect()
+    }
+    fn sync_appearance(&mut self, hwnd: HWND) {
+        let Some(visible) = self.visible.as_ref().map(|(key,_)| *key) else { return; };
+        let key = self.desired.filter(|key| key.index == visible.index).unwrap_or(visible);
+        let Some(original) = self.annotation_marks.get(&key.index).cloned() else { return; };
+        if !original.iter().any(|mark| mark.appearance_info().is_some()) { return; }
+        let edits = self.ink.appearance_edits(&original);
+        if self.appearance_changes.get(&key.index).map(|(_,old)| old.as_slice()).unwrap_or_default() == edits {
+            return;
+        }
+        let Some(worker) = &self.requests else { return; };
+        self.appearance_revision = self.appearance_revision.wrapping_add(1);
+        let revision = self.appearance_revision;
+        let aliases = self.appearance_aliases(key.index);
+        if worker.send(Request::Appearance(key, revision, edits.clone(), aliases.clone())).is_err() { return; }
+        for alias in &aliases { self.appearance_changes.insert(*alias, (revision, edits.clone())); self.annotation_marks.entry(*alias).or_insert_with(|| original.clone()); }
+        self.cache.retain(|old,_| !aliases.contains(&old.index));
+        self.prepared_neighbors.retain(|old,_| !aliases.contains(&old.index));
+        repaint(hwnd);
+    }
+
     fn save_ink(&mut self, hwnd: HWND) -> bool {
         self.mark_pdf_dirty(hwnd);
+        if self.ink.has_unsaved() { self.sync_appearance(hwnd); }
         if self.ink.has_unsaved() && self.invalidate_saved_ink_aliases() {
             self.schedule_neighbor(hwnd);
         }
@@ -4336,6 +4383,31 @@ mod tests {
             reader.draw_radial(dc, &layout, viewport, &SaveStatus::Idle);
         });
     }
+
+    #[test]
+    fn late_appearance_frames_cannot_replace_the_latest_page_revision() {
+        let (tx, rx) = mpsc::channel();
+        let key = PageKey {session: 7,index: 2,width: 20,height: 20};
+        let stale_session = PageKey {session: 6,..key};
+        let old = Arc::new(Frame {width: 20,height: 20,pixels: vec![111;1600]});
+        let latest = Arc::new(Frame {width: 20,height: 20,pixels: vec![222;1600]});
+        let mut reader = Reader {
+            session: 7, responses: Some(rx), queued: vec![key],
+            appearance_changes: HashMap::from([(2,(4,Vec::new()))]),
+            ..Reader::default()
+        };
+        tx.send(Response::AppearanceRendered(stale_session,4,Ok(old.clone()))).unwrap();
+        tx.send(Response::AppearanceRendered(key,3,Ok(old.clone()))).unwrap();
+        tx.send(Response::Rendered(key,old)).unwrap();
+        reader.receive(HWND::default());
+        assert!(reader.cache.is_empty());
+        assert_eq!(reader.queued,vec![key]);
+        tx.send(Response::AppearanceRendered(key,4,Ok(latest.clone()))).unwrap();
+        reader.receive(HWND::default());
+        assert!(Arc::ptr_eq(&reader.cache[&key],&latest));
+        assert!(reader.queued.is_empty());
+    }
+
 
     #[test]
     fn executable_embeds_separate_icons_for_the_app_and_pdfs() {

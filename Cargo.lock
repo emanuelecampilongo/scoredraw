@@ -960,6 +960,7 @@ name = "scoredraw"
 version = "0.4.47"
 dependencies = [
  "cpal",
+ "flate2",
  "lopdf",
  "pdfium-render",
  "serde",

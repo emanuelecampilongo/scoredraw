@@ -41,10 +41,16 @@ A compatible pen can switch to **Eraser** when you use its eraser end or barrel 
 | What you intend | Command and result |
 | --- | --- |
 | See the printed score for a moment | **Edit → Annotations → Hide ScoreDraw annotations**. This changes only what ScoreDraw displays. Choose **Show ScoreDraw annotations** to bring them back. |
-| Start one page again | **Edit → Annotations → Delete annotations → Current page**. This clears ScoreDraw marks on the page. Use **File → Save** if you want to update the PDF. |
+| Start one page again | **Edit → Annotations → Delete annotations → Current page**. This clears editable marks on the page, including supported PDF annotations. Use **File → Save** if you want to update the PDF. |
 | Remove all ScoreDraw annotations from the file | **Edit → Annotations → Delete annotations → Entire PDF**. Confirmation updates the current PDF directly. This targets ScoreDraw marks, not external comments, links or form fields. |
 
 > [!WARNING]
 > The **Entire PDF** delete action cannot be undone. ScoreDraw also cannot hide or erase marks that have already been made permanent, because they are part of the page content.
 
 Next: [Save, share, and recover](saving.md)
+
+## Marks made in other PDF apps
+
+ScoreDraw can edit compatible PDF ink strokes and filled rectangles. Use the eraser on an imported ink stroke, or **Select** to move or delete an imported rectangle. For some marks with more complex appearances, such as a highlight blended with the page or a rectangle with a separate border and fill, **Select** offers move and delete without converting their appearance to ScoreDraw ink. These marks do not show resize handles or style controls. During a drag, the selection outline moves first; the mark catches up when you release. **Undo** and **Redo** work on these edits.
+
+Unchanged annotations keep their original PDF appearance. Text highlights, comments, links, forms, locked or linked marks, and appearances ScoreDraw cannot safely edit remain in the PDF as before. Complex PDF appearances are left visible but not editable in files larger than 64 MiB. **Hide ScoreDraw annotations** does not hide these native PDF appearances. **Entire PDF** deletion still targets only ScoreDraw annotations. To keep the source untouched, choose **Save as**.

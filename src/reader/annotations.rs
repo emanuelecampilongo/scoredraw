@@ -125,8 +125,8 @@ pub(super) fn delete_dialog(hwnd: HWND, state: &RefCell<Reader>) {
     }
     let controls = [
         Control::label(101, [13, 12, 340, 37],
-            tr!("Elimina gli appunti di ScoreDraw, non i commenti esterni, i link o i campi del modulo.",
-                "Remove ScoreDraw marks, not external comments, links or form fields.")),
+            tr!("Pagina corrente: segni modificabili. Intero PDF: solo gli appunti di ScoreDraw.",
+                "Current page removes editable marks. Entire PDF removes ScoreDraw marks only.")),
         Control::button(1, [13, 55, 108, 27], tr!("Pagina corrente", "Current page")),
         Control::button(3, [126, 55, 118, 27], tr!("Intero PDF…", "Entire PDF…")),
         Control::button(2, [250, 55, 90, 27], tr!("Annulla", "Cancel")),
@@ -182,9 +182,15 @@ fn start_write(hwnd: HWND, app: &mut Reader, destination: Option<PathBuf>, delet
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             Saver::wait_for_barrier(barrier).map_err(|error| error.to_string())?;
             if deleting {
-                let empty = Arc::new(Vec::new());
                 for page in 0..count {
-                    snapshots.insert(store.page_path(&source, page), empty.clone());
+                    let path = store.page_path(&source, page);
+                    let mut draft = match snapshots.get(&path) {
+                        Some(existing) => existing.as_ref().clone(),
+                        None => crate::data::read_page::<crate::ink::PageMarks>(&path)
+                            .map_err(|error| error.to_string())?.0,
+                    };
+                    draft.marks.retain(|mark| mark.external_id().is_some());
+                    snapshots.insert(path, Arc::new(draft));
                 }
             }
             // Editable Save must carry local bookmark changes too: publishing creates

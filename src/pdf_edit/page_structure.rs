@@ -311,7 +311,7 @@ mod tests{
         let scratch=data::Scratch::new();let path=scratch.0.join("score.pdf");fixture(&path,2,false);
         let(source,_)=ScoreFile::open(&path).unwrap();let store=Store::at(scratch.0.join("state"));
         let marks:Vec<Mark>=serde_json::from_value(serde_json::json!([{"kind":"stroke","variable":false,"style":{"color":255,"opacity":255,"width":0.01},"points":[{"x":0.2,"y":0.3,"pressure":1.0},{"x":0.4,"y":0.6,"pressure":1.0}]}])).unwrap();
-        let snapshots=HashMap::from([(store.page_path(&source,0),Arc::new(marks))]);
+        let snapshots=HashMap::from([(store.page_path(&source,0),Arc::new(PageMarks::original(marks)))]);
         let mut p=Plan::new(2);p.select(0,false,false);p.rotate(90);p.duplicate();
         assert!(save_structure(&source,&store,&p,&snapshots).unwrap());
         let reopened=editable::read_owned_from(std::fs::File::open(&path).unwrap()).unwrap();

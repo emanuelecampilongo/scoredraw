@@ -1,5 +1,5 @@
 use crate::data::{self, ScoreFile, Store};
-use crate::ink::Mark;
+use crate::ink::{Mark, PageMarks};
 use lopdf::{
     Dictionary, Document, Object, ObjectId, Stream, decode_text_string, dictionary, text_string,
 };
@@ -14,11 +14,14 @@ use windows::Win32::Foundation::RECT;
 
 mod editable;
 pub(crate) mod page_structure;
-pub(crate) use editable::read_owned_from;
+#[cfg(test)]
+#[path = "pdf_edit/interop_export_tests.rs"]
+mod interop_export_tests;
+pub(crate) use editable::{AppearanceEdit, EditablePage, MAX_APPEARANCE_PREVIEW_BYTES, appearance_preview_from, read_editable_from};
 
 type EditResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-pub type Snapshots = HashMap<PathBuf, Arc<Vec<Mark>>>;
+pub(crate) type Snapshots = HashMap<PathBuf, Arc<PageMarks>>;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Bookmarks {
@@ -657,6 +660,20 @@ impl PageGeometry {
         [a * x + c * y + e, b * x + d * y + f]
     }
 
+    fn unproject(&self, x: f32, y: f32) -> Option<[f32; 2]> {
+        let [a, b, c, d, e, f] = self.matrix;
+        let delta = a * d - b * c;
+        let u = (d * (x - e) - c * (y - f)) / delta / self.area.right as f32;
+        let v = (a * (y - f) - b * (x - e)) / delta / self.area.bottom as f32;
+        ((-0.00001..=1.00001).contains(&u) && (-0.00001..=1.00001).contains(&v))
+            .then(|| [u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)])
+    }
+
+    fn stroke_scale(&self) -> f32 {
+        let [a, b, c, d, _, _] = self.matrix;
+        a.hypot(b).min(c.hypot(d)) * self.area.right.min(self.area.bottom) as f32
+    }
+
     fn clip(&self, [a, b, c, d]: [f32; 4]) -> [f32; 4] {
         [a.max(self.limits[0]), b.max(self.limits[1]),
             c.min(self.limits[2]), d.min(self.limits[3])]
@@ -829,7 +846,7 @@ mod tests {
         }]))
         .unwrap();
         let local_page = store.page_path(&source, 0);
-        let snapshots: Snapshots = [(local_page.clone(), Arc::new(marks))]
+        let snapshots: Snapshots = [(local_page.clone(), Arc::new(PageMarks::original(marks)))]
             .into_iter()
             .collect();
         export(&source, &output, &store, Some(&bookmarks), Some(&snapshots)).unwrap();

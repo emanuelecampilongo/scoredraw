@@ -302,7 +302,7 @@ fn open_scores(
             scores.push(WorkerScore::Placeholder { first_page: page_count, title: title.clone(), note: note.clone() });
             info.push(ScoreInfo { title: title.clone(), source: None, retained: None,
                 first_page: page_count, count: 1, pdf_start: 0, pdf_count: 1, entry });
-            page_count = page_count.checked_add(1).ok_or(tr!("Troppi brani.", "Too many pieces."))?;
+            page_count = page_count.checked_add(1).ok_or(tr!("Troppe pagine nella scaletta.", "Too many pages in the setlist."))?;
             continue;
         }
         let file = entry.pdf_path().ok_or(tr!("PDF non disponibile.", "PDF unavailable."))?;
@@ -341,8 +341,8 @@ fn open_scores(
             entry,
         });
         page_count = page_count.checked_add(count).ok_or(tr!(
-            "Troppi spartiti nella sequenza.",
-            "Too many scores in the playlist."
+            "Troppe pagine nella scaletta.",
+            "Too many pages in the setlist."
         ))?;
         scores.push(WorkerScore::Pdf(score, start - 1));
     }

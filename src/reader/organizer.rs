@@ -9,6 +9,24 @@ pub(crate) const RESULT:u32=WM_APP+49;
 pub(crate) const ADD:u32=WM_APP+50;
 pub(crate) const EXIT:u32=WM_APP+51;
 
+fn page_summary(count: usize, selected: usize, compact: bool, english: bool) -> String {
+    let pages = match (english, count) {
+        (true, 1) => "page",
+        (true, _) => "pages",
+        (false, 1) => "pagina",
+        (false, _) => "pagine",
+    };
+    if compact {
+        return format!("{count} {pages} · {selected} sel.");
+    }
+    let label = match (english, selected) {
+        (true, _) => "selected",
+        (false, 1) => "selezionata",
+        (false, _) => "selezionate",
+    };
+    format!("{count} {pages}  ·  {selected} {label}")
+}
+
 pub(super) struct Organizer {
     pub plan:Plan,
     source:ScoreFile,
@@ -357,16 +375,16 @@ impl Reader {
             if org.job.is_some(){
                 text_left(dc,a.summary,tr!("Elaborazione del PDF…","Processing PDF…"),MUTED,px(13));
             }else{
-                let counts=trf!("{count} pagine  ·  {selected} selezionate","{count} pages  ·  {selected} selected");
-                if a.summary.right-a.summary.left>=px(440){
+                let compact = a.summary.right-a.summary.left < px(440);
+                let counts = page_summary(count, selected, compact, crate::language::english());
+                if !compact {
                     let split=a.summary.right-px(225);
                     text_left(dc,RECT{right:split-px(8),..a.summary},&name,MUTED,px(14));
                     text(dc,RECT{left:split,..a.summary},&counts,MUTED,px(13));
                 }else{
                     let mid=(a.summary.top+a.summary.bottom)/2;
-                    let concise=trf!("{count} pagine · {selected} sel.","{count} pages · {selected} sel.");
                     text_left(dc,RECT{bottom:mid,..a.summary},&name,MUTED,px(13));
-                    text_left(dc,RECT{top:mid,..a.summary},&concise,MUTED,px(12));
+                    text_left(dc,RECT{top:mid,..a.summary},&counts,MUTED,px(12));
                 }
             }
         }
@@ -463,7 +481,7 @@ impl Reader {
     }
     pub(in crate::reader) fn receive_organizer(&mut self,hwnd:HWND){
         let Some(org)=&mut self.browser.organizer else{return};let Some(rx)=&org.job else{return};
-        let result=match rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(_)=>Err(tr!("Operazione interrotta.","Operation interrupted.").into())};
+        let result=match rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(_)=>Err(tr!("Operazione interrotta.","The operation stopped.").into())};
         org.job=None;self.original_export=false;
         let close_window=std::mem::take(&mut org.close_window_after_save);
         match result{
@@ -530,6 +548,17 @@ pub(crate) fn exit_dialog(hwnd:HWND,state:&RefCell<Reader>,window:bool){
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    fn page_summary_agrees_with_each_count_in_both_layouts() {
+        assert_eq!(page_summary(1, 1, false, false), "1 pagina  ·  1 selezionata");
+        assert_eq!(page_summary(3, 1, false, false), "3 pagine  ·  1 selezionata");
+        assert_eq!(page_summary(3, 0, false, false), "3 pagine  ·  0 selezionate");
+        assert_eq!(page_summary(1, 0, false, true), "1 page  ·  0 selected");
+        assert_eq!(page_summary(3, 2, false, true), "3 pages  ·  2 selected");
+        assert_eq!(page_summary(1, 1, true, true), "1 page · 1 sel.");
+        assert_eq!(page_summary(1, 1, true, false), "1 pagina · 1 sel.");
+    }
+
     #[test]
     fn lost_organizer_completion_releases_job_without_input() {
         let hwnd = unsafe { CreateWindowExW(

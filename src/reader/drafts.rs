@@ -514,6 +514,37 @@ mod tests {
     }
 
     #[test]
+    fn close_save_keeps_a_damaged_page_and_its_backup_until_recovery() {
+        let scratch = data::Scratch::new();
+        let store = Store::at(scratch.0.join("state"));
+        let path = scratch.0.join("score.pdf");
+        minimal_pdf(&path);
+        let file = ScoreFile::open(&path).unwrap().0;
+        let draft = store.page_path(&file, 0);
+        let backup = draft.with_extension("bak");
+        fs::create_dir_all(draft.parent().unwrap()).unwrap();
+        fs::write(&draft, b"[broken").unwrap();
+        fs::write(&backup, b"[]").unwrap();
+        let original = fs::read(&path).unwrap();
+
+        let outcome = run_close_batch(&store, vec![file.clone()], true, Vec::new());
+        let error = outcome.error.unwrap();
+        assert!(error.contains("page 1 ") || error.contains("pagina 1 "));
+        assert!(outcome.completed.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read(&draft).unwrap(), b"[broken");
+        assert_eq!(fs::read(&backup).unwrap(), b"[]");
+
+        let (marks, revision, recovered) = data::read_page::<Vec<crate::ink::Mark>>(&draft).unwrap();
+        assert!(recovered);
+        data::write_page(&draft, revision, &marks).unwrap();
+        let retry = run_close_batch(&store, vec![file], true, Vec::new());
+        assert!(retry.error.is_none());
+        assert_eq!(retry.completed.len(), 1);
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
     fn unreadable_draft_is_not_clean_and_cannot_be_committed_or_discarded() {
         let scratch = data::Scratch::new();
         let store = Store::at(scratch.0.join("state"));

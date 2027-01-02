@@ -795,6 +795,7 @@ struct Reader {
     queued: Vec<PageKey>,
     status: String,
     fullscreen: Option<WINDOWPLACEMENT>,
+    fullscreen_frame: Option<chrome::WindowFrameInsets>,
     touch: Touch,
     wheel: PageWheel,
     trackpad: Option<trackpad::Trackpad>,
@@ -2761,7 +2762,7 @@ impl Reader {
                 if !self.concert || self.total == 0 {
                     SetThreadExecutionState(ES_CONTINUOUS);
                 }
-                chrome::restore_windowed(hwnd, &placement);
+                chrome::restore_windowed(hwnd, &placement, self.fullscreen_frame.take().unwrap_or_default());
             } else {
                 let mut placement = WINDOWPLACEMENT {
                     length: size_of::<WINDOWPLACEMENT>() as u32,
@@ -2777,6 +2778,7 @@ impl Reader {
                 {
                     return;
                 }
+                self.fullscreen_frame = Some(chrome::WindowFrameInsets::capture(hwnd));
                 self.fullscreen = Some(placement);
                 SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
                 chrome::enter_fullscreen(hwnd, monitor.rcMonitor);

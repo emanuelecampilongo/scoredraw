@@ -213,7 +213,42 @@ pub(super) fn enter_fullscreen(hwnd: HWND, bounds: RECT) {
     mark_shell_fullscreen(hwnd, true);
 }
 
-pub(super) fn restore_windowed(hwnd: HWND, placement: &WINDOWPLACEMENT) {
+// Preserve the invisible DWM resizing insets from the real windowed frame.
+// A maximized restore can otherwise retain the full-monitor outer bounds
+// after the shell temporarily lowered its taskbar during fullscreen.
+#[derive(Clone, Copy, Default)]
+pub(super) struct WindowFrameInsets {
+    edges: [i32; 4],
+    dpi: u32,
+}
+
+impl WindowFrameInsets {
+    pub(super) fn capture(hwnd: HWND) -> Self {
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+        let mut outer = RECT::default();
+        let mut visible = RECT::default();
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(1);
+        let edges = unsafe {
+            if GetWindowRect(hwnd, &mut outer).is_ok()
+                && DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&mut visible as *mut RECT).cast(), size_of::<RECT>() as u32).is_ok()
+            {
+                [visible.left - outer.left, visible.top - outer.top,
+                    outer.right - visible.right, outer.bottom - visible.bottom].map(|n| n.clamp(0, 64))
+            } else { [0; 4] }
+        };
+        Self { edges, dpi }
+    }
+
+    fn maximized_bounds(self, work: RECT, dpi: u32) -> RECT {
+        let factor = dpi.max(1) as f32 / self.dpi.max(1) as f32;
+        let [left, top, right, bottom] = self.edges.map(|n| (n as f32 * factor).round() as i32);
+        RECT { left: work.left - left, top: work.top - top,
+            right: work.right + right, bottom: work.bottom + bottom }
+    }
+}
+
+pub(super) fn restore_windowed(hwnd: HWND, placement: &WINDOWPLACEMENT, frame: WindowFrameInsets) {
     // Restore the frame before applying workspace-relative WINDOWPLACEMENT.
     // Mark as non-fullscreen before the native resize and maximize sequence.
     mark_windowed(hwnd);
@@ -222,8 +257,18 @@ pub(super) fn restore_windowed(hwnd: HWND, placement: &WINDOWPLACEMENT) {
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0,
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         let _ = SetWindowPlacement(hwnd, placement);
-        if placement.showCmd == SW_SHOWMAXIMIZED.0 as u32 && !IsZoomed(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        if placement.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
+            if !IsZoomed(hwnd).as_bool() { let _ = ShowWindow(hwnd, SW_MAXIMIZE); }
+            let display = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(display, &mut monitor).as_bool() {
+                let bounds = frame.maximized_bounds(monitor.rcWork, GetDpiForWindow(hwnd));
+                // The native placement contains the restored (not maximized)
+                // rectangle; explicitly restore the maximized work-area size.
+                let _ = SetWindowPos(hwnd, None, bounds.left, bounds.top,
+                    bounds.right - bounds.left, bounds.bottom - bounds.top,
+                    SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
         }
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0,
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -337,6 +382,15 @@ mod tests {
     }
 
     #[test]
+    fn maximized_bounds_exclude_taskbar_and_scale_invisible_frame_insets() {
+        let frame = WindowFrameInsets { edges: [7, 7, 7, 7], dpi: 96 };
+        let work = RECT { left: 0, top: 0, right: 1718, bottom: 872 };
+        assert_eq!(frame.maximized_bounds(work, 96), RECT { left: -7, top: -7, right: 1725, bottom: 879 });
+        let secondary = RECT { left: -1600, top: 60, right: 0, bottom: 960 };
+        assert_eq!(frame.maximized_bounds(secondary, 144), RECT { left: -1611, top: 49, right: 11, bottom: 971 });
+    }
+
+    #[test]
     fn fullscreen_round_trips_normal_and_maximized_window_placement() {
         unsafe extern "system" fn test_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             frame_message(hwnd, msg, wp, lp).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
@@ -358,18 +412,23 @@ mod tests {
                 GetWindowPlacement(hwnd, &mut before).unwrap();
                 let mut normal = RECT::default();
                 GetWindowRect(hwnd, &mut normal).unwrap();
+                let frame = WindowFrameInsets::capture(hwnd);
                 for _ in 0..3 {
                     enter_fullscreen(hwnd, monitor.rcMonitor);
                     let mut full = RECT::default();
                     GetWindowRect(hwnd, &mut full).unwrap();
                     assert_eq!(full, monitor.rcMonitor);
-                    restore_windowed(hwnd, &before);
+                    restore_windowed(hwnd, &before, frame);
                     let mut after = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
                     GetWindowPlacement(hwnd, &mut after).unwrap();
                     assert_eq!(after.showCmd, before.showCmd);
                     let mut bounds = RECT::default();
                     GetWindowRect(hwnd, &mut bounds).unwrap();
-                    assert_eq!(bounds, normal);
+                    assert_eq!(after.rcNormalPosition, before.rcNormalPosition);
+                    let expected = if mode == SW_MAXIMIZE {
+                        frame.maximized_bounds(monitor.rcWork, GetDpiForWindow(hwnd))
+                    } else { normal };
+                    assert_eq!(bounds, expected);
                     assert!(!GetPropW(hwnd, w!("NonRudeHWND")).is_invalid());
                     let mut client = RECT::default();
                     GetClientRect(hwnd, &mut client).unwrap();

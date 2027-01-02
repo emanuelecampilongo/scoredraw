@@ -183,6 +183,54 @@ impl Strip {
 pub(super) const READER_WINDOW_STYLE: WINDOW_STYLE =
     WINDOW_STYLE((WS_OVERLAPPEDWINDOW.0 & !WS_CAPTION.0) | WS_CLIPCHILDREN.0);
 
+// Windows can otherwise continue treating a borderless maximized window as
+// full-screen after the concert ends. Explicitly classify our own HWND.
+pub(super) fn mark_windowed(hwnd: HWND) {
+    unsafe {
+        let _ = SetPropW(hwnd, w!("NonRudeHWND"),
+            Some(windows::Win32::Foundation::HANDLE(1usize as *mut c_void)));
+    }
+}
+
+fn mark_shell_fullscreen(hwnd: HWND, fullscreen: bool) {
+    use windows::Win32::UI::Shell::{ITaskbarList2, TaskbarList};
+    let taskbar: Result<ITaskbarList2> = unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) };
+    if let Ok(taskbar) = taskbar {
+        unsafe {
+            if taskbar.HrInit().is_ok() { let _ = taskbar.MarkFullscreenWindow(hwnd, fullscreen); }
+        }
+    }
+}
+
+pub(super) fn enter_fullscreen(hwnd: HWND, bounds: RECT) {
+    unsafe {
+        let _ = RemovePropW(hwnd, w!("NonRudeHWND"));
+        SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN).0 as isize);
+        let _ = SetWindowPos(hwnd, None, bounds.left, bounds.top,
+            bounds.right - bounds.left, bounds.bottom - bounds.top,
+            SWP_FRAMECHANGED | SWP_NOZORDER);
+    }
+    mark_shell_fullscreen(hwnd, true);
+}
+
+pub(super) fn restore_windowed(hwnd: HWND, placement: &WINDOWPLACEMENT) {
+    // Restore the frame before applying workspace-relative WINDOWPLACEMENT.
+    // Mark as non-fullscreen before the native resize and maximize sequence.
+    mark_windowed(hwnd);
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, (READER_WINDOW_STYLE | WS_VISIBLE).0 as isize);
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPlacement(hwnd, placement);
+        if placement.showCmd == SW_SHOWMAXIMIZED.0 as u32 && !IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    mark_shell_fullscreen(hwnd, false);
+}
+
 fn enabled(hwnd: HWND) -> bool {
     unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0 }
 }
@@ -215,7 +263,24 @@ pub fn frame_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
             // Preserve monitor-edge clipping when maximized, but reserve
             // only the sizing inset, not the native caption height.
             let side_inset = ((*rect).left - proposed.left).max(0);
-            (*rect).top = proposed.top + if IsZoomed(hwnd).as_bool() { side_inset } else { 0 };
+            let maximized = IsZoomed(hwnd).as_bool();
+            (*rect).top = proposed.top + if maximized { side_inset } else { 0 };
+            // A maximized custom frame must never paint over the taskbar.
+            if maximized {
+                let display = MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST);
+                let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetMonitorInfoW(display, &mut monitor).as_bool() {
+                    let clipped = RECT {
+                        left: (*rect).left.max(monitor.rcWork.left),
+                        top: (*rect).top.max(monitor.rcWork.top),
+                        right: (*rect).right.min(monitor.rcWork.right),
+                        bottom: (*rect).bottom.min(monitor.rcWork.bottom),
+                    };
+                    if clipped.left < clipped.right && clipped.top < clipped.bottom {
+                        *rect = clipped;
+                    }
+                }
+            }
             return Some(LRESULT(0));
         }
         let mut point = point_from_mouse(lp);
@@ -268,6 +333,59 @@ mod tests {
         assert_eq!(READER_WINDOW_STYLE.0 & WS_CAPTION.0, 0);
         for flag in [WS_THICKFRAME, WS_SYSMENU, WS_MINIMIZEBOX, WS_MAXIMIZEBOX] {
             assert_ne!(READER_WINDOW_STYLE.0 & flag.0, 0);
+        }
+    }
+
+    #[test]
+    fn fullscreen_round_trips_normal_and_maximized_window_placement() {
+        unsafe extern "system" fn test_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            frame_message(hwnd, msg, wp, lp).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+        }
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap();
+            let class = w!("ScoreDrawFullscreenPlacementQA");
+            let wc = WNDCLASSW { hInstance: instance.into(), lpszClassName: class,
+                lpfnWndProc: Some(test_proc), ..Default::default() };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE::default(), class, w!("ScoreDraw fullscreen QA"),
+                READER_WINDOW_STYLE, 80, 90, 600, 500, None, None, Some(instance.into()), None).unwrap();
+            let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            assert!(GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool());
+            mark_windowed(hwnd);
+            for mode in [SW_SHOWNORMAL, SW_MAXIMIZE] {
+                let _ = ShowWindow(hwnd, mode);
+                let mut before = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                GetWindowPlacement(hwnd, &mut before).unwrap();
+                let mut normal = RECT::default();
+                GetWindowRect(hwnd, &mut normal).unwrap();
+                for _ in 0..3 {
+                    enter_fullscreen(hwnd, monitor.rcMonitor);
+                    let mut full = RECT::default();
+                    GetWindowRect(hwnd, &mut full).unwrap();
+                    assert_eq!(full, monitor.rcMonitor);
+                    restore_windowed(hwnd, &before);
+                    let mut after = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                    GetWindowPlacement(hwnd, &mut after).unwrap();
+                    assert_eq!(after.showCmd, before.showCmd);
+                    let mut bounds = RECT::default();
+                    GetWindowRect(hwnd, &mut bounds).unwrap();
+                    assert_eq!(bounds, normal);
+                    assert!(!GetPropW(hwnd, w!("NonRudeHWND")).is_invalid());
+                    let mut client = RECT::default();
+                    GetClientRect(hwnd, &mut client).unwrap();
+                    let mut top_left = POINT { x: client.left, y: client.top };
+                    let mut bottom_right = POINT { x: client.right, y: client.bottom };
+                    assert!(ClientToScreen(hwnd, &mut top_left).as_bool());
+                    assert!(ClientToScreen(hwnd, &mut bottom_right).as_bool());
+                    if IsZoomed(hwnd).as_bool() {
+                        assert!(top_left.x >= monitor.rcWork.left && top_left.y >= monitor.rcWork.top);
+                        assert!(bottom_right.x <= monitor.rcWork.right && bottom_right.y <= monitor.rcWork.bottom);
+                    }
+                }
+            }
+            let _ = RemovePropW(hwnd, w!("NonRudeHWND"));
+            DestroyWindow(hwnd).unwrap();
+            UnregisterClassW(class, Some(instance.into())).unwrap();
         }
     }
 

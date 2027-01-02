@@ -45,7 +45,7 @@ ScoreDraw keeps annotations, including ordinary PDF annotations, attached to the
 
 <img src="images/04-bookmarks.png" width="760" alt="ScoreDraw showing a bookmark list with named page destinations">
 
-**What you should see:** while ScoreDraw reads the bookmarks, a circular loading indicator appears with a short message. It disappears when the bookmarks are ready, and the panel stays visible. An act can stay visible even when its cues are folded away, so the list remains scannable.
+**What you should see:** while ScoreDraw reads the bookmarks, a circular loading indicator appears with a short message. It disappears when the bookmarks are ready, and the panel stays visible. An act can stay visible even when its cues are folded away, so the list remains scannable. The list uses the available window height. If more bookmarks fit beyond the visible area, use the mouse wheel, swipe the list, or drag its scrollbar to reach them.
 
 ## Work with several PDFs
 

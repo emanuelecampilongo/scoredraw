@@ -8,14 +8,15 @@ use std::time::Instant;
 use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 pub const FAVORITE_ROWS: usize = 3;
 pub const FAVORITE_ROW: i32 = 48;
-pub const BOOKMARK_ROWS: usize = 7;
 const BOOKMARK_FALLBACK_ROWS: usize = 3;
 const BOOKMARK_WIDTH: i32 = 386;
 const BOOKMARK_HEIGHT: i32 = 508;
 const BOOKMARK_MENU_WIDTH: i32 = 334;
 const BOOKMARK_MENU_HEIGHT: i32 = 216;
 const BOOKMARK_ROW_TOP: i32 = 114;
-const BOOKMARK_ROW_STEP: i32 = 51;
+pub const BOOKMARK_ROW_STEP: i32 = 51;
+const BOOKMARK_ROW_HEIGHT: i32 = 43;
+const BOOKMARK_BOTTOM_PADDING: i32 = 12;
 
 fn bookmark_scale(viewport: RECT, scale: f32) -> f32 {
     scale.min((viewport.bottom - viewport.top) as f32 / BOOKMARK_HEIGHT as f32)
@@ -27,9 +28,17 @@ fn bookmark_menu_fits_beside(viewport: RECT, scale: f32) -> bool {
     viewport.right - viewport.left >= px(BOOKMARK_WIDTH) + px(8) + px(BOOKMARK_MENU_WIDTH) + px(8)
 }
 
+pub fn bookmark_rows(viewport: RECT, scale: f32) -> usize {
+    let scale = bookmark_scale(viewport, scale);
+    if scale <= 0.0 { return 1; }
+    let height = ((viewport.bottom - viewport.top) as f32 / scale).floor() as i32;
+    ((height - BOOKMARK_ROW_TOP - BOOKMARK_ROW_HEIGHT - BOOKMARK_BOTTOM_PADDING)
+        .div_euclid(BOOKMARK_ROW_STEP) + 1).max(1) as usize
+}
+
 pub fn bookmark_menu_rows(viewport: RECT, scale: f32) -> usize {
     if bookmark_menu_fits_beside(viewport, bookmark_scale(viewport, scale)) {
-        BOOKMARK_ROWS
+        bookmark_rows(viewport, scale)
     } else {
         BOOKMARK_FALLBACK_ROWS
     }
@@ -222,6 +231,9 @@ pub struct Model<'a> {
     pub style: Style,
     pub favorites: Option<&'a [Style]>,
     pub bookmarks: &'a [BookmarkRow<'a>],
+    pub bookmark_visible_count: usize,
+    pub bookmark_offset: usize,
+    pub bookmark_row_count: usize,
     pub selected_bookmark: Option<usize>,
     pub selected_bookmark_title: Option<&'a str>,
     pub bookmark_status: &'a str,
@@ -266,6 +278,7 @@ pub struct Grab {
     drag: Option<(usize, POINT, POINT)>,
     pub favorite_scroll: Option<(f32, f32)>,
     pub favorite_bar: Option<(Scrollbar, i32)>,
+    pub bookmark_bar: Option<(Scrollbar, i32)>,
 }
 
 impl Grab {
@@ -278,6 +291,7 @@ impl Grab {
             drag: None,
             favorite_scroll: None,
             favorite_bar: None,
+            bookmark_bar: None,
         }
     }
 }
@@ -299,6 +313,7 @@ pub struct Card {
     pub favorite_clip: Option<RECT>,
     pub favorite_labels_start: usize,
     pub favorite_bar: Option<Scrollbar>,
+    pub bookmark_bar: Option<Scrollbar>,
     pub scale: f32,
     pub meter: Option<(RECT, Meter)>,
     pub bookmark_spinner: Option<RECT>,
@@ -814,6 +829,7 @@ impl Card {
             favorite_clip: None,
             favorite_labels_start: usize::MAX,
             favorite_bar: None,
+            bookmark_bar: None,
             meter: None,
             bookmark_spinner: None,
             scale,
@@ -856,6 +872,7 @@ impl Card {
             slider,
             favorite_scroll: None,
             favorite_bar: None,
+            bookmark_bar: None,
         }
     }
 
@@ -985,6 +1002,15 @@ impl Card {
             return;
         }
         self.label([14, 86, 355, 25], data.bookmark_status, 12, true);
+        let max_offset = data.bookmark_visible_count.saturating_sub(data.bookmark_row_count);
+        if max_offset > 0 && !data.bookmark_add_menu {
+            let height = data.bookmark_row_count as i32 * BOOKMARK_ROW_STEP - (BOOKMARK_ROW_STEP - BOOKMARK_ROW_HEIGHT);
+            self.bookmark_bar = Scrollbar::new(self.rect([371, BOOKMARK_ROW_TOP, 11, height]),
+                (max_offset as f32) * BOOKMARK_ROW_STEP as f32,
+                (data.bookmark_offset as f32) * BOOKMARK_ROW_STEP as f32,
+                (20.0 * self.scale).round() as i32, self.scale);
+        }
+        let row_right = if self.bookmark_bar.is_some() { 364 } else { 371 };
         for (row, item) in data.bookmarks.iter().enumerate() {
             let y = BOOKMARK_ROW_TOP + row as i32 * BOOKMARK_ROW_STEP;
             let indent = item.depth.min(7) as i32 * 15;
@@ -998,12 +1024,12 @@ impl Card {
             }
             let left = 40 + indent;
             self.button(
-                [left, y, 371 - left, 43],
+                [left, y, row_right - left, BOOKMARK_ROW_HEIGHT],
                 item.title,
                 E::BookmarkSelect(item.index),
                 data.selected_bookmark == Some(item.index),
             );
-            self.label([334, y, 38, 43], &item.detail, 12, true);
+            self.label([row_right - 37, y, 38, BOOKMARK_ROW_HEIGHT], &item.detail, 12, true);
         }
     }
 
@@ -1264,10 +1290,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bookmark_capacity_tracks_the_drawer_height_and_dpi() {
+        for (height, dpi, expected) in [(508, 1.0, 7), (608, 1.0, 9), (900, 1.0, 15), (912, 1.5, 9)] {
+            let viewport = RECT { left: 0, top: 0, right: 1400, bottom: height };
+            let rows = bookmark_rows(viewport, dpi);
+            assert_eq!(rows, expected);
+            let scale = bookmark_scale(viewport, dpi);
+            let bottom = ((BOOKMARK_ROW_TOP + (rows - 1) as i32 * BOOKMARK_ROW_STEP + BOOKMARK_ROW_HEIGHT) as f32 * scale).round() as i32;
+            assert!(bottom <= height);
+        }
+    }
+
+    #[test]
     fn bookmark_popup_anchors_beside_drawer_when_wide_and_below_rows_when_narrow() {
         for (w, h, dpi, expected_rows) in [
-            (1200, 720, 1.0, 7usize), (560, 760, 1.0, 3),
-            (1800, 1080, 1.5, 7), (840, 1140, 1.5, 3),
+            (1200, 720, 1.0, 11usize), (560, 760, 1.0, 3),
+            (1800, 1080, 1.5, 11), (840, 1140, 1.5, 3),
         ] {
             let viewport = RECT { left: 18, top: 42, right: w + 18, bottom: h + 42 };
             let scale = bookmark_scale(viewport, dpi);
@@ -1278,7 +1316,7 @@ mod tests {
             let popup = bookmark_menu_bounds(viewport, drawer, scale, rows);
             assert!(popup.left >= viewport.left && popup.right <= viewport.right);
             assert!(popup.top >= viewport.top && popup.bottom <= viewport.bottom);
-            if rows == BOOKMARK_ROWS {
+            if bookmark_menu_fits_beside(viewport, scale) {
                 assert!(popup.left > drawer.right);
                 assert_eq!(popup.top, drawer.top + px(49));
             } else {

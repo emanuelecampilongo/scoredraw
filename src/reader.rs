@@ -260,6 +260,7 @@ fn run_window(files: Vec<PathBuf>) -> Result<()> {
             Some(instance),
             Some((&raw const state).cast::<c_void>()),
         )?;
+        chrome::mark_windowed(hwnd);
         crate::dialog::dark_title(hwnd);
         let launched_with_pdf = !files.is_empty();
         let mut splash = Some(startup::Splash::show(instance, hwnd)?);
@@ -552,6 +553,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
         }
         if msg == WM_NCDESTROY {
+            let _ = RemovePropW(hwnd, w!("NonRudeHWND"));
             COMPLETION_RETRIES.with(|pending| { pending.borrow_mut().remove(&(hwnd.0 as isize)); });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
@@ -2759,21 +2761,7 @@ impl Reader {
                 if !self.concert || self.total == 0 {
                     SetThreadExecutionState(ES_CONTINUOUS);
                 }
-                SetWindowLongPtrW(
-                    hwnd,
-                    GWL_STYLE,
-                    (chrome::READER_WINDOW_STYLE | WS_VISIBLE).0 as isize,
-                );
-                let _ = SetWindowPlacement(hwnd, &placement);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-                );
+                chrome::restore_windowed(hwnd, &placement);
             } else {
                 let mut placement = WINDOWPLACEMENT {
                     length: size_of::<WINDOWPLACEMENT>() as u32,
@@ -2791,21 +2779,7 @@ impl Reader {
                 }
                 self.fullscreen = Some(placement);
                 SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
-                SetWindowLongPtrW(
-                    hwnd,
-                    GWL_STYLE,
-                    (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN).0 as isize,
-                );
-                let bounds = monitor.rcMonitor;
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    bounds.left,
-                    bounds.top,
-                    bounds.right - bounds.left,
-                    bounds.bottom - bounds.top,
-                    SWP_FRAMECHANGED | SWP_NOZORDER,
-                );
+                chrome::enter_fullscreen(hwnd, monitor.rcMonitor);
             }
         }
         self.refresh(hwnd);

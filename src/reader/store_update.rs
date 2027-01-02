@@ -166,6 +166,13 @@ mod tests {
         let [banner] = cards.as_slice() else {
             panic!("expected the update banner after leaving the concert");
         };
+        // Open a drawer while an update is pending. No part of the notice
+        // should be drawn beneath the drawer's controls; closing returns it.
+        reader.overlay.open(Sheet::Bookmarks);
+        assert!(!reader.cards(&layout).iter().any(|card| card.buttons.iter().any(|b| b.event == Event::OpenStore)));
+        reader.overlay.close();
+        for _ in 0..5 { std::thread::sleep(Duration::from_millis(55)); reader.overlay.tick(); }
+        assert!(reader.cards(&layout).iter().any(|card| card.buttons.iter().any(|b| b.event == Event::OpenStore)));
         assert_eq!(banner.buttons[0].event, Event::OpenStore);
         let outside = POINT { x: 200, y: 300 };
         assert!(!reader.overlay_input(hwnd, WM_POINTERDOWN, MOUSE, outside));
